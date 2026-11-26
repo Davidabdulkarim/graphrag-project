@@ -1,0 +1,15 @@
+# Counts describe the combined initial and incremental datasets.
+schema_version: "1.0"
+seed: 20261126
+reference_date: 2026-11-26
+initial_entity_fraction: 0.8
+counts:
+  employees: 50
+  departments: 5
+  projects: 20
+  skills: 30
+  technologies: 15
+  clients: 10
+  offices: 3
+ground_truth_dir: data/ground_truth
+documents_dir: data/documents
