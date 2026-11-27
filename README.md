@@ -33,3 +33,10 @@ The project is under active development. The current foundation includes configu
 5. Graph path retrieval and multi-hop question answering.
 6. Source-grounded answers and visualization of retrieved graph paths.
 7. Evaluation of retrieval, source support, and answer quality.
+
+## Graph ingestion design constraints
+
+The planned ingestion pipeline will not automatically delete database records
+that are absent from a later dataset. Concurrent ingestion is unsupported unless
+relationship uniqueness can be guaranteed; use a single ingestion process until
+the database strategy can enforce that guarantee.

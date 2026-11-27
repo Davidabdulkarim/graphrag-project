@@ -15,6 +15,7 @@ from graphrag.synthetic_data.schema import (
     Client, Department, Employee, EmploymentStatus, Entity, Office, Project,
     ProjectPriority, ProjectStatus, Relationship, Skill, Technology,
 )
+from graphrag.synthetic_data.graph_mapping import validate_graph_references
 
 
 @dataclass
@@ -415,27 +416,7 @@ def generate_initial_dataset(config: SyntheticDataConfig) -> SyntheticDataset:
 
 def validate_organizational_dataset(dataset: SyntheticDataset, expected_counts: dict[str, int] | None = None) -> None:
     """Validate IDs, references, employee assignments, office coverage, and hierarchy."""
-    id_to_entity: dict[str, Entity] = {}
-    natural_ids: set[tuple[str, str]] = set()
-    for entity in dataset.entities:
-        id_field = next(name for name in type(entity).model_fields if name.endswith("_id"))
-        entity_id = getattr(entity, id_field)
-        key = (entity.entity_type, entity_id)
-        if entity_id in id_to_entity or key in natural_ids:
-            raise ValueError(f"duplicate entity ID: {entity_id}")
-        id_to_entity[entity_id] = entity
-        natural_ids.add(key)
-    identities: set[tuple[str, str, str]] = set()
-    for edge in dataset.relationships:
-        if edge.identity in identities:
-            raise ValueError(f"duplicate relationship: {edge.identity}")
-        identities.add(edge.identity)
-        source = id_to_entity.get(edge.source_id)
-        target = id_to_entity.get(edge.target_id)
-        if source is None or target is None:
-            raise ValueError(f"relationship has missing endpoint: {edge.identity}")
-        if (source.entity_type, target.entity_type) != (edge.source_type, edge.target_type):
-            raise ValueError(f"relationship endpoint type mismatch: {edge.identity}")
+    validate_graph_references(dataset.entities, dataset.relationships)
 
     employees = [entity for entity in dataset.entities if isinstance(entity, Employee)]
     departments = [entity for entity in dataset.entities if isinstance(entity, Department)]
@@ -454,7 +435,7 @@ def validate_organizational_dataset(dataset: SyntheticDataset, expected_counts: 
             office_ids_by_department[edge.source_id].add(edge.target_id)
         elif edge.relationship_type == "LEADS":
             leaders_by_department[edge.target_id].append(edge.source_id)
-    if set(id_to_entity[edge.target_id].office_id for edge in dataset.relationships if edge.relationship_type == "BASED_AT") - set(o.office_id for o in offices):
+    if {edge.target_id for edge in dataset.relationships if edge.relationship_type == "BASED_AT"} - {office.office_id for office in offices}:
         raise ValueError("employee references an unknown office")
     for department in departments:
         if not office_ids_by_department[department.department_id]:
