@@ -11,6 +11,7 @@ from graphrag.synthetic_data.graph_mapping import (
     ENTITY_MODELS,
     RELATIONSHIP_TYPES,
     entity_identity,
+    validate_entity_identities,
     validate_graph_references,
 )
 from graphrag.synthetic_data.schema import Entity, RelationshipType
@@ -80,6 +81,19 @@ def test_graph_validation_rejects_duplicate_raw_entity_id_across_types():
         validate_graph_references(
             [*dataset.entities, duplicate_id_department], dataset.relationships,
         )
+
+
+def test_focused_entity_identity_validation_preserves_global_raw_id_rule():
+    employee = ENTITY_MODELS["Employee"](
+        employee_id="same", first_name="A", last_name="B", email="a@b.invalid",
+        job_title="Analyst", hire_date="2020-01-01", employment_status="active",
+    )
+    department = ENTITY_MODELS["Department"](
+        department_id="same", name="D", description="Desc",
+    )
+
+    with pytest.raises(ValueError, match="duplicate entity ID: same"):
+        validate_entity_identities([employee, department])
 
 
 def test_graph_validation_rejects_duplicate_relationship_identity():

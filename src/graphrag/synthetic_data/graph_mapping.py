@@ -1,5 +1,7 @@
 """Mapping from validated synthetic records to graph identities and endpoints."""
 
+from collections.abc import Sequence
+
 from graphrag.synthetic_data.schema import (
     RELATIONSHIP_ENDPOINTS,
     Client,
@@ -12,7 +14,6 @@ from graphrag.synthetic_data.schema import (
     Skill,
     Technology,
 )
-
 # Entity type names are also the Neo4j node labels. Keep identifier selection
 # explicit so schema changes cannot silently alter persisted graph identity.
 ENTITY_ID_FIELDS: dict[str, str] = {
@@ -48,10 +49,8 @@ def entity_identity(entity: Entity) -> tuple[str, str]:
     return entity.entity_type, getattr(entity, id_field)
 
 
-def validate_graph_references(
-    entities: list[Entity], relationships: list[Relationship],
-) -> None:
-    """Reject duplicate graph identities and edges with invalid endpoints."""
+def validate_entity_identities(entities: Sequence[Entity]) -> dict[tuple[str, str], Entity]:
+    """Reject duplicate identities and raw IDs, returning entities by identity."""
 
     entities_by_identity: dict[tuple[str, str], Entity] = {}
     identities_by_raw_id: dict[str, tuple[str, str]] = {}
@@ -64,6 +63,15 @@ def validate_graph_references(
             raise ValueError(f"duplicate entity ID: {identity[1]}")
         entities_by_identity[identity] = entity
         identities_by_raw_id[identity[1]] = identity
+    return entities_by_identity
+
+
+def validate_graph_references(
+    entities: list[Entity], relationships: list[Relationship],
+) -> None:
+    """Reject duplicate graph identities and edges with invalid endpoints."""
+
+    entities_by_identity = validate_entity_identities(entities)
 
     relationship_identities: set[tuple[str, str, str]] = set()
     for relationship in relationships:
