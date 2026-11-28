@@ -17,6 +17,11 @@ The project is developed incrementally, with a focus on traceable sources, repro
 2. Start the database: `docker compose up -d neo4j`
 3. Install the project: `python -m pip install -e .`
 4. Verify the database connection: `graphrag check-db`
+5. Create and verify entity identity constraints: `graphrag init-constraints`
+
+The seven uniqueness constraints use the identifier mapping in the synthetic
+graph schema. Neo4j creates a backing index for each uniqueness constraint, so
+separate indexes for those identifier properties are not needed.
 
 Neo4j Browser is available locally at `http://localhost:7474`. Use the username from `config.yml` and the password from `.env`.
 
