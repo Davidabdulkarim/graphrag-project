@@ -1,6 +1,7 @@
 """Unit tests for safe, batched Neo4j entity node ingestion."""
 
 from datetime import date, datetime
+from inspect import Parameter, signature
 from unittest.mock import MagicMock
 
 import pytest
@@ -10,6 +11,10 @@ from graphrag.node_ingestion import (
     MAX_NEO4J_INTEGER,
     MIN_NEO4J_INTEGER,
     NodeBatchIngestionError,
+    NodeProcessingCountError,
+    _group_validated_entities,
+    _run_prepared_nodes,
+    _validate_entities,
     _serialize_property,
     ingest_nodes,
 )
@@ -47,10 +52,31 @@ def entities() -> list[Entity]:
     ]
 
 
-def make_session(*, execute_write=None):
-    session = MagicMock()
+def make_transaction(*, processed_counts=None, created_counts=None, missing_result_at=None):
     transaction = MagicMock()
-    transaction.run.return_value = MagicMock()
+
+    def run(query, *, rows):
+        index = transaction.run.call_count - 1
+        result = MagicMock()
+        result.single.return_value = (
+            None if index == missing_result_at else
+            {"processed_count": len(rows) if processed_counts is None else processed_counts[index]}
+        )
+        result.consume.return_value.counters.nodes_created = (
+            0 if created_counts is None else created_counts[index]
+        )
+        return result
+
+    transaction.run.side_effect = run
+    return transaction
+
+
+def make_session(*, execute_write=None, processed_counts=None, created_counts=None, missing_result_at=None):
+    session = MagicMock()
+    transaction = make_transaction(
+        processed_counts=processed_counts, created_counts=created_counts,
+        missing_result_at=missing_result_at,
+    )
     if execute_write is None:
         session.execute_write.side_effect = lambda callback, *args: callback(transaction, *args)
     else:
@@ -75,7 +101,7 @@ def test_ingests_each_entity_type_with_mapped_parameterized_query(entity):
     assert getattr(entity, id_field) not in query
     assert parameters["rows"][0]["id"] == getattr(entity, id_field)
     assert parameters["rows"][0]["properties"][id_field] == getattr(entity, id_field)
-    transaction.run.return_value.consume.assert_called_once()
+    assert transaction.run.call_count == 1
 
 
 def test_serializes_dates_enums_and_null_optional_properties():
@@ -249,20 +275,20 @@ def test_duplicate_raw_ids_fail_preflight_before_any_write():
 
 def test_transaction_retry_does_not_inflate_returned_count():
     entity = entities()[1]
-    transaction = MagicMock()
-    transaction.run.return_value = MagicMock()
+    transaction = make_transaction()
     callbacks = 0
 
     def retrying_execute_write(callback, *args):
         nonlocal callbacks
         callbacks += 1
         callback(transaction, *args)
+        callbacks += 1
         return callback(transaction, *args)
 
     session, _ = make_session(execute_write=retrying_execute_write)
 
     assert ingest_nodes(session, [entity]) == 1
-    assert callbacks == 1
+    assert callbacks == 2
     assert transaction.run.call_count == 2
 
 
@@ -292,8 +318,7 @@ def test_mixed_entities_are_grouped_in_mapping_order_with_correct_identities():
 
 def test_later_batch_failure_stops_and_full_replay_is_consistent():
     source = [Department(department_id=f"D-{i}", name="D", description="D") for i in range(5)]
-    transaction = MagicMock()
-    transaction.run.return_value = MagicMock()
+    transaction = make_transaction()
     failure = RuntimeError("database unavailable")
     failed_session, _ = make_session(
         execute_write=lambda callback, *args: (
@@ -333,3 +358,75 @@ def test_batch_failure_has_safe_context_and_preserves_cause():
     assert error.value.batch_number == 1
     assert str(error.value) == "Node ingestion failed for Department batch 1"
     assert error.value.__cause__ is sensitive_error
+
+
+@pytest.mark.parametrize("processed,missing", [(0, False), (2, False), (0, True)])
+def test_processing_count_mismatch_stops_later_batches(processed, missing):
+    source = [Department(department_id=f"D-{i}", name="D", description="D") for i in range(3)]
+    session, _ = make_session(
+        processed_counts=[1, processed], missing_result_at=1 if missing else None,
+    )
+    with pytest.raises(NodeBatchIngestionError) as error:
+        ingest_nodes(session, source, batch_size=1)
+    assert error.value.batch_number == 2
+    assert error.value.failure_kind == "processing count"
+    assert type(error.value) is NodeBatchIngestionError
+    assert type(error.value.__cause__) is NodeProcessingCountError
+    assert error.value.__cause__.__cause__ is None
+    assert session.execute_write.call_count == 2
+
+
+def test_created_counters_use_final_retry_result_and_sum_batches():
+    source = [Department(department_id=f"D-{i}", name="D", description="D") for i in range(2)]
+    transaction = make_transaction(created_counts=[99, 1, 0])
+    session = MagicMock()
+    invocations = 0
+
+    def execute_write(callback, *args):
+        nonlocal invocations
+        invocations += 1
+        if invocations == 1:
+            callback(transaction, *args)
+        return callback(transaction, *args)
+
+    session.execute_write.side_effect = execute_write
+    processed, created = _run_prepared_nodes(
+        session, _group_validated_entities(_validate_entities(source)), batch_size=1,
+    )
+    assert (processed, created) == (2, 1)
+    assert transaction.run.call_count == 3
+
+
+@pytest.mark.parametrize("bad_id", [["secret"], 123])
+def test_malformed_identifiers_are_sanitized_preflight_errors(bad_id):
+    bad = entities()[1].model_copy(update={"department_id": bad_id})
+    session, _ = make_session()
+    with pytest.raises(ValueError) as error:
+        ingest_nodes(session, [bad])
+    assert "secret" not in str(error.value)
+    session.execute_write.assert_not_called()
+
+
+def test_public_signature_integer_return_and_batch_exception_contract():
+    assert [(p.name, p.kind, p.default) for p in signature(ingest_nodes).parameters.values()] == [
+        ("session", Parameter.POSITIONAL_OR_KEYWORD, Parameter.empty),
+        ("entities", Parameter.POSITIONAL_OR_KEYWORD, Parameter.empty),
+        ("batch_size", Parameter.KEYWORD_ONLY, 500),
+    ]
+    session, _ = make_session()
+    assert type(ingest_nodes(session, [entities()[1]])) is int
+    failed, _ = make_session(execute_write=lambda *_: (_ for _ in ()).throw(RuntimeError("failure")))
+    with pytest.raises(NodeBatchIngestionError) as error:
+        ingest_nodes(failed, [entities()[1]])
+    assert str(error.value) == "Node ingestion failed for Department batch 1"
+
+
+def test_missing_model_attribute_is_a_sanitized_preflight_error():
+    department = entities()[1].model_copy()
+    del department.department_id
+    session, _ = make_session()
+    with pytest.raises(ValueError, match="^Node preflight failed for Department entity at position 1$") as error:
+        ingest_nodes(session, [department])
+    assert type(error.value) is ValueError
+    assert type(error.value.__cause__) is AttributeError
+    session.execute_write.assert_not_called()

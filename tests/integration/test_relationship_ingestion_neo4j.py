@@ -10,9 +10,11 @@ from neo4j import GraphDatabase, Session
 from neo4j.time import Date
 
 from graphrag.constraints import initialize_constraints
+from graphrag.ingestion import DatasetIngestionError, ingest_dataset
 from graphrag.node_ingestion import ingest_nodes
 from graphrag.relationship_ingestion import (
     RelationshipBatchIngestionError,
+    _write_batch as write_relationship_batch,
     ingest_relationships,
 )
 from graphrag.synthetic_data.graph_mapping import ENTITY_ID_FIELDS
@@ -30,6 +32,8 @@ from graphrag.synthetic_data.schema import (
     Skill,
     Technology,
 )
+from graphrag.synthetic_data.config import EntityCounts, SyntheticDataConfig
+from graphrag.synthetic_data.generator import SyntheticDataset, generate_initial_dataset
 
 REQUIRED_ENV = (
     "GRAPHRAG_TEST_NEO4J_ISOLATED",
@@ -142,6 +146,38 @@ def _relationship_count(session: Session, edge: Relationship) -> int:
         source_id=edge.source_id, target_id=edge.target_id,
     ).single()
     return record["count"]
+
+
+def _valid_dataset(prefix: str) -> tuple[SyntheticDataset, date]:
+    reference_date = date(2026, 6, 1)
+    config = SyntheticDataConfig(
+        schema_version="1.0", seed=92, reference_date=reference_date,
+        counts=EntityCounts(employees=30, departments=5, projects=12, skills=20,
+                            technologies=12, clients=8, offices=4),
+        ground_truth_dir="data/ground_truth", documents_dir="data/documents",
+    )
+    generated = generate_initial_dataset(config)
+    new_ids = {
+        (entity.entity_type, getattr(entity, ENTITY_ID_FIELDS[entity.entity_type])):
+        f"{prefix}-{getattr(entity, ENTITY_ID_FIELDS[entity.entity_type])}"
+        for entity in generated.entities
+    }
+    entities = [
+        entity.model_copy(update={
+            ENTITY_ID_FIELDS[entity.entity_type]: new_ids[
+                (entity.entity_type, getattr(entity, ENTITY_ID_FIELDS[entity.entity_type]))
+            ]
+        })
+        for entity in generated.entities
+    ]
+    relationships = [
+        edge.model_copy(update={
+            "source_id": new_ids[(edge.source_type, edge.source_id)],
+            "target_id": new_ids[(edge.target_type, edge.target_id)],
+        })
+        for edge in generated.relationships
+    ]
+    return SyntheticDataset(entities, relationships), reference_date
 
 
 def test_all_relationship_types_repeat_ingestion_direction_and_typed_properties():
@@ -307,3 +343,124 @@ def test_duplicate_relationship_failure_kind_counts_and_properties_are_unchanged
         assert after == before == [{"revision": 3, "marker": "first"}, {"revision": 5, "marker": "second"}]
 
     _run_isolated(nodes, body)
+
+
+def test_dataset_orchestration_reports_create_then_update_counts():
+    dataset, reference_date = _valid_dataset(f"orchestration-{uuid4().hex}")
+
+    def body(session: Session) -> None:
+        first = ingest_dataset(session, dataset, reference_date, batch_size=100)
+        assert first.nodes_processed == len(dataset.entities)
+        assert first.nodes_created == len(dataset.entities)
+        assert first.relationships_processed == len(dataset.relationships)
+        assert first.relationships_created == len(dataset.relationships)
+
+        updated_entities = dataset.entities.copy()
+        employee_index = next(i for i, node in enumerate(updated_entities) if node.entity_type == "Employee")
+        employee = updated_entities[employee_index]
+        updated_name = f"{employee.first_name} Updated"
+        updated_entities[employee_index] = employee.model_copy(update={"first_name": updated_name})
+        updated_edges = dataset.relationships.copy()
+        skill_index = next(i for i, edge in enumerate(updated_edges) if edge.relationship_type == "HAS_SKILL")
+        skill_edge = updated_edges[skill_index]
+        updated_years = float(skill_edge.properties["years_experience"]) + 1.0
+        updated_revision = skill_edge.revision + 1
+        updated_edges[skill_index] = skill_edge.model_copy(update={
+            "properties": {**skill_edge.properties, "years_experience": updated_years},
+            "revision": updated_revision,
+        })
+        def persisted_name():
+            return session.run(
+                "MATCH (e:Employee {employee_id: $id}) RETURN e.first_name AS name",
+                id=employee.employee_id,
+            ).single()["name"]
+
+        def persisted_skill_properties():
+            return session.run(
+                "MATCH (:Employee {employee_id: $source})-[r:HAS_SKILL]->"
+                "(:Skill {skill_id: $target}) RETURN r.years_experience AS years, r.revision AS revision",
+                source=skill_edge.source_id, target=skill_edge.target_id,
+            ).single().data()
+
+        assert persisted_name() == employee.first_name
+        assert persisted_skill_properties() == {
+            "years": skill_edge.properties["years_experience"], "revision": skill_edge.revision,
+        }
+        updated = SyntheticDataset(updated_entities, updated_edges)
+        second = ingest_dataset(session, updated, reference_date, batch_size=100)
+        assert second.nodes_processed == len(dataset.entities)
+        assert second.nodes_created == 0
+        assert second.relationships_processed == len(dataset.relationships)
+        assert second.relationships_created == 0
+        assert persisted_name() == updated_name
+        assert persisted_skill_properties() == {"years": updated_years, "revision": updated_revision}
+        for node in updated_entities:
+            field = ENTITY_ID_FIELDS[node.entity_type]
+            assert session.run(
+                f"MATCH (n:{node.entity_type} {{{field}: $id}}) RETURN count(n) AS count",
+                id=getattr(node, field),
+            ).single()["count"] == 1
+        assert all(_relationship_count(session, edge) == 1 for edge in dataset.relationships)
+
+    _run_isolated(dataset.entities, body)
+
+
+def test_orchestration_relationship_failure_reports_confirmed_nodes_and_replays():
+    dataset, reference_date = _valid_dataset(f"orchestration-replay-{uuid4().hex}")
+
+    class FailLaterRelationshipBatch:
+        def __init__(self, session: Session) -> None:
+            self.session = session
+            self.relationship_batches = 0
+            self.controlled = RuntimeError("controlled failure after transactional write")
+
+        def execute_write(self, callback, *args):
+            if callback is write_relationship_batch:
+                self.relationship_batches += 1
+                if self.relationship_batches == 2:
+                    def write_then_fail(transaction, *callback_args):
+                        callback(transaction, *callback_args)
+                        rows = callback_args[2]
+                        first = rows[0]
+                        assert transaction.run(
+                            "MATCH (:Employee {employee_id: $source})-[r:WORKS_IN]->"
+                            "(:Department {department_id: $target}) RETURN count(r) AS count",
+                            source=first["source_id"], target=first["target_id"],
+                        ).single()["count"] == 1
+                        raise self.controlled
+                    return self.session.execute_write(write_then_fail, *args)
+            return self.session.execute_write(callback, *args)
+
+    def body(session: Session) -> None:
+        proxy = FailLaterRelationshipBatch(session)
+        with pytest.raises(DatasetIngestionError) as error:
+            ingest_dataset(proxy, dataset, reference_date, batch_size=5)  # type: ignore[arg-type]
+        assert error.value.stage == "relationships"
+        assert error.value.commit_outcome == "unknown"
+        assert error.value.record_type == "WORKS_IN"
+        assert error.value.batch_number == 2
+        assert error.value.__cause__.__cause__ is proxy.controlled
+        assert error.value.confirmed.nodes_processed == len(dataset.entities)
+        assert error.value.confirmed.nodes_created == len(dataset.entities)
+        assert error.value.confirmed.relationships_processed == 5
+        assert error.value.confirmed.relationships_created == 5
+        assert proxy.relationship_batches == 2
+        work_edges = [edge for edge in dataset.relationships if edge.relationship_type == "WORKS_IN"]
+        assert [_relationship_count(session, edge) for edge in work_edges] == [1] * 5 + [0] * (len(work_edges) - 5)
+        assert all(
+            session.run(
+                f"MATCH (n:{entity.entity_type} "
+                f"{{{ENTITY_ID_FIELDS[entity.entity_type]}: $id}}) RETURN count(n) AS count",
+                id=getattr(entity, ENTITY_ID_FIELDS[entity.entity_type]),
+            ).single()["count"] == 1
+            for entity in dataset.entities
+        )
+
+        replay = ingest_dataset(session, dataset, reference_date, batch_size=5)
+        assert replay.nodes_processed == len(dataset.entities)
+        assert replay.nodes_created == 0
+        assert replay.relationships_processed == len(dataset.relationships)
+        assert replay.relationships_created == len(dataset.relationships) - 5
+        assert all(_relationship_count(session, edge) == 1 for edge in dataset.relationships)
+
+    _run_isolated(dataset.entities, body)

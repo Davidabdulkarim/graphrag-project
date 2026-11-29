@@ -1,6 +1,7 @@
 """Unit tests for safe, batched Neo4j relationship ingestion."""
 
 from datetime import date, datetime
+from inspect import Parameter, signature
 from unittest.mock import MagicMock
 
 import pytest
@@ -10,6 +11,9 @@ from graphrag.relationship_ingestion import (
     MAX_NEO4J_INTEGER,
     MIN_NEO4J_INTEGER,
     RelationshipBatchIngestionError,
+    RelationshipProcessingCountError,
+    _preflight,
+    _run_prepared_relationships,
     ingest_relationships,
 )
 from graphrag.synthetic_data.graph_mapping import ENTITY_ID_FIELDS, RELATIONSHIP_TYPES
@@ -75,6 +79,8 @@ def session_mock(
     *,
     inspection_batches: list[list[dict[str, int]]] | None = None,
     processed_counts: list[int] | None = None,
+    created_counts: list[int] | None = None,
+    missing_result_batches: set[int] | None = None,
     failure_batch: int | None = None,
     failure: Exception | None = None,
 ):
@@ -96,7 +102,13 @@ def session_mock(
             return result
         result = MagicMock()
         count = len(rows) if processed_counts is None else processed_counts[batch_index]
-        result.single.return_value = {"processed_count": count}
+        result.single.return_value = (
+            None if missing_result_batches and batch_index in missing_result_batches
+            else {"processed_count": count}
+        )
+        result.consume.return_value.counters.relationships_created = (
+            len(rows) if created_counts is None else created_counts[batch_index]
+        )
         return result
 
     tx.run.side_effect = run
@@ -238,15 +250,6 @@ def test_ambiguous_database_endpoints_fail_before_writing(endpoint_counts):
     assert tx.run.call_count == 1
 
 
-def test_processed_count_must_equal_submitted_rows():
-    entities, relationships = graph()
-    session, tx = session_mock(processed_counts=[0])
-    with pytest.raises(RelationshipBatchIngestionError) as error:
-        ingest_relationships(session, entities, [relationships[0]])
-    assert error.value.failure_kind == "processing count"
-    assert tx.run.call_count == 2
-
-
 def test_nondefault_revision_is_included_in_submitted_properties():
     entities, relationships = graph()
     edge = relationships[2].model_copy(update={"revision": 3})
@@ -369,4 +372,59 @@ def test_empty_and_invalid_batch_size_behavior():
     for size in (0, -1, 1.5, True):
         with pytest.raises(ValueError, match="batch_size"):
             ingest_relationships(session, [], [], batch_size=size)
+    session.execute_write.assert_not_called()
+
+
+@pytest.mark.parametrize("processed,missing", [(0, False), (2, False), (0, True)])
+def test_processed_count_mismatches_include_missing_result_rows(processed, missing):
+    entities, relationships = graph()
+    session, tx = session_mock(
+        processed_counts=[processed], missing_result_batches={0} if missing else None,
+    )
+    with pytest.raises(RelationshipBatchIngestionError) as error:
+        ingest_relationships(session, entities, [relationships[0]])
+    assert error.value.failure_kind == "processing count"
+    assert error.value.batch_number == 1
+    assert type(error.value) is RelationshipBatchIngestionError
+    cause = error.value.__cause__
+    assert type(cause) is RelationshipProcessingCountError
+    assert (cause.relationship_type, cause.batch_number) == ("WORKS_IN", 1)
+    assert cause.__cause__ is None
+    assert tx.run.call_count == 2
+
+
+def test_created_counters_across_mixed_existing_and_new_batches():
+    entities, edges = _five_same_type_edges()
+    session, _ = session_mock(created_counts=[2, 0, 1])
+    processed, created = _run_prepared_relationships(
+        session, _preflight(entities, edges), batch_size=2,
+    )
+    assert (processed, created) == (5, 3)
+
+
+def test_public_signature_integer_return_and_batch_exception_contract():
+    assert [(p.name, p.kind, p.default) for p in signature(ingest_relationships).parameters.values()] == [
+        ("session", Parameter.POSITIONAL_OR_KEYWORD, Parameter.empty),
+        ("entities", Parameter.POSITIONAL_OR_KEYWORD, Parameter.empty),
+        ("relationships", Parameter.POSITIONAL_OR_KEYWORD, Parameter.empty),
+        ("batch_size", Parameter.KEYWORD_ONLY, 500),
+    ]
+    entities, relationships = graph()
+    session, _ = session_mock()
+    assert type(ingest_relationships(session, entities, [relationships[0]])) is int
+    failed, _ = session_mock(failure_batch=1, failure=RuntimeError("failure"))
+    with pytest.raises(RelationshipBatchIngestionError) as error:
+        ingest_relationships(failed, entities, [relationships[0]])
+    assert str(error.value) == "Relationship ingestion database failure for WORKS_IN batch 1"
+
+
+def test_missing_relationship_attribute_is_a_sanitized_preflight_error():
+    entities, edges = graph()
+    edge = edges[0].model_copy()
+    del edge.target_id
+    session, _ = session_mock()
+    with pytest.raises(ValueError, match="^Relationship preflight failed for WORKS_IN relationship at position 1$") as error:
+        ingest_relationships(session, entities, [edge])
+    assert type(error.value) is ValueError
+    assert type(error.value.__cause__) is AttributeError
     session.execute_write.assert_not_called()

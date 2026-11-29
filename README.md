@@ -79,6 +79,74 @@ isolated test database. The tests cover all mapped relationship types,
 repeated ingestion, typed properties, duplicate preservation, batch replay,
 and rollback after a real transactional write.
 
+## Dataset ingestion API
+
+Use `ingest_dataset(session, dataset, reference_date, expected_counts=None,
+batch_size=500)` from `graphrag.ingestion` to preflight and ingest a complete
+`SyntheticDataset`:
+
+```python
+from graphrag.ingestion import ingest_dataset
+
+summary = ingest_dataset(
+    session,
+    dataset,
+    reference_date=config.reference_date,
+    expected_counts=None,  # Optional domain count expectations
+    batch_size=500,
+)
+print(summary.nodes_processed, summary.nodes_created)
+print(summary.relationships_processed, summary.relationships_created)
+```
+
+The batch size is checked before validation or writes. Preflight safely
+revalidates raw entity and relationship values before model coercion, runs the
+complete synthetic domain validator with the supplied reference date, then
+serializes all node and relationship rows before the first transaction. Local
+relationship validation and serialization errors are detected before any writes.
+Database failures during relationship ingestion, such as a missing stored endpoint
+or duplicate stored relationships, can still occur after node batches have committed.
+Existing standalone `ingest_nodes()` and
+`ingest_relationships()` APIs remain available.
+
+`nodes_processed` and `relationships_processed` count rows confirmed by
+successful managed transactions, whether newly created or updated. The
+`*_created` counts come from Neo4j counters returned by confirmed transactions.
+If a commit is ambiguous, the database may have created records that the
+ingestion summary cannot confirm. If a managed retry finds those records already
+present, the confirmed retry can report fewer creations than actually occurred.
+Progress logs are emitted once per batch after
+`execute_write()` returns successfully. The `graphrag.ingestion` logger emits
+structured fields such as `stage`, `record_type`, `batch_number`,
+`processed_count`, `created_count`, `failure_category`, `commit_outcome`, and
+the `confirmed_*` counts where applicable. Configure a formatter in the
+calling application to display those fields. Library code does not configure
+global logging handlers or log IDs, properties, credentials, raw exception
+messages, or tracebacks.
+
+Node batches execute before relationship batches, with each type batch in its
+own managed write transaction. There is no dataset-wide transaction. If a
+later batch fails, the dataset-level error identifies the stage, type, batch,
+failure category, and confirmed counts from prior successful batches, and
+retains the existing exception chain. A failure from `execute_write()` can
+leave the failed batch's commit outcome unknown, for example if the connection
+fails while commit acknowledgement is in flight. Confirmed counts exclude that
+batch; the error does not claim it rolled back. Replay the complete input to
+recover. Sequential replay is idempotent under the existing ingestion design;
+concurrent ingestion remains unsupported because relationship uniqueness is
+not enforced by a database constraint. Public error messages are sanitized,
+but preserved exception causes and full tracebacks may contain sensitive
+database values. Do not log them indiscriminately.
+
+The isolated integration tests are opt-in. Set
+`GRAPHRAG_RUN_NEO4J_INTEGRATION=1`, `GRAPHRAG_TEST_NEO4J_ISOLATED=1`, and
+`GRAPHRAG_TEST_NEO4J_URI`, `GRAPHRAG_TEST_NEO4J_USERNAME`,
+`GRAPHRAG_TEST_NEO4J_PASSWORD`, and `GRAPHRAG_TEST_NEO4J_DATABASE` for a
+dedicated test database, then run
+`python -m pytest tests/integration/test_relationship_ingestion_neo4j.py`.
+The tests use only these explicit test settings, unique IDs, preexisting-data
+checks, and exact-identity cleanup.
+
 ## Project status
 
 The project is under active development. The current foundation includes configuration, a local Neo4j environment, and a connectivity command. Document ingestion, extraction, graph construction, graph-based retrieval, and evaluation are planned for subsequent iterations.
