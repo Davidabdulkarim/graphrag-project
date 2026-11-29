@@ -35,6 +35,50 @@ Node properties use authoritative snapshot semantics. Each write replaces the no
 
 An opt-in Neo4j integration test is available at `tests/integration/test_node_ingestion_neo4j.py`. It requires `GRAPHRAG_RUN_NEO4J_INTEGRATION=1`, `GRAPHRAG_TEST_NEO4J_ISOLATED=1`, and the `GRAPHRAG_TEST_NEO4J_URI`, `GRAPHRAG_TEST_NEO4J_USERNAME`, `GRAPHRAG_TEST_NEO4J_PASSWORD`, and `GRAPHRAG_TEST_NEO4J_DATABASE` variables. Configure these only for an isolated test Neo4j environment; the test never falls back to application settings. It initializes and verifies the seven identity constraints, uses unique IDs, verifies they are absent before writing, checks node counts and a preserved test relationship, and attempts exact-ID cleanup for every test node even if a cleanup query fails.
 
+## Relationship ingestion API
+
+Validated directed relationships can be written with
+`ingest_relationships(session, entities, relationships, batch_size=500)` from
+`graphrag.relationship_ingestion`. Supply the entity snapshot together with its
+relationships so graph mapping validation can reject duplicate relationships,
+invalid endpoint types, and endpoints missing from the supplied dataset before
+any database write. Each relationship model is revalidated once during
+preflight, then serialized using the authoritative relationship property-model
+mapping in the schema. Entity models and all Neo4j property values are also
+preflighted before the first transaction. Unsupported datetimes, non-finite
+floats, unsupported property values, and integers outside Neo4j's signed
+64-bit range are rejected.
+
+Relationship rows are grouped by their mapped type and bounded by `batch_size`.
+Within each managed write transaction, ingestion verifies that each source and
+target matches exactly one database node and checks that no input edge already
+matches multiple stored relationships. It then uses directed `MERGE` and
+authoritative `SET r = row.properties` semantics, including the relationship
+revision. The Cypher result's processed count is checked before the transaction
+can commit. Missing or ambiguous endpoints, preexisting duplicate edges, count
+mismatches, or database errors fail the batch without exposing endpoint IDs or
+property values. Neo4j rolls back the failed transaction; earlier batches may
+already be committed, so retry by submitting the same full input.
+
+Public ingestion errors use sanitized messages and preserve their underlying
+exception as the chained cause for debugging. The underlying exception and a
+full traceback may contain sensitive database details or input values; handle
+tracebacks accordingly.
+
+Sequential repeated ingestion does not create additional copies of an edge.
+This does not remove preexisting duplicate edges. Concurrent ingestion remains
+unsupported because there is no database constraint enforcing relationship
+uniqueness. Relationships absent from the input are retained, and missing nodes
+are never created automatically.
+
+The opt-in relationship integration checks are in
+`tests/integration/test_relationship_ingestion_neo4j.py` and use the same
+`GRAPHRAG_RUN_NEO4J_INTEGRATION=1`, `GRAPHRAG_TEST_NEO4J_ISOLATED=1`, and
+test-only Neo4j variables described above. They must only be run against an
+isolated test database. The tests cover all mapped relationship types,
+repeated ingestion, typed properties, duplicate preservation, batch replay,
+and rollback after a real transactional write.
+
 ## Project status
 
 The project is under active development. The current foundation includes configuration, a local Neo4j environment, and a connectivity command. Document ingestion, extraction, graph construction, graph-based retrieval, and evaluation are planned for subsequent iterations.

@@ -169,6 +169,13 @@ RELATIONSHIP_ENDPOINTS: dict[str, tuple[str, str]] = {
     "RELATED_TO": ("Skill", "Technology"),
 }
 
+RELATIONSHIP_PROPERTY_MODELS: dict[str, type[BaseModel]] = {
+    "HAS_SKILL": HasSkillProperties,
+    "WORKS_ON": WorksOnProperties,
+    "REQUIRES_SKILL": RequiresSkillProperties,
+    "HAS_EXPERIENCE_WITH": TechnologyExperienceProperties,
+}
+
 
 class Relationship(StrictModel):
     """A directed edge; identity excludes mutable properties and revision."""
@@ -186,13 +193,7 @@ class Relationship(StrictModel):
         expected_source, expected_target = RELATIONSHIP_ENDPOINTS[self.relationship_type]
         if (self.source_type, self.target_type) != (expected_source, expected_target):
             raise ValueError(f"{self.relationship_type} must connect {expected_source} to {expected_target}")
-        property_models: dict[str, type[BaseModel]] = {
-            "HAS_SKILL": HasSkillProperties,
-            "WORKS_ON": WorksOnProperties,
-            "REQUIRES_SKILL": RequiresSkillProperties,
-            "HAS_EXPERIENCE_WITH": TechnologyExperienceProperties,
-        }
-        model = property_models.get(self.relationship_type, EmptyProperties)
+        model = RELATIONSHIP_PROPERTY_MODELS.get(self.relationship_type, EmptyProperties)
         self.properties = model.model_validate(self.properties).model_dump(mode="json")
         return self
 
