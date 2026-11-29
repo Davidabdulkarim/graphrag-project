@@ -79,6 +79,78 @@ isolated test database. The tests cover all mapped relationship types,
 repeated ingestion, typed properties, duplicate preservation, batch replay,
 and rollback after a real transactional write.
 
+## Import a synthetic dataset from the CLI
+
+With Neo4j running and application settings configured as above, run:
+
+```text
+graphrag import-synthetic
+graphrag import-synthetic --synthetic-config ./custom-synthetic.yml --batch-size 250
+python -m graphrag.cli import-synthetic
+```
+
+The command generates Dataset 1 in memory from the project's
+`synthetic_data.yml` by default. An explicit relative path is resolved from
+the current working directory. The YAML supplies the seed, reference date,
+and combined entity count targets. The command derives Dataset 1's expected
+counts using the configured initial fraction. It accepts a positive integer
+batch size, with a default of 500.
+
+Import uses the Neo4j connection and database from the application settings.
+It creates missing identity constraints and verifies their definitions before
+ingesting records. The database user needs permission to create and inspect
+constraints and write data. Constraints created during setup can remain if
+the import later fails.
+
+For a dedicated test database with no matching records, the first command
+with the checked-in synthetic configuration reports:
+
+```text
+Nodes: 106 processed, 106 created
+Relationships: 653 processed, 653 created
+```
+
+Running the same command again processes 106 nodes and 653 relationships
+with zero newly created records. Generated identities can overlap even
+across different seeds. Matching records have their properties replaced
+from the input snapshot, and records absent from the input are retained.
+Use the intended database and run a single import at a time.
+
+Exit code `0` indicates success, with counts on stdout. Exit code `2`
+indicates invalid CLI arguments. Exit code `1` indicates an operational
+failure, with a sanitized diagnostic on stderr. Node and relationship
+batches commit independently. A failed import reports any confirmed
+progress available from orchestration. If a failed batch's outcome is
+unknown, it may already have committed. Correct the problem and replay the
+same full input. The created counts reflect confirmed transaction results
+and can understate actual creations after an ambiguous commit or managed retry.
+If ingestion completes but the Neo4j session or driver fails to close, the
+command also exits with code `1` and reports the confirmed counts on stderr.
+
+Database CLI commands filter records at six verified Neo4j logger origins
+from driver setup through cleanup: `neo4j`, `neo4j.auth_management`,
+`neo4j.io`, `neo4j.notifications`, `neo4j.pool`, and `neo4j.session`.
+The filters cover these origins for all Neo4j clients in the same Python
+process, including other threads, while a CLI database command is active.
+Configured handlers still receive sanitized
+`graphrag.ingestion` records and unrelated logs. The CLI removes its filters
+when the last active database command finishes.
+
+The dependency range describes driver compatibility. The logging boundary
+was audited against Neo4j Python driver 6.4.1. Unknown logger origins, direct
+handler calls, and side effects in preexisting logger filters fall outside
+that boundary. Python warnings are also separate. The driver can emit server
+notification warnings with query context when Python runs with `-X dev` or
+`PYTHONNEO4JDEBUG` is enabled. Some driver warnings can include the
+configured URI. Use the password setting for credentials and keep secrets
+out of the URI. Avoid development diagnostics when importing sensitive data.
+
+Before relying on the guard after a driver upgrade, run
+`python -m pytest tests/test_cli.py -k logger_inventory` against the candidate
+release and review changes to logger creation and warning paths. The test
+flags new literal origins and common indirect references. Reflective or
+generated logging still requires source review.
+
 ## Dataset ingestion API
 
 Use `ingest_dataset(session, dataset, reference_date, expected_counts=None,
