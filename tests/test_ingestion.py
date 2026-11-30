@@ -12,7 +12,7 @@ import graphrag.node_ingestion as node_module
 import graphrag.relationship_ingestion as relationship_module
 from graphrag.synthetic_data.config import EntityCounts, SyntheticDataConfig
 from graphrag.synthetic_data.generator import SyntheticDataset, generate_initial_dataset
-from graphrag.synthetic_data.graph_mapping import ENTITY_MODELS
+from graphrag.synthetic_data.graph_mapping import ENTITY_ID_FIELDS, ENTITY_MODELS, entity_identity
 from graphrag.synthetic_data.schema import RELATIONSHIP_ENDPOINTS, ProjectStatus, Relationship
 
 
@@ -370,6 +370,35 @@ def test_complete_preflight_failures_prevent_all_writes(failure):
         assert expected_cause in str(error.value.__cause__)
         assert error.value.__cause__.__cause__ is None
     session.execute_write.assert_not_called()
+
+
+def test_oversized_id_in_later_dataset_batch_fails_before_any_write():
+    source = dataset()
+    entity = source.entities[-1]
+    label, previous_id = entity_identity(entity)
+    id_field = ENTITY_ID_FIELDS[label]
+    oversized = "private-identifier-" + "x" * 16384
+    source.entities[-1] = entity.model_copy(update={id_field: oversized})
+    for index, edge in enumerate(source.relationships):
+        endpoints = {
+            field: oversized for field in ("source_id", "target_id")
+            if getattr(edge, field) == previous_id
+        }
+        if endpoints:
+            source.relationships[index] = edge.model_copy(update=endpoints)
+    session, transaction = make_session()
+
+    with pytest.raises(DatasetIngestionError) as error:
+        ingest_dataset(session, source, date(2026, 6, 1), batch_size=1)
+
+    assert error.value.stage == "preflight"
+    assert error.value.failure_category == "validation"
+    assert error.value.confirmed == IngestionSummary()
+    assert error.value.commit_outcome == "not_started"
+    assert "private-identifier" not in str(error.value)
+    assert str(error.value.__cause__) == f"{label}.{id_field} exceeds the 7,680-byte UTF-8 limit"
+    session.execute_write.assert_not_called()
+    transaction.run.assert_not_called()
 
 
 def test_late_relationship_serialization_failure_prevents_first_node_write(monkeypatch):

@@ -164,6 +164,31 @@ def test_default_batch_size_is_500():
     assert [len(call.args[2]) for call in session.execute_write.call_args_list] == [500, 1]
 
 
+def test_oversized_id_in_later_node_batch_fails_before_any_write():
+    department = Department(department_id="first-batch", name="D", description="Desc")
+    oversized = department.model_copy(update={"department_id": "\U0001f600" * 1920 + "x"})
+    session, transaction = make_session()
+
+    with pytest.raises(ValueError, match="^Node entity identity validation failed$") as error:
+        ingest_nodes(session, [department, oversized], batch_size=1)
+
+    assert str(error.value.__cause__) == "Department.department_id exceeds the 7,680-byte UTF-8 limit"
+    session.execute_write.assert_not_called()
+    transaction.run.assert_not_called()
+
+
+def test_invalid_unicode_node_id_fails_before_any_write():
+    department = Department(department_id="D", name="D", description="Desc")
+    invalid = department.model_copy(update={"department_id": "private-identifier\ud800"})
+    session, transaction = make_session()
+
+    with pytest.raises(ValueError, match="^Node preflight failed for Department entity at position 2$"):
+        ingest_nodes(session, [department, invalid], batch_size=1)
+
+    session.execute_write.assert_not_called()
+    transaction.run.assert_not_called()
+
+
 def test_empty_input_does_not_open_a_transaction():
     session, _ = make_session()
 

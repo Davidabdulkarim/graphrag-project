@@ -14,7 +14,7 @@ from graphrag.synthetic_data.graph_mapping import (
     validate_entity_identities,
     validate_graph_references,
 )
-from graphrag.synthetic_data.schema import Entity, RelationshipType
+from graphrag.synthetic_data.schema import Department, Entity, RelationshipType
 from graphrag.synthetic_data.validation import validate_synthetic_dataset
 
 
@@ -94,6 +94,49 @@ def test_focused_entity_identity_validation_preserves_global_raw_id_rule():
 
     with pytest.raises(ValueError, match="duplicate entity ID: same"):
         validate_entity_identities([employee, department])
+
+
+@pytest.mark.parametrize("byte_count", [7679, 7680, 7681])
+@pytest.mark.parametrize("character", ["a", "\u00e9", "\u754c", "\U0001f600"])
+def test_mapped_ids_obey_the_inclusive_utf8_byte_limit(byte_count, character):
+    repetitions, remainder = divmod(byte_count, len(character.encode("utf-8")))
+    identifier = character * repetitions + "a" * remainder
+    department = Department(department_id=identifier, name="D", description="Desc")
+
+    if byte_count <= 7680:
+        assert validate_entity_identities([department]) == {("Department", identifier): department}
+    else:
+        with pytest.raises(ValueError, match=r"^Department\.department_id exceeds the 7,680-byte UTF-8 limit$"):
+            validate_entity_identities([department])
+
+
+@pytest.mark.parametrize("label", ENTITY_ID_FIELDS)
+def test_utf8_limit_applies_to_every_mapped_entity_id(label):
+    dataset = generate_initial_dataset(small_config())
+    entity = next(entity for entity in dataset.entities if entity.entity_type == label)
+    field = ENTITY_ID_FIELDS[label]
+    oversized = entity.model_copy(update={field: "a" * 7681})
+
+    with pytest.raises(ValueError, match=rf"^{label}\.{field} exceeds the 7,680-byte UTF-8 limit$"):
+        validate_entity_identities([oversized])
+
+
+def test_graph_identity_validation_rejects_invalid_unicode():
+    invalid_id = "private-identifier\ud800"
+    department = Department(department_id="D", name="D", description="Desc")
+    department = department.model_copy(update={"department_id": invalid_id})
+
+    with pytest.raises(ValueError, match=r"^Department\.department_id must be valid UTF-8$"):
+        validate_entity_identities([department])
+
+
+@pytest.mark.parametrize("endpoint", ["source_id", "target_id"])
+def test_graph_reference_validation_rejects_invalid_unicode_before_membership(endpoint):
+    dataset = generate_initial_dataset(small_config())
+    edge = dataset.relationships[0].model_copy(update={endpoint: "private-identifier\ud800"})
+
+    with pytest.raises(ValueError, match=rf"^{edge.relationship_type}\.{endpoint} must be valid UTF-8$"):
+        validate_graph_references(dataset.entities, [edge])
 
 
 def test_graph_validation_rejects_duplicate_relationship_identity():

@@ -494,6 +494,74 @@ def test_import_loads_and_generates_real_default_dataset(monkeypatch, import_moc
     assert dataset.relationships
 
 
+def test_import_rejects_oversized_generated_id_before_starting_database_setup(monkeypatch, capsys, import_mocks):
+    from graphrag.synthetic_data import generator
+    from graphrag.synthetic_data.config import load_synthetic_data_config
+
+    original_id = generator._id
+
+    def generate_id(prefix, ordinal):
+        if (prefix, ordinal) == ("DEP", 2):
+            return "private-identifier-" + "x" * 7680
+        return original_id(prefix, ordinal)
+
+    monkeypatch.setattr(generator, "_id", generate_id)
+    monkeypatch.setattr(cli, "load_synthetic_data_config", load_synthetic_data_config)
+    monkeypatch.setattr(cli, "generate_initial_dataset", generator.generate_initial_dataset)
+
+    assert _run_cli(monkeypatch, "import-synthetic", "--batch-size", "1") == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "Synthetic dataset generation failed. Check the synthetic configuration.\n"
+    import_mocks.driver.assert_not_called()
+    import_mocks.initialize_constraints.assert_not_called()
+    import_mocks.ingest_dataset.assert_not_called()
+
+
+def _reviewed_watcher_lookups(tree: ast.Module) -> set[ast.Call]:
+    """Find the optional debug watcher's lookup over caller-supplied names."""
+    imported_lookups = {
+        alias.asname or alias.name
+        for statement in tree.body
+        if isinstance(statement, ast.ImportFrom)
+        and statement.module == "logging" and statement.level == 0
+        for alias in statement.names
+        if alias.name == "getLogger"
+    }
+    reviewed_forms = {
+        (
+            "super().__init__()",
+            f"self.{attribute} = logger_names",
+            f"self._loggers = [{lookup}(name) for name in self.{attribute}]",
+        ): lookup
+        for lookup, attribute in (("getLogger", "logger_names"), ("_getLogger", "_logger_names"))
+        if lookup in imported_lookups
+    }
+    candidates = []
+    for cls in tree.body:
+        if not isinstance(cls, ast.ClassDef) or cls.name != "Watcher":
+            continue
+        for method in cls.body:
+            if not (
+                isinstance(method, ast.FunctionDef)
+                and method.name == "__init__"
+                and method.args.vararg
+                and method.args.vararg.arg == "logger_names"
+            ):
+                continue
+            # Both reviewed constructors use *logger_names immediately after super().
+            lookup = reviewed_forms.get(tuple(ast.unparse(stmt) for stmt in method.body[:3]))
+            if lookup is None:
+                continue
+            if any(
+                isinstance(argument, ast.arg) and argument.arg == lookup
+                for argument in ast.iter_child_nodes(method.args)
+            ):
+                continue
+            candidates.append(method.body[2].value.elt)
+    return set(candidates) if len(candidates) == 1 else set()
+
+
 def _scan_logging_origins(source: str | bytes, filename: str) -> tuple[dict[str, list[str]], list[str]]:
     tree = ast.parse(source, filename=filename)
     nodes = list(ast.walk(tree))
@@ -517,19 +585,7 @@ def _scan_logging_origins(source: str | bytes, filename: str) -> tuple[dict[str,
             if any(alias.name == "*" for alias in node.names):
                 unreviewed.append(f"{filename}:{node.lineno}: wildcard logging import")
 
-    watcher_lookup = set()
-    if filename == "debug.py":
-        for cls in tree.body:
-            if not isinstance(cls, ast.ClassDef) or cls.name != "Watcher":
-                continue
-            for method in cls.body:
-                if not isinstance(method, ast.FunctionDef) or method.name != "__init__":
-                    continue
-                watcher_lookup.update(
-                    expression.elt for expression in ast.walk(method)
-                    if isinstance(expression, ast.ListComp)
-                    and ast.unparse(expression) == "[_getLogger(name) for name in self._logger_names]"
-                )
+    watcher_lookup = _reviewed_watcher_lookups(tree) if filename == "debug.py" else set()
 
     for node in nodes:
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
@@ -563,6 +619,27 @@ def _scan_logging_origins(source: str | bytes, filename: str) -> tuple[dict[str,
     return origins, unreviewed
 
 
+def _assert_logger_inventory(origins: dict[str, list[str]], unreviewed: list[str]) -> None:
+    expected = set(cli._NEO4J_LOG_ORIGINS)
+    unexpected = {name: locations for name, locations in origins.items() if name not in expected}
+    missing = expected - origins.keys()
+    missing_legacy_routes = set()
+    if missing == {"neo4j.session"}:
+        # The legacy driver routes session logging to the guarded pool origin.
+        session_modules = {"_sync/work/session.py", "_async/work/session.py"}
+        pool_modules = {location.partition(":")[0] for location in origins["neo4j.pool"]}
+        missing_legacy_routes = session_modules - pool_modules
+        if not missing_legacy_routes:
+            missing.clear()
+
+    assert not (unexpected or missing or unreviewed), (
+        f"Review Neo4j {neo4j.__version__} logging before updating the guard. "
+        f"New origins: {unexpected}; missing origins: {sorted(missing)}; "
+        f"missing legacy session routes: {sorted(missing_legacy_routes)}; "
+        f"unreviewed calls: {unreviewed}"
+    )
+
+
 def test_installed_driver_logger_inventory_matches_guard():
     root = Path(neo4j.__file__).parent
     origins: dict[str, list[str]] = {}
@@ -574,14 +651,7 @@ def test_installed_driver_logger_inventory_matches_guard():
             origins.setdefault(name, []).extend(locations)
         unreviewed.extend(file_unreviewed)
 
-    expected = set(cli._NEO4J_LOG_ORIGINS)
-    unexpected = {name: locations for name, locations in origins.items() if name not in expected}
-    missing = expected - origins.keys()
-    assert not (unexpected or missing or unreviewed), (
-        f"Review Neo4j {neo4j.__version__} logging before updating the guard. "
-        f"New origins: {unexpected}; missing origins: {sorted(missing)}; "
-        f"unreviewed calls: {unreviewed}"
-    )
+    _assert_logger_inventory(origins, unreviewed)
 
 
 @pytest.mark.parametrize(("source", "origins", "unreviewed"), [
@@ -607,17 +677,90 @@ def test_logging_inventory_scans_literals_and_flags_indirection(source, origins,
     assert _scan_logging_origins(source, "fixture.py") == (origins, unreviewed)
 
 
-def test_logging_inventory_limits_watcher_exemption_to_reviewed_module():
-    source = (
-        "from logging import getLogger as _getLogger\n"
+@pytest.fixture(params=[
+    ("getLogger", "logger_names"),
+    ("_getLogger", "_logger_names"),
+], ids=["legacy-watcher", "current-watcher"])
+def watcher_source(request):
+    lookup, attribute = request.param
+    import_name = "getLogger" if lookup == "getLogger" else "getLogger as _getLogger"
+    return (
+        f"from logging import {import_name}\n"
         "class Watcher:\n"
-        "    def __init__(self):\n"
-        "        self._loggers = [_getLogger(name) for name in self._logger_names]\n"
-    )
+        "    def __init__(self, *logger_names):\n"
+        "        super().__init__()\n"
+        f"        self.{attribute} = logger_names\n"
+        f"        self._loggers = [{lookup}(name) for name in self.{attribute}]\n"
+    ), lookup
+
+
+def test_logging_inventory_recognizes_reviewed_watcher(watcher_source):
+    source, _ = watcher_source
     assert _scan_logging_origins(source, "debug.py") == ({}, [])
-    assert _scan_logging_origins(source, "other/debug.py") == (
-        {}, ["other/debug.py:4: _getLogger(name)"],
+
+
+@pytest.mark.parametrize(("filename", "old", "new"), [
+    ("other/debug.py", "", ""),
+    ("debug.py", "def __init__", "def watch"),
+    ("debug.py", "class Watcher", "class Other"),
+    ("debug.py", "*logger_names", "logger_names"),
+    ("debug.py", "= logger_names", "= discover_names()"),
+    ("debug.py", "super().__init__()", "super().__init__(); logger_names = discover_names()"),
+    ("debug.py", "self._loggers =", "self._other_loggers ="),
+    ("debug.py", "for name in self.", "for name in unrelated."),
+])
+def test_logging_inventory_rejects_changed_watcher(watcher_source, filename, old, new):
+    source, lookup = watcher_source
+    assert _scan_logging_origins(source.replace(old, new), filename) == (
+        {}, [f"{filename}:6: {lookup}(name)"],
     )
+
+
+def test_logging_inventory_rejects_shadowed_watcher_lookup(watcher_source):
+    source, lookup = watcher_source
+    source = source.replace("*logger_names", f"*logger_names, {lookup}")
+    assert _scan_logging_origins(source, "debug.py") == ({}, [f"debug.py:6: {lookup}(name)"])
+
+
+def test_logging_inventory_flags_extra_dynamic_lookup_in_watcher(watcher_source):
+    source, lookup = watcher_source
+    source += f"        self._extra_logger = {lookup}(arbitrary_name)\n"
+    assert _scan_logging_origins(source, "debug.py") == (
+        {}, [f"debug.py:7: {lookup}(arbitrary_name)"],
+    )
+
+
+@pytest.fixture(params=[False, True], ids=["current-inventory", "legacy-inventory"])
+def logger_inventory(request):
+    origins = {name: ["fixture.py:1"] for name in cli._NEO4J_LOG_ORIGINS}
+    if request.param:
+        del origins["neo4j.session"]
+        origins["neo4j.pool"] += ["_sync/work/session.py:70", "_async/work/session.py:70"]
+    return origins
+
+
+def test_logging_inventory_accepts_reviewed_profiles(logger_inventory):
+    _assert_logger_inventory(logger_inventory, [])
+
+
+@pytest.mark.parametrize("problem", ["new origin", "missing origin", "unreviewed call"])
+def test_logging_inventory_rejects_drift_in_both_profiles(logger_inventory, problem):
+    unreviewed = []
+    if problem == "new origin":
+        logger_inventory["neo4j.new"] = ["fixture.py:2"]
+    elif problem == "missing origin":
+        del logger_inventory["neo4j.io"]
+    else:
+        unreviewed.append("debug.py:42: getLogger(dynamic_name)")
+    with pytest.raises(AssertionError, match="Review Neo4j"):
+        _assert_logger_inventory(logger_inventory, unreviewed)
+
+
+def test_logging_inventory_requires_both_legacy_session_routes():
+    origins = {name: ["fixture.py:1"] for name in cli._NEO4J_LOG_ORIGINS if name != "neo4j.session"}
+    origins["neo4j.pool"].append("_sync/work/session.py:70")
+    with pytest.raises(AssertionError, match=r"missing legacy session routes: .*_async/work/session.py"):
+        _assert_logger_inventory(origins, [])
 
 
 def test_overlapping_database_logging_scopes_survive_exception(caplog):

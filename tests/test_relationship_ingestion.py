@@ -192,6 +192,58 @@ def test_manipulated_relationships_fail_preflight_without_writes(mutation):
     session.execute_write.assert_not_called()
 
 
+@pytest.mark.parametrize(("endpoint", "entity_index"), [("source_id", 0), ("target_id", 1)])
+@pytest.mark.parametrize("matching_entity", [False, True])
+def test_oversized_relationship_endpoint_fails_before_any_write(endpoint, entity_index, matching_entity):
+    entities, edges = graph()
+    edge = edges[0]
+    oversized = "\U0001f600" * 1920 + "x"
+    edge = edge.model_copy(update={endpoint: oversized})
+    if matching_entity:
+        entity = entities[entity_index]
+        id_field = ENTITY_ID_FIELDS[entity.entity_type]
+        entities[entity_index] = entity.model_copy(update={id_field: oversized})
+        rejected_field = f"{entity.entity_type}.{id_field}"
+    else:
+        rejected_field = f"{edge.relationship_type}.{endpoint}"
+    session, transaction = session_mock()
+
+    with pytest.raises(ValueError, match="^Relationship graph reference validation failed$") as error:
+        ingest_relationships(session, entities, [edge])
+
+    assert str(error.value.__cause__) == f"{rejected_field} exceeds the 7,680-byte UTF-8 limit"
+    session.execute_write.assert_not_called()
+    transaction.run.assert_not_called()
+
+
+@pytest.mark.parametrize("endpoint", ["source_id", "target_id"])
+def test_invalid_unicode_relationship_endpoint_fails_before_any_write(endpoint):
+    entities, edges = graph()
+    edge = edges[0].model_copy(update={endpoint: "private-identifier\ud800"})
+    session, transaction = session_mock()
+
+    with pytest.raises(ValueError, match="^Relationship preflight failed for WORKS_IN relationship at position 1$"):
+        ingest_relationships(session, entities, [edge])
+
+    session.execute_write.assert_not_called()
+    transaction.run.assert_not_called()
+
+
+def test_relationship_preserves_exact_unicode_endpoint_ids_at_limit():
+    entities, edges = graph()
+    source_id = "\U0001f600" * 1919 + "e\u0301x"
+    target_id = "\u00e9" * 3840
+    entities[0] = entities[0].model_copy(update={"employee_id": source_id})
+    entities[1] = entities[1].model_copy(update={"department_id": target_id})
+    edge = edges[0].model_copy(update={"source_id": source_id, "target_id": target_id})
+    session, transaction = session_mock()
+
+    assert ingest_relationships(session, entities, [edge]) == 1
+    for call in transaction.run.call_args_list:
+        row, = call.kwargs["rows"]
+        assert (row["source_id"], row["target_id"]) == (source_id, target_id)
+
+
 def test_invalid_manipulated_entity_identifier_fails_preflight():
     entities, relationships = graph()
     entities[0] = entities[0].model_copy(update={"employee_id": []})

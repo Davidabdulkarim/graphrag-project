@@ -76,6 +76,44 @@ def _assert_one_node_per_identity(session: Session, entities: list[Entity]) -> N
         assert result["count"] == 1
 
 
+def test_node_id_byte_limit_prevents_partial_import_and_preserves_boundary_id():
+    prefix = f"node-ingestion-test-{uuid4().hex}-"
+    repetitions, remainder = divmod(7680 - len(prefix), 4)
+    boundary_id = prefix + "\U0001f600" * repetitions + "x" * remainder
+    oversized_id = boundary_id + "x"
+    first_batch_id = prefix + "first"
+    ids = [first_batch_id, oversized_id, boundary_id]
+
+    def stored_ids(session):
+        return [
+            record["id"] for record in session.run(
+                "MATCH (n:Department) WHERE n.department_id IN $ids RETURN n.department_id AS id",
+                ids=ids,
+            )
+        ]
+
+    with GraphDatabase.driver(
+        os.environ["GRAPHRAG_TEST_NEO4J_URI"],
+        auth=(os.environ["GRAPHRAG_TEST_NEO4J_USERNAME"], os.environ["GRAPHRAG_TEST_NEO4J_PASSWORD"]),
+    ) as driver, driver.session(database=os.environ["GRAPHRAG_TEST_NEO4J_DATABASE"]) as session:
+        initialize_constraints(session)
+        assert stored_ids(session) == []
+        try:
+            first = Department(department_id=first_batch_id, name="First", description="Test")
+            oversized = Department(department_id=oversized_id, name="Oversized", description="Test")
+            with pytest.raises(ValueError, match="^Node entity identity validation failed$"):
+                ingest_nodes(session, [first, oversized], batch_size=1)
+            assert stored_ids(session) == []
+
+            boundary = Department(department_id=boundary_id, name="Boundary", description="Test")
+            assert ingest_nodes(session, [boundary], batch_size=1) == 1
+            assert stored_ids(session) == [boundary_id]
+        finally:
+            session.run(
+                "MATCH (n:Department) WHERE n.department_id IN $ids DETACH DELETE n", ids=ids,
+            ).consume()
+
+
 def test_node_ingestion_creates_updates_and_preserves_relationships():
     prefix = f"node-ingestion-test-{uuid4().hex}"
     initial = _make_entities(prefix)
