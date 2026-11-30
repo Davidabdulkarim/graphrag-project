@@ -1,7 +1,12 @@
 """Tests for curated catalogs and deterministic initial dataset generation."""
 
-import pytest
 from datetime import timedelta
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
 
 from graphrag.synthetic_data.catalogs import (
     DEPARTMENT_NAMES, INDUSTRIES, JOB_FAMILIES, JOB_TITLES, OFFICE_LOCATIONS,
@@ -65,6 +70,39 @@ def test_initial_dataset_is_reproducible_and_has_unique_stable_ids():
         "Employee", "Department", "Project", "Skill", "Technology", "Client", "Office"
     }
     assert len(first.entities) == sum(initial_counts(config()).values())
+
+
+def test_initial_dataset_is_reproducible_across_python_hash_seeds():
+    script = """
+import json
+import sys
+
+sys.path.insert(0, "src")
+
+from graphrag.synthetic_data.config import load_synthetic_data_config
+from graphrag.synthetic_data.generator import generate_initial_dataset
+
+dataset = generate_initial_dataset(load_synthetic_data_config())
+print(json.dumps([
+    [entity.model_dump(mode="json") for entity in dataset.entities],
+    [edge.model_dump(mode="json") for edge in dataset.relationships],
+], sort_keys=True))
+"""
+    project_root = Path(__file__).resolve().parents[1]
+    environment = {
+        key: value for key, value in os.environ.items()
+        if key.upper() in {"SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL"}
+    }
+    datasets = [
+        subprocess.check_output(
+            [sys.executable, "-s", "-P", "-B", "-c", script],
+            cwd=project_root,
+            env={**environment, "PYTHONHASHSEED": hash_seed},
+            timeout=30,
+        )
+        for hash_seed in ("1", "2")
+    ]
+    assert datasets[0] == datasets[1]
 
 
 def test_seed_changes_generated_people_while_ids_remain_stable():

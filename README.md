@@ -210,14 +210,31 @@ not enforced by a database constraint. Public error messages are sanitized,
 but preserved exception causes and full tracebacks may contain sensitive
 database values. Do not log them indiscriminately.
 
-The isolated integration tests are opt-in. Set
-`GRAPHRAG_RUN_NEO4J_INTEGRATION=1`, `GRAPHRAG_TEST_NEO4J_ISOLATED=1`, and
-`GRAPHRAG_TEST_NEO4J_URI`, `GRAPHRAG_TEST_NEO4J_USERNAME`,
-`GRAPHRAG_TEST_NEO4J_PASSWORD`, and `GRAPHRAG_TEST_NEO4J_DATABASE` for a
-dedicated test database, then run
-`python -m pytest tests/integration/test_relationship_ingestion_neo4j.py`.
-The tests use only these explicit test settings, unique IDs, preexisting-data
-checks, and exact-identity cleanup.
+## Run Neo4j integration tests
+
+The CLI harness checks for subprocess isolation, timeout handling, and
+diagnostic sanitization run by default with `python -m pytest` and use
+synthetic settings. The tests that connect to Neo4j require opt-in.
+
+Set `GRAPHRAG_RUN_NEO4J_INTEGRATION=1` and
+`GRAPHRAG_TEST_NEO4J_ISOLATED=1`. Supply all four connection settings for
+a dedicated test database through `GRAPHRAG_TEST_NEO4J_URI`,
+`GRAPHRAG_TEST_NEO4J_USERNAME`, `GRAPHRAG_TEST_NEO4J_PASSWORD`, and
+`GRAPHRAG_TEST_NEO4J_DATABASE`. The isolation flag records your confirmation
+that the target is dedicated to testing. The suite cannot independently verify
+that the target is separate from the application database.
+
+```text
+python -m pytest tests/integration
+```
+
+The CLI tests stage a temporary package and configuration. They check the real
+command's output against the stored graph, verify identity constraint
+enforcement, and exercise replay after a partial failure. They use only the
+explicit test connection settings. Generated IDs can overlap across seeds, so
+run the suite serially per test database. If a generated identity already
+exists, the test fails before writing or cleaning up any graph records. Tests
+clean up their exact identities and retain the shared identity constraints.
 
 ## Project status
 

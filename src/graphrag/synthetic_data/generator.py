@@ -299,7 +299,7 @@ def generate_initial_dataset(config: SyntheticDataConfig) -> SyntheticDataset:
         if not eligible_tech:
             raise ValueError("selected technology catalog cannot provide employee experience")
         rng.shuffle(eligible_tech)
-        chosen_tech = set(eligible_tech[:min(3, len(eligible_tech))])
+        chosen_tech = eligible_tech[:3]
         for technology_name in chosen_tech:
             relationships.append(Relationship(
                 relationship_type="HAS_EXPERIENCE_WITH", source_type="Employee", source_id=employee.employee_id,
