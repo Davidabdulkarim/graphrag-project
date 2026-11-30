@@ -1,35 +1,81 @@
 # GraphRAG with Neo4j
 
-A graph-first GraphRAG project for building a knowledge graph from documents and answering questions through Cypher, graph traversal, and multi-hop relationships. Neo4j is the system's central knowledge store. OpenAI is used for structured extraction and for generating answers from retrieved evidence.
-
-The project is developed incrementally, with a focus on traceable sources, reproducibility, and clear architectural decisions.
-
-## Technology
-
-- Python 3.11 or later
-- Neo4j Community 5, running locally through Docker Compose
-- OpenAI API for entity extraction, relationship extraction, and answer generation
-- Cypher for graph construction and retrieval
-
-## Getting started
-
-1. Application settings are stored in `config.yml`. Copy `.env.example` to `.env`, set a local Neo4j password, and add an OpenAI API key when using API features. Secrets are read only from `.env` or environment variables.
-2. Start the database: `docker compose up -d neo4j`
-3. Install the project: `python -m pip install -e .`
-4. Verify the database connection: `graphrag check-db`
-
-Neo4j Browser is available locally at `http://localhost:7474`. Use the username from `config.yml` and the password from `.env`.
+This project builds a Neo4j-backed knowledge graph as the foundation for graph-based question answering. The current implementation generates a synthetic enterprise dataset in memory, validates it, and imports it into Neo4j. The graph includes employees, departments, projects, skills, technologies, clients, and offices, with directed relationships between them.
 
 ## Project status
 
-The project is under active development. The current foundation includes configuration, a local Neo4j environment, and a connectivity command. Document ingestion, extraction, graph construction, graph-based retrieval, and evaluation are planned for subsequent iterations.
+**Implemented features** include application configuration, local Neo4j connectivity, seeded generation of the initial synthetic dataset (Dataset 1), graph validation, identity constraints, and batched node and relationship ingestion through the CLI and Python APIs.
 
-## Planned milestones
+**Planned work** includes document ingestion with stable source references, OpenAI-based entity and relationship extraction, graph retrieval and multi-hop question answering, source-grounded answers, graph-path visualization, evaluation, and an incremental synthetic dataset.
 
-1. Project foundation and local Neo4j connectivity.
-2. Document ingestion with stable identifiers and source metadata.
-3. Structured entity and relationship extraction with OpenAI.
-4. Idempotent knowledge graph construction in Neo4j with Cypher.
-5. Graph path retrieval and multi-hop question answering.
-6. Source-grounded answers and visualization of retrieved graph paths.
-7. Evaluation of retrieval, source support, and answer quality.
+The ingestion stack uses Python 3.11+, Pydantic, PyYAML, Faker, Neo4j Community 5, the Neo4j Python driver, and Cypher. Docker Compose provides the local database. The OpenAI SDK is declared as a dependency for planned work. The synthetic import requires no OpenAI API key.
+
+## Quickstart
+
+From the repository root, use Python 3.11+ and Docker with the Compose plugin. Create a virtual environment.
+
+```text
+python -m venv .venv
+```
+
+Activate it on Windows with PowerShell.
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+```
+
+Activate it on macOS or Linux with Bash or Zsh.
+
+```bash
+source .venv/bin/activate
+```
+
+If `.env` is missing, create it from [`.env.example`](.env.example) and set a local `NEO4J_PASSWORD` in the new file. The default connection settings are in [`config.yml`](config.yml). This PowerShell example preserves any existing `.env`.
+
+```powershell
+if (-not (Test-Path -LiteralPath .env)) {
+    $template = (Resolve-Path -LiteralPath .env.example).Path
+    $destination = Join-Path -Path $PWD.Path -ChildPath .env
+    [System.IO.File]::Copy($template, $destination, $false)
+}
+```
+
+```text
+python -m pip install -e .
+docker compose up -d neo4j
+docker compose ps neo4j
+graphrag check-db
+graphrag import-synthetic
+```
+
+Wait for Neo4j to become healthy before running the CLI commands. Neo4j Browser is available at `http://localhost:7474`. Sign in with the configured Neo4j username and password. Use the Python environment where you installed the package. You can also run the CLI with `python -m graphrag.cli`.
+
+With the checked-in synthetic configuration and no matching records, the first successful import creates every record.
+
+```text
+Nodes: 106 processed, 106 created
+Relationships: 653 processed, 653 created
+```
+
+A successful repeat with the same input processes the same records and creates none.
+
+```text
+Nodes: 106 processed, 0 created
+Relationships: 653 processed, 0 created
+```
+
+Import creates and verifies the identity constraints automatically. To run that step on its own, use `graphrag init-constraints`. Run imports one at a time and use a database intended for the dataset. Matching records have their properties replaced.
+
+## Testing
+
+```text
+python -m pip install -e ".[dev]"
+python -m pytest
+```
+
+See [integration testing in the ingestion guide](docs/neo4j-ingestion.md#testing) for the opt-in Neo4j tests.
+
+## Documentation
+
+- [Neo4j ingestion guide](docs/neo4j-ingestion.md) covers architecture, configuration, CLI and Python usage, failure recovery, security boundaries, and testing.
+- Architecture decisions cover [graph identity](docs/adr/0001-graph-identity.md), [batch transactions and replay](docs/adr/0002-batched-transactions-and-replay.md), and [property replacement](docs/adr/0003-property-snapshot-semantics.md).
