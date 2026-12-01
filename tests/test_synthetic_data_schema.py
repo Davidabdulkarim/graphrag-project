@@ -1,11 +1,14 @@
 """Validation tests for synthetic dataset configuration and graph schema."""
 
 from datetime import date
+import os
 
 import pytest
+import yaml
 from pydantic import ValidationError
 
-from graphrag.synthetic_data.config import load_synthetic_data_config
+from graphrag.synthetic_data import config as synthetic_config
+from graphrag.synthetic_data.config import SyntheticDataConfig, load_synthetic_data_config
 from graphrag.synthetic_data.schema import (
     Employee,
     EmploymentStatus,
@@ -24,16 +27,115 @@ def test_loads_development_configuration():
     assert config.reference_date == date(2026, 11, 26)
 
 
-def test_configuration_rejects_bad_counts_unknown_fields_and_nested_paths(tmp_path):
+def test_configuration_rejects_bad_counts(tmp_path):
     path = tmp_path / "synthetic_data.yml"
     path.write_text(
         "schema_version: '1'\nseed: 1\nreference_date: 2026-01-01\n"
         "counts: {employees: 0, departments: 1, projects: 1, skills: 1, technologies: 1, clients: 1, offices: 1}\n"
-        "ground_truth_dir: data\ndocuments_dir: data/docs\n",
+        "ground_truth_dir: data/ground_truth\ndocuments_dir: data/documents\n",
         encoding="utf-8",
     )
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError, match=r"counts\.employees"):
         load_synthetic_data_config(path)
+
+
+@pytest.fixture
+def output_config(tmp_path, monkeypatch):
+    project_root = tmp_path / "project"
+    project_root.mkdir()
+    monkeypatch.setattr(synthetic_config, "PROJECT_ROOT", project_root)
+    return {
+        "schema_version": "1",
+        "seed": 1,
+        "reference_date": date(2026, 1, 1),
+        "counts": dict.fromkeys(
+            ("employees", "departments", "projects", "skills", "technologies", "clients", "offices"), 1
+        ),
+        "ground_truth_dir": "data/ground_truth",
+        "documents_dir": "data/documents",
+    }
+
+
+@pytest.mark.parametrize(
+    ("truth", "documents"),
+    [
+        ("data/documents", "data/other/../documents"),
+        ("data", "data/documents"),
+        ("data/documents", "data"),
+    ],
+    ids=["parent-component-alias", "truth-is-parent", "documents-is-parent"],
+)
+def test_configuration_rejects_overlapping_output_paths(output_config, truth, documents):
+    output_config.update(ground_truth_dir=truth, documents_dir=documents)
+
+    with pytest.raises(ValidationError, match="ground_truth_dir and documents_dir must be separate directories"):
+        SyntheticDataConfig.model_validate(output_config)
+
+
+def test_relative_outputs_use_project_root_with_custom_yaml(output_config, tmp_path, monkeypatch):
+    config_directory = tmp_path / "configs"
+    config_directory.mkdir()
+    output_config["documents_dir"] = str(synthetic_config.PROJECT_ROOT / "data" / "ground_truth")
+    (config_directory / "custom.yml").write_text(yaml.safe_dump(output_config), encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(ValidationError, match="ground_truth_dir and documents_dir must be separate directories"):
+        load_synthetic_data_config("configs/custom.yml")
+
+
+def test_configuration_preserves_distinct_missing_output_paths(output_config):
+    output_config["ground_truth_dir"] = "data/other/../ground_truth"
+
+    config = SyntheticDataConfig.model_validate(output_config)
+
+    assert config.ground_truth_dir == output_config["ground_truth_dir"]
+    assert config.documents_dir == output_config["documents_dir"]
+    assert not (synthetic_config.PROJECT_ROOT / "data").exists()
+
+
+def test_configuration_rejects_output_directory_symlink_alias(output_config):
+    target = synthetic_config.PROJECT_ROOT / "data" / "documents"
+    target.mkdir(parents=True)
+    link = target.with_name("ground_truth")
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except (NotImplementedError, OSError):
+        pytest.skip("directory symlink creation is unavailable")
+
+    with pytest.raises(ValidationError, match="ground_truth_dir and documents_dir must be separate directories"):
+        SyntheticDataConfig.model_validate(output_config)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires native Windows path semantics")
+@pytest.mark.parametrize("field", ["ground_truth_dir", "documents_dir"])
+@pytest.mark.parametrize(
+    "path",
+    [r"{drive}data\output", r"\data\output", "/data/output"],
+    ids=["drive-relative", "backslash-rooted", "slash-rooted"],
+)
+def test_configuration_rejects_ambiguous_windows_output_paths(output_config, field, path):
+    output_config[field] = path.format(drive=synthetic_config.PROJECT_ROOT.drive)
+
+    with pytest.raises(ValidationError, match=rf"{field} must be project-root-relative or fully absolute"):
+        SyntheticDataConfig.model_validate(output_config)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires native Windows path semantics")
+def test_configuration_accepts_distinct_relative_and_absolute_windows_paths(output_config, tmp_path):
+    output_config["documents_dir"] = str(tmp_path / "external" / "documents")
+
+    config = SyntheticDataConfig.model_validate(output_config)
+
+    assert config.ground_truth_dir == output_config["ground_truth_dir"]
+    assert config.documents_dir == output_config["documents_dir"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires native Windows path semantics")
+def test_configuration_rejects_windows_alias_with_different_case_and_slashes(output_config):
+    output_config["ground_truth_dir"] = r"DATA\DOCUMENTS"
+
+    with pytest.raises(ValidationError, match="ground_truth_dir and documents_dir must be separate directories"):
+        SyntheticDataConfig.model_validate(output_config)
 
 
 def test_config_requires_mapping(tmp_path):

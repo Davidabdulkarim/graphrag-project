@@ -9,6 +9,16 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
 
+def _resolve_output_path(value: str, field: str) -> Path:
+    path = Path(value)
+    if path.anchor and not path.is_absolute():
+        raise ValueError(f"{field} must be project-root-relative or fully absolute")
+    try:
+        return (PROJECT_ROOT / path).resolve(strict=False)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError(f"{field} could not be resolved as an output directory") from exc
+
+
 class EntityCounts(BaseModel):
     """Requested number of each business entity in the combined dataset."""
 
@@ -38,8 +48,8 @@ class SyntheticDataConfig(BaseModel):
 
     @model_validator(mode="after")
     def outputs_are_separate(self) -> "SyntheticDataConfig":
-        truth = Path(self.ground_truth_dir)
-        documents = Path(self.documents_dir)
+        truth = _resolve_output_path(self.ground_truth_dir, "ground_truth_dir")
+        documents = _resolve_output_path(self.documents_dir, "documents_dir")
         if truth == documents or truth in documents.parents or documents in truth.parents:
             raise ValueError("ground_truth_dir and documents_dir must be separate directories")
         return self

@@ -48,6 +48,8 @@ Follow the [README quickstart](../README.md#quickstart) to install the package a
 
 The application settings and default synthetic YAML are loaded relative to the source checkout in the documented editable install. An explicit relative `--synthetic-config` path is resolved from the current working directory. To try a custom configuration, copy `synthetic_data.yml` to `custom-synthetic.yml` and review its settings before running the import.
 
+Relative `ground_truth_dir` and `documents_dir` values are relative to the project root, even when the YAML file is elsewhere. Fully absolute paths are also supported, including drive-qualified and UNC paths on Windows. Windows drive-relative paths such as `C:data\documents` and rooted paths such as `\data\documents` and `/data/documents` are rejected. The resolved directories must be distinct and neither may contain the other. The directories can be missing at validation time.
+
 ```text
 graphrag import-synthetic --synthetic-config ./custom-synthetic.yml --batch-size 250
 python -m graphrag.cli import-synthetic --help
