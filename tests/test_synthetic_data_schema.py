@@ -121,6 +121,67 @@ def test_configuration_rejects_ambiguous_windows_output_paths(output_config, fie
 
 
 @pytest.mark.skipif(os.name != "nt", reason="requires native Windows path semantics")
+@pytest.mark.parametrize("field", ["ground_truth_dir", "documents_dir"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        r"\\?\C:\data\output",
+        "//?/UNC/example.invalid/share/output",
+        r"/\./PIPE/output",
+        r"\??\C:\data\output",
+        r"\\??\C:\data\output",
+    ],
+    ids=["extended-drive", "extended-unc", "device", "nt-prefix", "unc-shaped-nt-prefix"],
+)
+def test_configuration_rejects_windows_namespace_paths_before_resolution(output_config, monkeypatch, field, path):
+    output_config[field] = path
+    resolved_paths = []
+
+    def record_resolution(path, *, strict):
+        resolved_paths.append(path)
+        return path
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(synthetic_config.PROJECT_ROOT), "resolve", record_resolution)
+        with pytest.raises(ValidationError, match=rf"{field} cannot use a Windows extended-length or device path"):
+            SyntheticDataConfig.model_validate(output_config)
+
+    expected_paths = []
+    if field == "documents_dir":
+        expected_paths.append(synthetic_config.PROJECT_ROOT / output_config["ground_truth_dir"])
+    assert resolved_paths == expected_paths
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires native Windows path semantics")
+def test_configuration_rejects_extended_windows_alias_of_missing_output(output_config):
+    output_path = synthetic_config.PROJECT_ROOT / "missing" / "output"
+    assert not output_path.exists()
+    output_config.update(ground_truth_dir=str(output_path), documents_dir=f"\\\\?\\{output_path}")
+
+    with pytest.raises(ValidationError, match="documents_dir cannot use a Windows extended-length or device path"):
+        SyntheticDataConfig.model_validate(output_config)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires native Windows path semantics")
+def test_configuration_accepts_standard_unc_output_path(output_config, monkeypatch):
+    unc_path = r"\\example.invalid\share\output"
+    output_config["documents_dir"] = unc_path
+    resolved_paths = []
+
+    def record_resolution(path, *, strict):
+        resolved_paths.append(path)
+        return path
+
+    path_type = type(synthetic_config.PROJECT_ROOT)
+    with monkeypatch.context() as patch:
+        patch.setattr(path_type, "resolve", record_resolution)
+        config = SyntheticDataConfig.model_validate(output_config)
+
+    assert config.documents_dir == unc_path
+    assert resolved_paths[-1] == path_type(unc_path)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires native Windows path semantics")
 def test_configuration_accepts_distinct_relative_and_absolute_windows_paths(output_config, tmp_path):
     output_config["documents_dir"] = str(tmp_path / "external" / "documents")
 

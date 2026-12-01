@@ -11,12 +11,16 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
 
 def _resolve_output_path(value: str, field: str) -> Path:
+    windows_path = value.replace("/", "\\") if os.name == "nt" else None
+    if windows_path is not None and windows_path.startswith(("\\\\?\\", "\\\\.\\", "\\??\\", "\\\\??\\")):
+        raise ValueError(f"{field} cannot use a Windows extended-length or device path")
+
     path = Path(value)
     if path.anchor and not path.is_absolute():
         raise ValueError(f"{field} must be project-root-relative or fully absolute")
-    if os.name == "nt":
+    if windows_path is not None:
         # Inspect the original spelling, including names within a UNC anchor.
-        components = value.replace("/", "\\").split("\\")
+        components = windows_path.split("\\")
         if any(part not in (".", "..") and part.endswith((".", " ")) for part in components):
             raise ValueError(f"{field} cannot contain Windows path components ending in a dot or space")
     try:

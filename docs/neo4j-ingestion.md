@@ -50,7 +50,9 @@ The application settings and default synthetic YAML are loaded relative to the s
 
 Relative `ground_truth_dir` and `documents_dir` values are relative to the project root, even when the YAML file is elsewhere. Fully absolute paths are also supported, including drive-qualified and UNC paths on Windows. Windows drive-relative paths such as `C:data\documents` and rooted paths such as `\data\documents` and `/data/documents` are rejected. The resolved directories must be distinct and neither may contain the other. The directories can be missing at validation time.
 
-On Windows, output path components ending in a dot or space are rejected, including intermediate directories and UNC server and share names. The navigation components `.` and `..` are allowed. This validation also applies before the output directories exist.
+On Windows, output path components ending in a dot or space are rejected, including intermediate directories and UNC server and share names. The navigation components `.` and `..` are allowed. Extended-length and device namespace paths with the prefixes `\\?\`, `\\.\`, `\??\`, or `\\??\` are rejected before filesystem resolution, including alternate slash spellings. These checks also apply before the output directories exist.
+
+The overlap check compares resolved paths at validation time. On Windows, drive mappings, UNC server or share aliases, and unresolved short names can refer to the same storage under different resolved spellings. Later changes to symlinks or junctions can also change the result. Windows path comparison treats case-only differences as equal. DOS-reserved names and alternate data stream syntax have no dedicated validation.
 
 ```text
 graphrag import-synthetic --synthetic-config ./custom-synthetic.yml --batch-size 250
