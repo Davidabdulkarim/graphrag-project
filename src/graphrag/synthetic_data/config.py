@@ -1,6 +1,7 @@
 """Validated settings for reproducible synthetic dataset generation."""
 
 from datetime import date
+import os
 from pathlib import Path
 
 import yaml
@@ -13,6 +14,11 @@ def _resolve_output_path(value: str, field: str) -> Path:
     path = Path(value)
     if path.anchor and not path.is_absolute():
         raise ValueError(f"{field} must be project-root-relative or fully absolute")
+    if os.name == "nt":
+        # Inspect the original spelling, including names within a UNC anchor.
+        components = value.replace("/", "\\").split("\\")
+        if any(part not in (".", "..") and part.endswith((".", " ")) for part in components):
+            raise ValueError(f"{field} cannot contain Windows path components ending in a dot or space")
     try:
         return (PROJECT_ROOT / path).resolve(strict=False)
     except (OSError, RuntimeError, ValueError) as exc:

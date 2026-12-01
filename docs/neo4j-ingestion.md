@@ -50,6 +50,8 @@ The application settings and default synthetic YAML are loaded relative to the s
 
 Relative `ground_truth_dir` and `documents_dir` values are relative to the project root, even when the YAML file is elsewhere. Fully absolute paths are also supported, including drive-qualified and UNC paths on Windows. Windows drive-relative paths such as `C:data\documents` and rooted paths such as `\data\documents` and `/data/documents` are rejected. The resolved directories must be distinct and neither may contain the other. The directories can be missing at validation time.
 
+On Windows, output path components ending in a dot or space are rejected, including intermediate directories and UNC server and share names. The navigation components `.` and `..` are allowed. This validation also applies before the output directories exist.
+
 ```text
 graphrag import-synthetic --synthetic-config ./custom-synthetic.yml --batch-size 250
 python -m graphrag.cli import-synthetic --help

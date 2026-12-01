@@ -84,7 +84,7 @@ def test_relative_outputs_use_project_root_with_custom_yaml(output_config, tmp_p
 
 
 def test_configuration_preserves_distinct_missing_output_paths(output_config):
-    output_config["ground_truth_dir"] = "data/other/../ground_truth"
+    output_config["ground_truth_dir"] = "data/./other/../ground_truth"
 
     config = SyntheticDataConfig.model_validate(output_config)
 
@@ -136,6 +136,52 @@ def test_configuration_rejects_windows_alias_with_different_case_and_slashes(out
 
     with pytest.raises(ValidationError, match="ground_truth_dir and documents_dir must be separate directories"):
         SyntheticDataConfig.model_validate(output_config)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires native Windows path semantics")
+@pytest.mark.parametrize("field", ["ground_truth_dir", "documents_dir"])
+@pytest.mark.parametrize("absolute", [False, True], ids=["relative", "absolute"])
+@pytest.mark.parametrize(
+    "path",
+    ["data/missing.", "data/missing ", r"data\missing.\output", "data/missing /output"],
+    ids=["final-dot", "final-space", "intermediate-dot", "intermediate-space"],
+)
+def test_configuration_rejects_windows_output_components_with_trailing_dots_or_spaces(
+    output_config, field, absolute, path,
+):
+    project_root = synthetic_config.PROJECT_ROOT
+    assert not (project_root / "data").exists()
+    output_config[field] = f"{project_root}{os.sep}{path}" if absolute else path
+
+    with pytest.raises(ValidationError, match=rf"{field} cannot contain Windows path components"):
+        SyntheticDataConfig.model_validate(output_config)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires native Windows path semantics")
+@pytest.mark.parametrize(
+    "path", [r"\\example.invalid.\share\output", r"\\example.invalid\share \output"],
+    ids=["server-dot", "share-space"],
+)
+def test_configuration_rejects_windows_unc_components_before_resolution(output_config, monkeypatch, path):
+    output_config["ground_truth_dir"] = path
+
+    def unexpected_resolution(*args, **kwargs):
+        pytest.fail("Invalid UNC path reached filesystem resolution")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(synthetic_config.PROJECT_ROOT), "resolve", unexpected_resolution)
+        with pytest.raises(ValidationError, match="ground_truth_dir cannot contain Windows path components"):
+            SyntheticDataConfig.model_validate(output_config)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires native POSIX path semantics")
+def test_configuration_accepts_posix_output_components_with_trailing_dots_or_spaces(output_config):
+    output_config.update(ground_truth_dir="data/ground_truth.", documents_dir="data/documents ")
+
+    config = SyntheticDataConfig.model_validate(output_config)
+
+    assert config.ground_truth_dir == output_config["ground_truth_dir"]
+    assert config.documents_dir == output_config["documents_dir"]
 
 
 def test_config_requires_mapping(tmp_path):
