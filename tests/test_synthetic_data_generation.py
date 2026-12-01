@@ -1,6 +1,6 @@
 """Tests for curated catalogs and deterministic initial dataset generation."""
 
-from datetime import timedelta
+from datetime import date, timedelta
 import os
 from pathlib import Path
 import subprocess
@@ -194,6 +194,44 @@ def test_projects_have_all_relationships_competencies_and_workload_invariants():
         assert any(edge.relationship_type == "WORKS_ON" and edge.source_id == manager.source_id for edge in relations)
         assert len([edge for edge in relations if edge.relationship_type == "OWNS"]) == 1
     validate_project_dataset(graph, config().reference_date)
+
+
+@pytest.mark.parametrize(
+    ("first_end_day", "expected"),
+    [(2, True), (3, False)],
+    ids=["adjacent", "overlap-on-inclusive-end"],
+)
+def test_assignment_fits_across_assignment_changeover(first_end_day, expected):
+    january_1 = date(2026, 1, 1)
+    january_3 = date(2026, 1, 3)
+    january_4 = date(2026, 1, 4)
+    workloads = {
+        "employee": [
+            (january_1, date(2026, 1, first_end_day), 60.0),
+            (january_3, january_4, 60.0),
+        ],
+    }
+
+    assert _assignment_fits("employee", january_1, january_4, 30.0, workloads) is expected
+
+
+@pytest.mark.parametrize(
+    ("allocation", "expected"),
+    [(40.0, True), (40.0000005, True), (40.000002, False)],
+    ids=["exactly-100", "within-tolerance", "above-tolerance"],
+)
+def test_assignment_fits_at_allocation_limit(allocation, expected):
+    january_3 = date(2026, 1, 3)
+    january_4 = date(2026, 1, 4)
+    workloads = {"employee": [(date(2026, 1, 1), january_3, 60.0)]}
+
+    assert _assignment_fits("employee", january_3, january_4, allocation, workloads) is expected
+
+
+def test_assignment_fits_on_latest_representable_date():
+    workloads = {"employee": [(date.max, date.max, 60.0)]}
+
+    assert _assignment_fits("employee", date.max, date.max, 40.0, workloads)
 
 
 def test_project_dependency_cycle_and_overlapping_allocation_are_rejected():

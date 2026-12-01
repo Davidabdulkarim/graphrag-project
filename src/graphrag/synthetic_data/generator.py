@@ -1,5 +1,6 @@
 """Deterministic initial synthetic dataset and organizational graph generation."""
 
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, timedelta
 import random
@@ -90,12 +91,16 @@ def _assignment_fits(
     employee_id: str, start: date, end: date, allocation: float,
     workloads: dict[str, list[tuple[date, date, float]]],
 ) -> bool:
-    events: list[tuple[date, float]] = [(start, allocation), (end + timedelta(days=1), -allocation)]
+    changes_by_date: dict[date, float] = defaultdict(float)
+    changes_by_date[start] = allocation
     for old_start, old_end, old_allocation in workloads.get(employee_id, []):
         if old_start <= end and start <= old_end:
-            events.extend(((max(start, old_start), old_allocation), (min(end, old_end) + timedelta(days=1), -old_allocation)))
+            changes_by_date[max(start, old_start)] += old_allocation
+            # An assignment releases its allocation the day after its inclusive end.
+            if old_end < end:
+                changes_by_date[old_end + timedelta(days=1)] -= old_allocation
     active = 0.0
-    for _, change in sorted(events, key=lambda event: (event[0], -event[1])):
+    for _, change in sorted(changes_by_date.items()):
         active += change
         if active > 100.000001:
             return False
