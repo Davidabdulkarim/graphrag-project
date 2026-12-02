@@ -8,7 +8,7 @@ This project builds a Neo4j-backed knowledge graph as the foundation for graph-b
 
 **Planned work** includes document ingestion with stable source references, OpenAI-based entity and relationship extraction, question answering, source-grounded answers, graph-path visualization, evaluation, and an incremental synthetic dataset.
 
-The ingestion stack uses Python 3.11+, Pydantic, PyYAML, Faker, Neo4j Community 5, the Neo4j Python driver, and Cypher. Docker Compose provides the local database. The OpenAI SDK is declared as a dependency for planned work. The synthetic import requires no OpenAI API key.
+The ingestion stack uses Python 3.11+, Pydantic, PyYAML, Faker, Neo4j Community 5.26 LTS, the Neo4j Python driver, and Cypher. Docker Compose provides the local database. The OpenAI SDK is declared as a dependency for planned work. The synthetic import requires no OpenAI API key.
 
 ## Quickstart
 

@@ -191,7 +191,7 @@ try {
     foreach ($key in $settings.Keys) {
         [Environment]::SetEnvironmentVariable($key, $settings[$key], "Process")
     }
-    docker run --rm -d --name $container -p 127.0.0.1:17687:7687 -e NEO4J_AUTH neo4j:5-community
+    docker run --rm -d --name $container -p 127.0.0.1:17687:7687 -e NEO4J_AUTH neo4j:5.26.34-community
     if ($LASTEXITCODE -ne 0) { throw "Could not start the disposable Neo4j container." }
 
     $ready = $false
