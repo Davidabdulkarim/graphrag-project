@@ -11,5 +11,3 @@ counts:
   technologies: 15
   clients: 10
   offices: 3
-ground_truth_dir: data/ground_truth
-documents_dir: data/documents

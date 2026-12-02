@@ -27,7 +27,6 @@ def config(seed=77):
         initial_entity_fraction=0.8,
         counts=EntityCounts(employees=30, departments=5, projects=12, skills=20,
                             technologies=12, clients=8, offices=4),
-        ground_truth_dir="data/ground_truth", documents_dir="data/documents",
     )
 
 
@@ -164,7 +163,6 @@ def test_curated_catalogs_cover_production_targets_and_reject_insufficient_capac
         schema_version="1.0", seed=1, reference_date="2026-01-01",
         counts=EntityCounts(employees=1000, departments=50, projects=2000, skills=200,
                             technologies=100, clients=150, offices=10),
-        ground_truth_dir="truth", documents_dir="documents",
     )
     validate_catalog_capacity(production)
     for key, requested in (("departments", 51), ("offices", 11),

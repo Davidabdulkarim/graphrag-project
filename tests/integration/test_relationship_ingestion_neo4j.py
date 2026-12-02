@@ -154,7 +154,6 @@ def _valid_dataset(prefix: str) -> tuple[SyntheticDataset, date]:
         schema_version="1.0", seed=92, reference_date=reference_date,
         counts=EntityCounts(employees=30, departments=5, projects=12, skills=20,
                             technologies=12, clients=8, offices=4),
-        ground_truth_dir="data/ground_truth", documents_dir="data/documents",
     )
     generated = generate_initial_dataset(config)
     new_ids = {
