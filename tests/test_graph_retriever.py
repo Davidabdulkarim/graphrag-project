@@ -3,7 +3,6 @@ from unittest.mock import Mock
 
 import pytest
 from neo4j.exceptions import ServiceUnavailable
-from neo4j.time import Date
 
 from graphrag import graph_retriever as retrieval
 from graphrag.retrieval_models import ChainTermination, CoverageAssessment, IssueCode, LookupStatus
@@ -31,7 +30,7 @@ def _employee(identifier, *, matches=1, labels=None):
 def _assignment(identifier, **kwargs):
     return {
         "endpoint": _employee(identifier, **kwargs), "edge_count": 1, "role": "Engineer",
-        "allocation": 25.0, "start_date": Date(2026, 1, 1), "end_date": Date(2026, 2, 1),
+        "allocation": 25.0, "start_date": "2026-01-01", "end_date": "2026-02-01",
     }
 
 

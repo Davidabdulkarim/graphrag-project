@@ -3,13 +3,13 @@
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from datetime import date
 from heapq import nsmallest
 from math import isfinite
 from typing import Any, TypeVar
 
 from neo4j import ManagedTransaction, Session, unit_of_work
 from neo4j.exceptions import DriverError, Neo4jError
-from neo4j.time import Date
 
 from graphrag.retrieval_models import (
     ChainTermination,
@@ -123,7 +123,8 @@ def _staffing_query(
     endpoint = _node_projection("endpoint", label, *fields)
     properties = (
         ", edge.role AS role, edge.allocation_percentage AS allocation, "
-        "edge.start_date AS start_date, edge.end_date AS end_date"
+        "CASE WHEN edge.start_date IS :: DATE NOT NULL THEN toString(edge.start_date) END AS start_date, "
+        "CASE WHEN edge.end_date IS :: DATE NOT NULL THEN toString(edge.end_date) END AS end_date"
         if assignment
         else ""
     )
@@ -242,21 +243,23 @@ def _single_staffing_endpoint(
 def _assignment(edge: _StaffingEdge, project_id: str) -> ProjectAssignment | None:
     role = edge.properties["role"]
     allocation = edge.properties["allocation"]
-    start = edge.properties["start_date"]
-    end = edge.properties["end_date"]
     if not (
         _text(role)
         and type(allocation) in (int, float)
         and isfinite(allocation)
         and 0 < allocation <= 100
-        and isinstance(start, Date)
-        and isinstance(end, Date)
-        and start <= end
     ):
+        return None
+    try:
+        start = date.fromisoformat(edge.properties["start_date"])
+        end = date.fromisoformat(edge.properties["end_date"])
+    except (TypeError, ValueError):
+        return None
+    if start > end:
         return None
     employee = _employee(edge.endpoint)
     return ProjectAssignment(
-        employee, role, float(allocation), start.to_native(), end.to_native(),
+        employee, role, float(allocation), start, end,
         _edge("Employee", employee.employee_id, "WORKS_ON", "Project", project_id),
     )
 

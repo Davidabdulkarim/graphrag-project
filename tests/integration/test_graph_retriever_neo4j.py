@@ -1,14 +1,20 @@
 """Opt-in live retrieval tests for a dedicated Neo4j instance."""
 
 import os
+from time import perf_counter, sleep
 from uuid import uuid4
 
 import pytest
-from neo4j import GraphDatabase
+from neo4j import GraphDatabase, ManagedTransaction
+from neo4j.exceptions import Neo4jError
 
+from graphrag import graph_retriever as retrieval
 from graphrag.constraints import initialize_constraints
 from graphrag.graph_retriever import get_management_chain, get_project_staffing, get_recorded_skill_coverage
+from graphrag.ingestion import ingest_dataset
 from graphrag.retrieval_models import ChainTermination, CoverageAssessment, IssueCode, LookupStatus
+from graphrag.synthetic_data.config import load_synthetic_data_config
+from graphrag.synthetic_data.generator import SyntheticDataset, generate_initial_dataset
 from graphrag.synthetic_data.graph_mapping import ENTITY_ID_FIELDS
 
 
@@ -69,35 +75,98 @@ def _run(graph, query, **params):
     session.run(query, prefix=prefix, **params).consume()
 
 
-def test_staffing_returns_evidence_and_checks_edges_beyond_the_cutoff(constrained_graph):
+def _operators(plan):
+    yield plan["operatorType"].split("@")[0]
+    for child in plan.get("children", ()):
+        yield from _operators(child)
+
+
+@pytest.fixture(autouse=True)
+def profile_retrieval(request, monkeypatch):
+    if os.getenv("GRAPHRAG_TEST_RETRIEVAL_PROFILE") != "1":
+        yield
+        return
+    queries = {
+        retrieval._PROJECT_ANCHOR: "project",
+        retrieval._EMPLOYEE_ANCHOR: "employee",
+        retrieval._OWNERS: "owners",
+        retrieval._MANAGERS: "managers",
+        retrieval._ASSIGNMENTS: "assignments",
+        retrieval._REPORTS_TO: "reports",
+        retrieval._REQUIREMENTS: "requirements",
+        retrieval._SKILL_CANDIDATES: "candidates",
+    }
+    original = ManagedTransaction.run
+    samples = []
+
+    def run(tx, query, *args, **kwargs):
+        if query not in queries:
+            return original(tx, query, *args, **kwargs)
+        start = perf_counter()
+        result = original(tx, "PROFILE " + query, *args, **kwargs)
+        records = list(result)
+        plan = result.consume().profile
+        samples.append((queries[query], len(records), (perf_counter() - start) * 1000, set(_operators(plan))))
+        return iter(records)
+
+    monkeypatch.setattr(ManagedTransaction, "run", run)
+    yield
+    for name in sorted({sample[0] for sample in samples}):
+        selected = [(rows, ms, ops) for query_name, rows, ms, ops in samples if query_name == name]
+        operators = sorted(set().union(*(ops for _, _, ops in selected)))
+        print(
+            f"PROFILE {request.node.name} {name} calls={len(selected)} "
+            f"rows={sum(rows for rows, _, _ in selected)} "
+            f"ms={sum(ms for _, ms, _ in selected):.1f} operators={','.join(operators)}"
+        )
+
+
+@pytest.mark.parametrize("valid_count", [100, 101])
+def test_staffing_returns_evidence_and_checks_edges_beyond_the_cutoff(constrained_graph, valid_count):
     _run(constrained_graph, """
         CREATE (p:Project {project_id: $prefix + 'p', name: 'Payroll', status: 'cancelled',
                            budget: 123, retrieval_fixture: $prefix})
         CREATE (:Department {department_id: $prefix + 'd', name: 'Finance',
                              retrieval_fixture: $prefix})-[:OWNS]->(p)
-        WITH p UNWIND range(1000, 1100) AS ordinal
+        WITH p UNWIND range(1000, 999 + $valid_count) AS ordinal
         CREATE (e:Employee {employee_id: $prefix + toString(ordinal), first_name: 'Ada',
                            last_name: 'Ng', job_title: 'Engineer', email: 'private@example.invalid',
                            retrieval_fixture: $prefix})
         CREATE (e)-[:WORKS_ON """ + _ASSIGNMENT + """]->(p)
-        FOREACH (_ IN CASE WHEN ordinal = 1100 THEN [1] ELSE [] END | CREATE (e)-[:MANAGES]->(p))
+        FOREACH (_ IN CASE WHEN ordinal = 999 + $valid_count THEN [1] ELSE [] END | CREATE (e)-[:MANAGES]->(p))
         WITH DISTINCT p
         CREATE (:Wrong {employee_id: $prefix + 'zz', retrieval_fixture: $prefix})-[:WORKS_ON]->(p)
-    """)
+    """, valid_count=valid_count)
     session, prefix = constrained_graph
     result = get_project_staffing(session, prefix + "p")
     assert result == get_project_staffing(session, prefix + "p")
     assert result.owner.department.name == "Finance"
     assert result.owner.evidence.relationship_type == "OWNS"
-    assert result.manager.employee.employee_id == prefix + "1100"
+    assert result.manager.employee.employee_id == prefix + str(999 + valid_count)
     assert result.manager.evidence.relationship_type == "MANAGES"
     assert result.project.status == "cancelled"
     assert len(result.assignments) == 100
-    assert result.truncated
+    assert result.truncated == (valid_count == 101)
     assert result.assignments[-1].employee.employee_id == prefix + "1099"
     assert result.assignments[0].start_date.isoformat() == "2026-01-01"
     assert {issue.code for issue in result.issues} == {IssueCode.MALFORMED_ENDPOINT}
     assert "private@example.invalid" not in repr(result)
+
+
+def test_staffing_reports_out_of_range_dates_and_rejects_strings(constrained_graph):
+    _run(constrained_graph, """
+        CREATE (p:Project {project_id: $prefix + 'p', name: 'Payroll', status: 'active', retrieval_fixture: $prefix})
+        WITH p UNWIND ['unrepresentable', 'string'] AS kind
+        CREATE (e:Employee {employee_id: $prefix + kind, first_name: 'Ada', last_name: 'Ng',
+                            job_title: 'Engineer', retrieval_fixture: $prefix})
+        CREATE (e)-[a:WORKS_ON {role: 'Engineer', allocation_percentage: 25.0,
+                               end_date: date('2026-02-01')}]->(p)
+        SET a.start_date = CASE WHEN kind = 'string' THEN '2026-01-01' ELSE date({year: 0, month: 1, day: 1}) END
+    """)
+    session, prefix = constrained_graph
+    result = get_project_staffing(session, prefix + "p")
+    assert result.lookup == LookupStatus.FOUND and not result.assignments
+    assert next(issue.count for issue in result.issues if issue.code == IssueCode.MALFORMED_PROPERTIES) == 2
 
 
 def test_staffing_rejects_ambiguous_stored_identifiers(unconstrained_graph):
@@ -139,8 +208,8 @@ def test_reporting_chain_preserves_direction_and_checks_depth(constrained_graph,
     assert tuple(
         (hop.evidence.source.business_id, hop.evidence.target.business_id) for hop in result.hops
     ) == tuple((prefix + str(i), prefix + str(i + 1)) for i in range(min(depth, 16)))
-    assert get_management_chain(session, prefix + str(depth)).hops == ()
-    assert get_management_chain(session, prefix + str(depth)).termination == ChainTermination.REACHED_CEO
+    ceo = get_management_chain(session, prefix + str(depth))
+    assert ceo.hops == () and ceo.termination == ChainTermination.REACHED_CEO
 
 
 @pytest.mark.parametrize(
@@ -185,7 +254,7 @@ def test_reporting_chain_rejects_manager_with_disconnected_identity_duplicate(un
     assert result.termination == ChainTermination.AMBIGUOUS_IDENTITY and not result.hops
 
 
-@pytest.mark.parametrize("valid_count", [100, 101])
+@pytest.mark.parametrize("valid_count", [100, 101, 1000])
 def test_coverage_assesses_full_scope_before_sorting_and_capping(constrained_graph, valid_count):
     _run(constrained_graph, """
         CREATE (p:Project {project_id: $prefix + 'p', name: 'Payroll', status: 'planned',
@@ -221,7 +290,7 @@ def test_coverage_assesses_full_scope_before_sorting_and_capping(constrained_gra
     session, prefix = constrained_graph
     result = get_recorded_skill_coverage(session, prefix + "p")
     assert result.assessment == CoverageAssessment.ASSESSED
-    assert result.truncated == (valid_count == 101)
+    assert result.truncated == (valid_count > 100)
     assert tuple(item.employee.employee_id for item in result.candidates) == tuple(
         prefix + str(i) for i in range(1000, 1100)
     )
@@ -316,3 +385,74 @@ def test_coverage_never_uses_evidence_at_a_duplicate_skill_node(unconstrained_gr
     result = get_recorded_skill_coverage(session, prefix + "p")
     assert result.assessment == CoverageAssessment.INDETERMINATE and not result.candidates
     assert {issue.code for issue in result.issues} == {IssueCode.AMBIGUOUS_IDENTITY}
+
+
+def test_retrieval_against_completed_dataset(constrained_graph):
+    session, prefix = constrained_graph
+    config = load_synthetic_data_config()
+    generated = generate_initial_dataset(config)
+    dataset = SyntheticDataset(
+        [
+            item.model_copy(update={field: prefix + getattr(item, field)})
+            for item in generated.entities
+            for field in [ENTITY_ID_FIELDS[item.entity_type]]
+        ],
+        [
+            edge.model_copy(update={"source_id": prefix + edge.source_id, "target_id": prefix + edge.target_id})
+            for edge in generated.relationships
+        ],
+    )
+    try:
+        ingest_dataset(session, dataset, config.reference_date)
+    finally:
+        for label, field in ENTITY_ID_FIELDS.items():
+            session.run(
+                f"MATCH (n:{label}) WHERE n.{field} STARTS WITH $prefix SET n.retrieval_fixture = $prefix",
+                prefix=prefix,
+            ).consume()
+
+    project = next(entity for entity in dataset.entities if entity.entity_type == "Project")
+    project_edges = [edge for edge in dataset.relationships if edge.target_id == project.project_id]
+    staffing = get_project_staffing(session, project.project_id)
+    assert not staffing.issues and not staffing.truncated
+    assert staffing.owner.department.department_id == next(
+        edge.source_id for edge in project_edges if edge.relationship_type == "OWNS"
+    )
+    assert staffing.manager.employee.employee_id == next(
+        edge.source_id for edge in project_edges if edge.relationship_type == "MANAGES"
+    )
+    assert tuple(item.employee.employee_id for item in staffing.assignments) == tuple(sorted(
+        edge.source_id for edge in project_edges if edge.relationship_type == "WORKS_ON"
+    ))
+
+    chain = get_management_chain(session, prefix + "EMP-000002")
+    assert chain.termination == ChainTermination.REACHED_CEO
+    assert chain.hops[-1].manager.employee_id == prefix + "EMP-000001"
+
+    coverage = get_recorded_skill_coverage(session, project.project_id)
+    assert coverage.assessment == CoverageAssessment.ASSESSED and not coverage.issues and not coverage.truncated
+    assert {item.employee.employee_id for item in staffing.assignments}.issubset(
+        candidate.employee.employee_id for candidate in coverage.candidates
+    )
+
+
+def test_managed_read_timeout_reaches_server(constrained_graph, monkeypatch):
+    uri, user, password, database = (os.environ[f"GRAPHRAG_TEST_NEO4J_{name}"] for name in _TEST_SETTINGS)
+    monkeypatch.setattr(retrieval, "_TRANSACTION_TIMEOUT", 0.1)
+    failures = []
+
+    def work(tx):
+        tx.run("RETURN 1").consume()
+        sleep(3)
+        try:
+            tx.run("RETURN 2").consume()
+        except Neo4jError as error:
+            failures.append(error.code)
+            raise
+
+    with GraphDatabase.driver(uri, auth=(user, password), max_transaction_retry_time=0) as driver:
+        with driver.session(database=database) as session:
+            with pytest.raises(retrieval.RetrievalError, match=r"^Timeout probe failed \(database\)$"):
+                retrieval._read(session, "Timeout probe", work)
+    assert len(failures) == 1
+    assert failures[0].endswith(".TransactionTimedOutClientConfiguration")

@@ -4,9 +4,9 @@ This project builds a Neo4j-backed knowledge graph as the foundation for graph-b
 
 ## Project status
 
-**Implemented features** include application configuration, local Neo4j connectivity, seeded generation of the initial synthetic dataset (Dataset 1), graph validation, identity constraints, and batched node and relationship ingestion through the CLI and Python APIs.
+**Implemented features** include application configuration, local Neo4j connectivity, seeded generation of the initial synthetic dataset (Dataset 1), graph validation, identity constraints, batched ingestion, and Python graph retrieval for project staffing, management chains, and recorded skill coverage.
 
-**Planned work** includes document ingestion with stable source references, OpenAI-based entity and relationship extraction, graph retrieval and multi-hop question answering, source-grounded answers, graph-path visualization, evaluation, and an incremental synthetic dataset.
+**Planned work** includes document ingestion with stable source references, OpenAI-based entity and relationship extraction, question answering, source-grounded answers, graph-path visualization, evaluation, and an incremental synthetic dataset.
 
 The ingestion stack uses Python 3.11+, Pydantic, PyYAML, Faker, Neo4j Community 5, the Neo4j Python driver, and Cypher. Docker Compose provides the local database. The OpenAI SDK is declared as a dependency for planned work. The synthetic import requires no OpenAI API key.
 
@@ -78,4 +78,5 @@ See [integration testing in the ingestion guide](docs/neo4j-ingestion.md#testing
 ## Documentation
 
 - [Neo4j ingestion guide](docs/neo4j-ingestion.md) covers architecture, configuration, CLI and Python usage, failure recovery, security boundaries, and testing.
+- [Neo4j retrieval guide](docs/neo4j-retrieval.md) covers the Python operations, graph evidence, execution limits, and local verification.
 - Architecture decisions cover [graph identity](docs/adr/0001-graph-identity.md), [batch transactions and replay](docs/adr/0002-batched-transactions-and-replay.md), and [property replacement](docs/adr/0003-property-snapshot-semantics.md).
