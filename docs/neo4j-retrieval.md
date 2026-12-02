@@ -40,7 +40,9 @@ Each operation uses `Session.execute_read()` with a callback configured by `neo4
 
 ## Verification
 
-Run the unit suite with `python -m pytest`. For live checks, use the [ingestion guide's test-only connection settings](neo4j-ingestion.md#testing), with a dedicated disposable Neo4j 5 instance. Run `python -m pytest tests/integration/test_graph_retriever_neo4j.py` against the constrained fixture. For the duplicate-node regressions, repeat against a separate fresh disposable instance with `GRAPHRAG_TEST_RETRIEVAL_UNCONSTRAINED=1`. The unconstrained run verifies that no constraints exist and never drops a constraint. Run the tests serially on each database.
+Run the repository test suite with `python -m pytest`. Offline harness tests can run without opt-in. Live Neo4j tests require explicit opt-in and the [ingestion guide's test-only connection settings](neo4j-ingestion.md#testing) for a dedicated disposable Neo4j 5 instance.
+
+Run `python -m pytest tests/integration/test_graph_retriever_neo4j.py` against the constrained fixture. For the duplicate-node regressions, repeat against a separate fresh disposable instance with `GRAPHRAG_TEST_RETRIEVAL_UNCONSTRAINED=1`. The unconstrained run verifies that no constraints exist and never drops a constraint. Run the tests serially on each database.
 
 Set `GRAPHRAG_TEST_RETRIEVAL_PROFILE=1` and run pytest with `-s` to print statement counts, rows, elapsed time, and Neo4j plan operators. Profile only against disposable fixtures. The live retrieval suite, duplicate-identity regressions, and server-side timeout probe passed with Neo4j Python drivers 5.26.0 and 6.4.1.
 

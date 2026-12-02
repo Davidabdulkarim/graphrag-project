@@ -1,7 +1,9 @@
 """Opt-in live retrieval tests for a dedicated Neo4j instance."""
 
+from contextlib import contextmanager
 import os
 from time import perf_counter, sleep
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -12,10 +14,13 @@ from graphrag import graph_retriever as retrieval
 from graphrag.constraints import initialize_constraints
 from graphrag.graph_retriever import get_management_chain, get_project_staffing, get_recorded_skill_coverage
 from graphrag.ingestion import ingest_dataset
-from graphrag.retrieval_models import ChainTermination, CoverageAssessment, IssueCode, LookupStatus
+from graphrag.retrieval_models import (
+    ChainTermination, CoverageAssessment, EdgeEvidence, IssueCode, LookupStatus, RecordedSkillCoverageResult,
+)
 from graphrag.synthetic_data.config import load_synthetic_data_config
 from graphrag.synthetic_data.generator import SyntheticDataset, generate_initial_dataset
-from graphrag.synthetic_data.graph_mapping import ENTITY_ID_FIELDS
+from graphrag.synthetic_data.graph_mapping import ENTITY_ID_FIELDS, entity_identity
+from graphrag.synthetic_data.schema import Department, Relationship, Skill, Technology
 
 
 _TEST_SETTINGS = ("URI", "USERNAME", "PASSWORD", "DATABASE")
@@ -73,6 +78,133 @@ def unconstrained_graph(graph):
 def _run(graph, query, **params):
     session, prefix = graph
     session.run(query, prefix=prefix, **params).consume()
+
+
+@contextmanager
+def _imported_fixture(session, dataset: SyntheticDataset):
+    """Reserve absent business identities and clean them up even after a partial import."""
+    ids_by_label: dict[str, list[str]] = {}
+    for entity in dataset.entities:
+        label, identifier = entity_identity(entity)
+        ids_by_label.setdefault(label, []).append(identifier)
+
+    def matching_count(label, ids):
+        field = ENTITY_ID_FIELDS[label]
+        return session.run(
+            f"MATCH (n:{label}) WHERE n.{field} IN $ids RETURN count(n) AS count", ids=ids,
+        ).single()["count"]
+
+    for label, ids in ids_by_label.items():
+        if matching_count(label, ids):
+            pytest.fail(f"Preexisting {label} identities in the isolated test database.", pytrace=False)
+
+    primary_error = None
+    try:
+        yield
+    except BaseException as exc:
+        primary_error = exc
+        raise
+    finally:
+        issues = []
+        for label, ids in ids_by_label.items():
+            field = ENTITY_ID_FIELDS[label]
+            try:
+                session.run(f"MATCH (n:{label}) WHERE n.{field} IN $ids DETACH DELETE n", ids=ids).consume()
+            except Exception:
+                issues.append(f"{label} delete failed.")
+        for label, ids in ids_by_label.items():
+            try:
+                if matching_count(label, ids):
+                    issues.append(f"{label} records remain.")
+            except Exception:
+                issues.append(f"{label} verification failed.")
+        if issues:
+            message = "Imported Neo4j fixture cleanup failed. " + " ".join(issues)
+            if primary_error is None:
+                pytest.fail(message, pytrace=False)
+            primary_error.add_note(message)
+
+
+@pytest.fixture
+def cleanup_dataset():
+    return SyntheticDataset(
+        [
+            Department(department_id="d", name="Finance", description="Fixture department"),
+            Skill(skill_id="s", name="SQL", category="Data", description="Fixture skill"),
+            Technology(technology_id="t", name="Database", category="Data", description="Fixture technology"),
+        ],
+        [],
+    )
+
+
+def test_imported_fixture_collision_does_not_arm_cleanup(cleanup_dataset):
+    calls = []
+
+    def run(query, *, ids):
+        assert " IN $ids " in query and "DETACH DELETE" not in query
+        calls.append(ids)
+        return SimpleNamespace(single=lambda: {"count": int(ids == ["s"])})
+
+    with pytest.raises(pytest.fail.Exception, match="Preexisting Skill identities"):
+        with _imported_fixture(SimpleNamespace(run=run), cleanup_dataset):
+            pytest.fail("A collision should prevent fixture use.")
+    assert calls == [["d"], ["s"]]
+
+
+def test_imported_fixture_cleans_partially_imported_nodes(cleanup_dataset):
+    stored = {"unrelated"}
+
+    def run(query, *, ids):
+        assert " IN $ids " in query
+        if "DETACH DELETE" in query:
+            return SimpleNamespace(consume=lambda: stored.difference_update(ids))
+        return SimpleNamespace(single=lambda: {"count": len(stored.intersection(ids))})
+
+    original = RuntimeError("partial import")
+    with pytest.raises(RuntimeError, match="partial import") as failure:
+        with _imported_fixture(SimpleNamespace(run=run), cleanup_dataset):
+            stored.update({"d", "t"})
+            raise original
+    assert failure.value is original
+    assert stored == {"unrelated"}
+
+
+@pytest.mark.parametrize("body_fails", [False, True])
+def test_imported_fixture_continues_after_cleanup_errors(cleanup_dataset, body_fails):
+    calls = []
+
+    def run(query, *, ids):
+        assert " IN $ids " in query
+        (identifier,) = ids
+        deleting = "DETACH DELETE" in query
+        verifying = ("delete", identifier) in calls
+        calls.append(("delete" if deleting else "read", identifier))
+        if (deleting and identifier == "d") or (verifying and identifier == "s"):
+            raise RuntimeError("raw cleanup failure")
+        return SimpleNamespace(
+            consume=lambda: None,
+            single=lambda: {"count": int(verifying and identifier == "d")},
+        )
+
+    original = RuntimeError("primary failure")
+    with pytest.raises(RuntimeError if body_fails else pytest.fail.Exception) as failure:
+        with _imported_fixture(SimpleNamespace(run=run), cleanup_dataset):
+            if body_fails:
+                raise original
+    message = (
+        "Imported Neo4j fixture cleanup failed. Department delete failed. "
+        "Department records remain. Skill verification failed."
+    )
+    if body_fails:
+        assert failure.value is original
+        assert failure.value.__notes__ == [message]
+    else:
+        assert str(failure.value) == message
+    assert calls == [
+        ("read", "d"), ("read", "s"), ("read", "t"),
+        ("delete", "d"), ("delete", "s"), ("delete", "t"),
+        ("read", "d"), ("read", "s"), ("read", "t"),
+    ]
 
 
 def _operators(plan):
@@ -387,6 +519,69 @@ def test_coverage_never_uses_evidence_at_a_duplicate_skill_node(unconstrained_gr
     assert {issue.code for issue in result.issues} == {IssueCode.AMBIGUOUS_IDENTITY}
 
 
+def _recorded_edge(edge: Relationship):
+    return (edge.source_type, edge.source_id), edge.relationship_type, (edge.target_type, edge.target_id)
+
+
+def _retrieved_edge(edge: EdgeEvidence):
+    return (
+        (edge.source.label, edge.source.business_id),
+        edge.relationship_type,
+        (edge.target.label, edge.target.business_id),
+    )
+
+
+def _assert_dataset_skill_coverage(
+    coverage: RecordedSkillCoverageResult, dataset: SyntheticDataset, project_id: str, assigned_ids: set[str],
+):
+    requirements = sorted(
+        (edge for edge in dataset.relationships if edge.relationship_type == "REQUIRES_SKILL"
+         and edge.source_id == project_id),
+        key=lambda edge: edge.target_id,
+    )
+    assert requirements
+    recorded_skills = {
+        (edge.source_id, edge.target_id): edge for edge in dataset.relationships if edge.relationship_type == "HAS_SKILL"
+    }
+    proficiency_order = ("beginner", "intermediate", "advanced", "expert")
+    expected = {}
+    for employee in dataset.entities:
+        if employee.entity_type != "Employee" or employee.employment_status != "active":
+            continue
+        evidence = []
+        for requirement in requirements:
+            skill = recorded_skills.get((employee.employee_id, requirement.target_id))
+            required_level = requirement.properties["required_proficiency"]
+            if skill is None or proficiency_order.index(skill.properties["proficiency"]) < proficiency_order.index(
+                required_level
+            ):
+                break
+            evidence.append((
+                requirement.target_id, required_level, skill.properties["proficiency"],
+                _recorded_edge(requirement), _recorded_edge(skill),
+            ))
+        else:
+            expected[employee.employee_id] = tuple(evidence)
+
+    assert expected.keys() - assigned_ids, "the smoke fixture must include an unassigned qualifier"
+    assert coverage.lookup == LookupStatus.FOUND and coverage.assessment == CoverageAssessment.ASSESSED
+    assert not coverage.issues and not coverage.truncated
+    assert tuple(
+        (requirement.skill_id, requirement.required_proficiency, _retrieved_edge(requirement.evidence))
+        for requirement in coverage.requirements
+    ) == tuple(
+        (edge.target_id, edge.properties["required_proficiency"], _recorded_edge(edge)) for edge in requirements
+    )
+    assert tuple(
+        (candidate.employee.employee_id, tuple(
+            (skill.requirement.skill_id, skill.requirement.required_proficiency, skill.recorded_proficiency,
+             _retrieved_edge(skill.requirement.evidence), _retrieved_edge(skill.evidence))
+            for skill in candidate.skills
+        ))
+        for candidate in coverage.candidates
+    ) == tuple(sorted(expected.items()))
+
+
 def test_retrieval_against_completed_dataset(constrained_graph):
     session, prefix = constrained_graph
     config = load_synthetic_data_config()
@@ -402,38 +597,28 @@ def test_retrieval_against_completed_dataset(constrained_graph):
             for edge in generated.relationships
         ],
     )
-    try:
+    with _imported_fixture(session, dataset):
         ingest_dataset(session, dataset, config.reference_date)
-    finally:
-        for label, field in ENTITY_ID_FIELDS.items():
-            session.run(
-                f"MATCH (n:{label}) WHERE n.{field} STARTS WITH $prefix SET n.retrieval_fixture = $prefix",
-                prefix=prefix,
-            ).consume()
 
-    project = next(entity for entity in dataset.entities if entity.entity_type == "Project")
-    project_edges = [edge for edge in dataset.relationships if edge.target_id == project.project_id]
-    staffing = get_project_staffing(session, project.project_id)
-    assert not staffing.issues and not staffing.truncated
-    assert staffing.owner.department.department_id == next(
-        edge.source_id for edge in project_edges if edge.relationship_type == "OWNS"
-    )
-    assert staffing.manager.employee.employee_id == next(
-        edge.source_id for edge in project_edges if edge.relationship_type == "MANAGES"
-    )
-    assert tuple(item.employee.employee_id for item in staffing.assignments) == tuple(sorted(
-        edge.source_id for edge in project_edges if edge.relationship_type == "WORKS_ON"
-    ))
+        project = next(entity for entity in dataset.entities if entity.entity_type == "Project")
+        project_edges = [edge for edge in dataset.relationships if edge.target_id == project.project_id]
+        assigned_ids = {edge.source_id for edge in project_edges if edge.relationship_type == "WORKS_ON"}
+        staffing = get_project_staffing(session, project.project_id)
+        assert not staffing.issues and not staffing.truncated
+        assert staffing.owner.department.department_id == next(
+            edge.source_id for edge in project_edges if edge.relationship_type == "OWNS"
+        )
+        assert staffing.manager.employee.employee_id == next(
+            edge.source_id for edge in project_edges if edge.relationship_type == "MANAGES"
+        )
+        assert tuple(item.employee.employee_id for item in staffing.assignments) == tuple(sorted(assigned_ids))
 
-    chain = get_management_chain(session, prefix + "EMP-000002")
-    assert chain.termination == ChainTermination.REACHED_CEO
-    assert chain.hops[-1].manager.employee_id == prefix + "EMP-000001"
+        chain = get_management_chain(session, prefix + "EMP-000002")
+        assert chain.termination == ChainTermination.REACHED_CEO
+        assert chain.hops[-1].manager.employee_id == prefix + "EMP-000001"
 
-    coverage = get_recorded_skill_coverage(session, project.project_id)
-    assert coverage.assessment == CoverageAssessment.ASSESSED and not coverage.issues and not coverage.truncated
-    assert {item.employee.employee_id for item in staffing.assignments}.issubset(
-        candidate.employee.employee_id for candidate in coverage.candidates
-    )
+        coverage = get_recorded_skill_coverage(session, project.project_id)
+        _assert_dataset_skill_coverage(coverage, dataset, project.project_id, assigned_ids)
 
 
 def test_managed_read_timeout_reaches_server(constrained_graph, monkeypatch):
