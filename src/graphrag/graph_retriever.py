@@ -1,0 +1,270 @@
+"""Read the enterprise graph through predefined, parameterized operations."""
+
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import dataclass
+from math import isfinite
+from typing import Any, TypeVar
+
+from neo4j import ManagedTransaction, Session, unit_of_work
+from neo4j.exceptions import DriverError, Neo4jError
+from neo4j.time import Date
+
+from graphrag.retrieval_models import (
+    DataIssue,
+    DepartmentSummary,
+    EdgeEvidence,
+    EmployeeSummary,
+    EntityIdentity,
+    IssueCode,
+    LookupStatus,
+    ProjectAssignment,
+    ProjectManagement,
+    ProjectOwnership,
+    ProjectStaffingResult,
+    ProjectSummary,
+)
+from graphrag.synthetic_data.graph_mapping import ENTITY_ID_FIELDS, _validate_graph_id
+from graphrag.synthetic_data.schema import EntityType, ProjectStatus, RelationshipType
+
+_RESULT_LIMIT = 100
+_TRANSACTION_TIMEOUT = 5.0
+_T = TypeVar("_T")
+_Fields = Mapping[str, Any]
+
+
+class RetrievalError(RuntimeError):
+    """A managed retrieval transaction failed."""
+
+
+def _read(session: Session, operation: str, work: Callable[[ManagedTransaction], _T]) -> _T:
+    try:
+        return session.execute_read(unit_of_work(timeout=_TRANSACTION_TIMEOUT)(work))
+    except (DriverError, Neo4jError):
+        pass
+    # Raise outside the handler so a public error does not retain driver details.
+    raise RetrievalError(f"{operation} failed (database)")
+
+
+def _validate_id(value: object, field: str) -> None:
+    _validate_graph_id(value, field)
+    if value == "":
+        raise ValueError(f"{field} must not be empty")
+
+
+def _text(value: object) -> bool:
+    return isinstance(value, str) and bool(value)
+
+
+def _node_projection(alias: str, label: EntityType, *fields: str) -> str:
+    """Build projections from module-defined schema identifiers only."""
+    identifier = ENTITY_ID_FIELDS[label]
+    extra = "".join(f", {field}: {alias}.{field}" for field in fields)
+    return (
+        f"{{id: {alias}.{identifier}, token: elementId({alias}), labels: labels({alias}), "
+        f"matches: COUNT {{ MATCH (same:{label} {{{identifier}: {alias}.{identifier}}}) }}"
+        f"{extra}}}"
+    )
+
+
+_EMPLOYEE_FIELDS = ("first_name", "last_name", "job_title")
+_PROJECT_ANCHOR = (
+    f"MATCH (node:Project {{{ENTITY_ID_FIELDS['Project']}: $id}}) "
+    "RETURN {token: elementId(node), labels: labels(node), name: node.name, status: node.status} "
+    "AS node LIMIT 2"
+)
+
+
+def _staffing_query(
+    kind: RelationshipType, label: EntityType, fields: tuple[str, ...], *, assignment: bool = False
+) -> str:
+    endpoint = _node_projection("endpoint", label, *fields)
+    properties = (
+        ", edge.role AS role, edge.allocation_percentage AS allocation, "
+        "edge.start_date AS start_date, edge.end_date AS end_date"
+        if assignment
+        else ""
+    )
+    selected_edge = ", head(collect(relationship)) AS edge" if assignment else ""
+    return (
+        f"MATCH (endpoint)-[relationship:{kind}]->(project) WHERE elementId(project) = $token "
+        f"WITH endpoint, count(relationship) AS edge_count{selected_edge} "
+        f"RETURN {endpoint} AS endpoint, edge_count{properties}"
+    )
+
+
+_OWNERS = _staffing_query("OWNS", "Department", ("name",))
+_MANAGERS = _staffing_query("MANAGES", "Employee", _EMPLOYEE_FIELDS)
+_ASSIGNMENTS = _staffing_query("WORKS_ON", "Employee", _EMPLOYEE_FIELDS, assignment=True)
+
+
+def _anchor(
+    tx: ManagedTransaction, query: str, identifier: str, label: EntityType,
+) -> tuple[LookupStatus, _Fields | None]:
+    records = list(tx.run(query, id=identifier))
+    if not records:
+        return LookupStatus.NOT_FOUND, None
+    if len(records) != 1:
+        return LookupStatus.AMBIGUOUS_ANCHOR, None
+    node = records[0]["node"]
+    if node["labels"] != [label]:
+        return LookupStatus.MALFORMED_ANCHOR, None
+    return LookupStatus.FOUND, node
+
+
+def _project_anchor(
+    tx: ManagedTransaction, project_id: str,
+) -> tuple[LookupStatus, ProjectSummary | None, str | None]:
+    lookup, node = _anchor(tx, _PROJECT_ANCHOR, project_id, "Project")
+    if node is None:
+        return lookup, None, None
+    if _text(node["name"]) and node["status"] in tuple(ProjectStatus):
+        return lookup, ProjectSummary(project_id, node["name"], ProjectStatus(node["status"])), node["token"]
+    return LookupStatus.MALFORMED_ANCHOR, None, None
+
+
+def _identity_issue(node: _Fields, label: EntityType) -> IssueCode | None:
+    if node["labels"] != [label]:
+        return IssueCode.MALFORMED_ENDPOINT
+    try:
+        _validate_id(node["id"], "stored business ID")
+    except ValueError:
+        return IssueCode.MALFORMED_ENDPOINT
+    if node["matches"] != 1:
+        return IssueCode.AMBIGUOUS_IDENTITY
+    return None
+
+
+def _endpoint_issue(node: _Fields, label: EntityType, *fields: str) -> IssueCode | None:
+    issue = _identity_issue(node, label)
+    if issue is None and not all(_text(node[field]) for field in fields):
+        return IssueCode.MALFORMED_PROPERTIES
+    return issue
+
+
+def _employee(node: _Fields) -> EmployeeSummary:
+    return EmployeeSummary(node["id"], node["first_name"], node["last_name"], node["job_title"])
+
+
+def _edge(
+    source_label: EntityType, source_id: str, kind: RelationshipType,
+    target_label: EntityType, target_id: str,
+) -> EdgeEvidence:
+    return EdgeEvidence(EntityIdentity(source_label, source_id), kind, EntityIdentity(target_label, target_id))
+
+
+def _summarize(issues: Counter[IssueCode]) -> tuple[DataIssue, ...]:
+    return tuple(DataIssue(code, count) for code, count in sorted(issues.items()))
+
+
+@dataclass(frozen=True)
+class _StaffingEdge:
+    endpoint: _Fields
+    properties: _Fields
+    count: int
+
+
+def _staffing_edges(tx: ManagedTransaction, query: str, token: str) -> Iterator[_StaffingEdge]:
+    for record in tx.run(query, token=token):
+        yield _StaffingEdge(record["endpoint"], record, record["edge_count"])
+
+
+def _checked_endpoint(
+    edge: _StaffingEdge, label: EntityType, issues: Counter[IssueCode], *fields: str,
+) -> bool:
+    issue = _endpoint_issue(edge.endpoint, label, *fields)
+    if issue is not None:
+        issues[issue] += 1
+    if edge.count != 1:
+        issues[IssueCode.DUPLICATE_EDGE] += 1
+    return issue is None and edge.count == 1
+
+
+def _single_staffing_endpoint(
+    edges: Iterable[_StaffingEdge], label: EntityType, missing: IssueCode,
+    issues: Counter[IssueCode], *fields: str,
+) -> _Fields | None:
+    selected = None
+    endpoint_count = 0
+    for edge in edges:
+        endpoint_count += 1
+        if _checked_endpoint(edge, label, issues, *fields):
+            selected = edge.endpoint
+    if not endpoint_count:
+        issues[missing] += 1
+    elif endpoint_count > 1:
+        issues[IssueCode.CONFLICTING_EDGES] += 1
+    return selected if endpoint_count == 1 else None
+
+
+def _assignment(edge: _StaffingEdge, project_id: str) -> ProjectAssignment | None:
+    role = edge.properties["role"]
+    allocation = edge.properties["allocation"]
+    start = edge.properties["start_date"]
+    end = edge.properties["end_date"]
+    if not (
+        _text(role)
+        and type(allocation) in (int, float)
+        and isfinite(allocation)
+        and 0 < allocation <= 100
+        and isinstance(start, Date)
+        and isinstance(end, Date)
+        and start <= end
+    ):
+        return None
+    employee = _employee(edge.endpoint)
+    return ProjectAssignment(
+        employee, role, float(allocation), start.to_native(), end.to_native(),
+        _edge("Employee", employee.employee_id, "WORKS_ON", "Project", project_id),
+    )
+
+
+def _project_staffing(tx: ManagedTransaction, project_id: str) -> ProjectStaffingResult:
+    lookup, project, token = _project_anchor(tx, project_id)
+    if project is None or token is None:
+        return ProjectStaffingResult(lookup)
+
+    issues: Counter[IssueCode] = Counter()
+    owner_node = _single_staffing_endpoint(
+        _staffing_edges(tx, _OWNERS, token), "Department", IssueCode.MISSING_OWNER, issues, "name",
+    )
+    manager_node = _single_staffing_endpoint(
+        _staffing_edges(tx, _MANAGERS, token), "Employee", IssueCode.MISSING_MANAGER, issues, *_EMPLOYEE_FIELDS,
+    )
+    owner = None
+    if owner_node is not None:
+        owner = ProjectOwnership(
+            DepartmentSummary(owner_node["id"], owner_node["name"]),
+            _edge("Department", owner_node["id"], "OWNS", "Project", project_id),
+        )
+    manager = None
+    if manager_node is not None:
+        manager = ProjectManagement(
+            _employee(manager_node), _edge("Employee", manager_node["id"], "MANAGES", "Project", project_id),
+        )
+
+    assignments = []
+    seen_assignment = False
+    for edge in _staffing_edges(tx, _ASSIGNMENTS, token):
+        seen_assignment = True
+        if _checked_endpoint(edge, "Employee", issues, *_EMPLOYEE_FIELDS):
+            assignment = _assignment(edge, project_id)
+            if assignment is None:
+                issues[IssueCode.MALFORMED_PROPERTIES] += 1
+            else:
+                assignments.append(assignment)
+    if not seen_assignment:
+        issues[IssueCode.MISSING_ASSIGNMENT] += 1
+    if manager and not any(item.employee == manager.employee for item in assignments):
+        issues[IssueCode.MISSING_MANAGER_ASSIGNMENT] += 1
+    assignments.sort(key=lambda item: item.employee.employee_id)
+    return ProjectStaffingResult(
+        lookup, project, owner, manager, tuple(assignments[:_RESULT_LIMIT]),
+        _summarize(issues), len(assignments) > _RESULT_LIMIT,
+    )
+
+
+def get_project_staffing(session: Session, project_id: str) -> ProjectStaffingResult:
+    """Read project ownership, management, and recorded assignments by exact ID."""
+    _validate_id(project_id, "project_id")
+    return _read(session, "Project staffing retrieval", lambda tx: _project_staffing(tx, project_id))
