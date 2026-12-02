@@ -42,7 +42,7 @@ RELATIONSHIP_TYPES = frozenset(RELATIONSHIP_ENDPOINTS)
 _MAX_GRAPH_ID_UTF8_BYTES = 7_680
 
 
-def _validate_graph_id(identifier: str, field: str) -> None:
+def _validate_graph_id(identifier: object, field: str) -> None:
     if not isinstance(identifier, str):
         raise ValueError(f"{field} must be a string identifier")
     try:
