@@ -24,16 +24,53 @@ def test_loads_development_configuration():
     assert config.reference_date == date(2026, 11, 26)
 
 
-def test_configuration_rejects_bad_counts_unknown_fields_and_nested_paths(tmp_path):
+def test_configuration_rejects_bad_counts(tmp_path):
     path = tmp_path / "synthetic_data.yml"
     path.write_text(
         "schema_version: '1'\nseed: 1\nreference_date: 2026-01-01\n"
-        "counts: {employees: 0, departments: 1, projects: 1, skills: 1, technologies: 1, clients: 1, offices: 1}\n"
-        "ground_truth_dir: data\ndocuments_dir: data/docs\n",
+        "counts: {employees: 0, departments: 1, projects: 1, skills: 1, technologies: 1, clients: 1, offices: 1}\n",
         encoding="utf-8",
     )
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError, match=r"counts\.employees"):
         load_synthetic_data_config(path)
+
+
+_CUSTOM_CONFIG_YAML = """\
+schema_version: '1.0'
+seed: 17
+reference_date: 2026-01-02
+counts: {employees: 3, departments: 1, projects: 1, skills: 1, technologies: 1, clients: 1, offices: 1}
+"""
+
+
+@pytest.mark.parametrize("absolute", [False, True], ids=["relative", "absolute"])
+def test_loads_custom_configuration(tmp_path, monkeypatch, absolute):
+    config_directory = tmp_path / "configs"
+    config_directory.mkdir()
+    config_path = config_directory / "custom.yml"
+    config_path.write_text(_CUSTOM_CONFIG_YAML, encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    config = load_synthetic_data_config(config_path if absolute else "configs/custom.yml")
+
+    assert config.schema_version == "1.0"
+    assert config.seed == 17
+    assert config.reference_date == date(2026, 1, 2)
+    assert config.counts.employees == 3
+    assert config.initial_entity_fraction == 0.8
+
+
+@pytest.mark.parametrize("key", ["ground_truth_dir", "documents_dir"])
+def test_configuration_rejects_removed_output_key(tmp_path, key):
+    config_path = tmp_path / "custom.yml"
+    config_path.write_text(f"{_CUSTOM_CONFIG_YAML}{key}: unused\n", encoding="utf-8")
+
+    with pytest.raises(ValidationError) as error:
+        load_synthetic_data_config(config_path)
+
+    assert [(item["loc"], item["type"]) for item in error.value.errors()] == [
+        ((key,), "extra_forbidden"),
+    ]
 
 
 def test_config_requires_mapping(tmp_path):

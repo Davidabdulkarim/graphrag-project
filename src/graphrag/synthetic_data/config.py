@@ -4,7 +4,7 @@ from datetime import date
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
@@ -33,16 +33,6 @@ class SyntheticDataConfig(BaseModel):
     reference_date: date
     initial_entity_fraction: float = Field(default=0.8, gt=0, lt=1)
     counts: EntityCounts
-    ground_truth_dir: str = Field(min_length=1)
-    documents_dir: str = Field(min_length=1)
-
-    @model_validator(mode="after")
-    def outputs_are_separate(self) -> "SyntheticDataConfig":
-        truth = Path(self.ground_truth_dir)
-        documents = Path(self.documents_dir)
-        if truth == documents or truth in documents.parents or documents in truth.parents:
-            raise ValueError("ground_truth_dir and documents_dir must be separate directories")
-        return self
 
 
 def load_synthetic_data_config(path: str | Path | None = None) -> SyntheticDataConfig:

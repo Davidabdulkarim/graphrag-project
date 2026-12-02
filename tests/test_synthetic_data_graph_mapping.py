@@ -32,8 +32,6 @@ def small_config() -> SyntheticDataConfig:
             clients=8,
             offices=4,
         ),
-        ground_truth_dir="data/ground_truth",
-        documents_dir="data/documents",
     )
 
 

@@ -44,9 +44,11 @@ Follow the [README quickstart](../README.md#quickstart) to install the package a
 | [`config.yml`](../config.yml) | Application URI, username, database, and OpenAI model. The default URI is `bolt://localhost:7687` and the default database is `neo4j`. |
 | [`.env.example`](../.env.example) | Template for `.env`. The application reads secret settings from the environment or `.env`, with environment values taking precedence. Use a local password in place of the development default. Keep credentials out of the URI. |
 | [`docker-compose.yml`](../docker-compose.yml) | Local Neo4j service. Compose interpolates `NEO4J_USERNAME` and `NEO4J_PASSWORD` independently of the application YAML. Keep the application and container credentials aligned. The persistent volume carries existing database state across restarts. |
-| [`synthetic_data.yml`](../synthetic_data.yml) | Seed, reference date, initial fraction, and combined entity count targets. The generator derives per-type counts for Dataset 1. The CLI generates that dataset in memory. The configured document and ground-truth paths do not receive files during import. |
+| [`synthetic_data.yml`](../synthetic_data.yml) | Seed, reference date, initial fraction, and combined entity count targets. The generator derives per-type counts for Dataset 1. The CLI generates that dataset in memory. |
 
 The application settings and default synthetic YAML are loaded relative to the source checkout in the documented editable install. An explicit relative `--synthetic-config` path is resolved from the current working directory. To try a custom configuration, copy `synthetic_data.yml` to `custom-synthetic.yml` and review its settings before running the import.
+
+**Configuration compatibility break.** Existing custom synthetic YAML files must omit `ground_truth_dir` and `documents_dir`. The loader rejects either key. Python callers must omit both arguments when constructing `SyntheticDataConfig`, and full model dumps no longer include them.
 
 ```text
 graphrag import-synthetic --synthetic-config ./custom-synthetic.yml --batch-size 250

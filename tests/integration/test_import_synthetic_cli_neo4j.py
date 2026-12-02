@@ -440,8 +440,6 @@ def test_cli_reports_partial_commit_and_recovers_on_replay(cli_workspace):
 seed: 92
 reference_date: 2026-06-01
 counts: {employees: 30, departments: 5, projects: 12, skills: 20, technologies: 12, clients: 8, offices: 4}
-ground_truth_dir: data/ground_truth
-documents_dir: data/documents
 """,
         encoding="utf-8",
     )
