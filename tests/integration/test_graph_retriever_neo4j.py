@@ -301,6 +301,51 @@ def test_staffing_reports_out_of_range_dates_and_rejects_strings(constrained_gra
     assert next(issue.count for issue in result.issues if issue.code == IssueCode.MALFORMED_PROPERTIES) == 2
 
 
+def test_staffing_preserves_valid_assignments_with_unhydratable_properties(constrained_graph):
+    _run(constrained_graph, """
+        CREATE (p:Project {project_id: $prefix + 'p', name: 'Payroll', status: 'active', retrieval_fixture: $prefix})
+        CREATE (:Department {department_id: $prefix + 'd', name: 'Finance',
+                             retrieval_fixture: $prefix})-[:OWNS]->(p)
+        WITH p
+        UNWIND ['integer', 'float', 'role', 'allocation', 'endpoint', 'string', 'boolean', 'duplicate'] AS kind
+        CREATE (e:Employee {employee_id: $prefix + kind, first_name: 'Ada', last_name: 'Ng',
+                            job_title: 'Engineer', retrieval_fixture: $prefix})
+        CREATE (e)-[a:WORKS_ON """ + _ASSIGNMENT + """]->(p)
+        WITH p, e, a, kind, date({year: 10000, month: 1, day: 1}) AS bad
+        FOREACH (_ IN CASE kind WHEN 'integer' THEN [1] ELSE [] END |
+            SET a.allocation_percentage = 25 CREATE (e)-[:MANAGES]->(p))
+        FOREACH (_ IN CASE kind WHEN 'role' THEN [1] ELSE [] END | SET a.role = bad)
+        FOREACH (_ IN CASE kind WHEN 'allocation' THEN [1] ELSE [] END | SET a.allocation_percentage = bad)
+        FOREACH (_ IN CASE kind WHEN 'endpoint' THEN [1] ELSE [] END | SET e.first_name = bad)
+        FOREACH (_ IN CASE kind WHEN 'string' THEN [1] ELSE [] END | SET a.allocation_percentage = '25')
+        FOREACH (_ IN CASE kind WHEN 'boolean' THEN [1] ELSE [] END | SET a.allocation_percentage = true)
+        FOREACH (_ IN CASE kind WHEN 'duplicate' THEN [1] ELSE [] END |
+            SET a.role = bad CREATE (e)-[:WORKS_ON {role: bad}]->(p))
+    """)
+    session, prefix = constrained_graph
+    result = get_project_staffing(session, prefix + "p")
+    assert result.lookup == LookupStatus.FOUND
+    assert result.owner.department.department_id == prefix + "d"
+    assert result.manager.employee.employee_id == prefix + "integer"
+    assert [(item.employee.employee_id, item.allocation_percentage) for item in result.assignments] == [
+        (prefix + "float", 25.0), (prefix + "integer", 25.0),
+    ]
+    assert {issue.code: issue.count for issue in result.issues} == {
+        IssueCode.DUPLICATE_EDGE: 1, IssueCode.MALFORMED_PROPERTIES: 5,
+    }
+
+
+@pytest.mark.parametrize("field", ["name", "status"])
+def test_project_anchor_rejects_unhydratable_properties(constrained_graph, field):
+    _run(constrained_graph, f"""
+        CREATE (p:Project {{project_id: $prefix + 'p', name: 'Payroll', status: 'active', retrieval_fixture: $prefix}})
+        SET p.{field} = date({{year: 10000, month: 1, day: 1}})
+    """)
+    session, prefix = constrained_graph
+    assert get_project_staffing(session, prefix + "p").lookup == LookupStatus.MALFORMED_ANCHOR
+    assert get_recorded_skill_coverage(session, prefix + "p").lookup == LookupStatus.MALFORMED_ANCHOR
+
+
 def test_staffing_rejects_ambiguous_stored_identifiers(unconstrained_graph):
     _run(unconstrained_graph, """
         CREATE (:Project {project_id: $prefix + 'ambiguous', retrieval_fixture: $prefix}),
@@ -370,6 +415,41 @@ def test_reporting_chain_rejects_corruption(constrained_graph, extra_label, edge
     session, prefix = constrained_graph
     result = get_management_chain(session, prefix + "a")
     assert result.termination == expected and not result.hops
+
+
+def test_reporting_chain_preserves_prefix_with_unhydratable_properties(constrained_graph):
+    _run(constrained_graph, """
+        WITH date({year: 10000, month: 1, day: 1}) AS bad
+        CREATE (a:Employee {employee_id: $prefix + 'a', first_name: 'Ada', last_name: 'Ng',
+                            job_title: 'Engineer', retrieval_fixture: $prefix}),
+               (b:Employee {employee_id: $prefix + 'b', first_name: 'Ben', last_name: 'Ng',
+                            job_title: 'Lead', retrieval_fixture: $prefix}),
+               (c:Employee {employee_id: bad, first_name: 'Cora', last_name: 'Ng',
+                            job_title: 'CEO', retrieval_fixture: $prefix}),
+               (d:Employee {employee_id: $prefix + 'd', first_name: bad, last_name: 'Ng',
+                            job_title: 'Engineer', retrieval_fixture: $prefix}),
+               (a)-[:REPORTS_TO]->(b), (b)-[:REPORTS_TO]->(c)
+    """)
+    session, prefix = constrained_graph
+    result = get_management_chain(session, prefix + "a")
+    assert result.lookup == LookupStatus.FOUND
+    assert result.termination == ChainTermination.MALFORMED_MANAGER
+    assert [hop.manager.employee_id for hop in result.hops] == [prefix + "b"]
+    assert get_management_chain(session, prefix + "d").lookup == LookupStatus.MALFORMED_ANCHOR
+    with session.begin_transaction() as tx:
+        manager_token = tx.run(
+            "MATCH (b:Employee {employee_id: $id}) RETURN elementId(b) AS token", id=prefix + "b",
+        ).single(strict=True)["token"]
+        row = tx.run(retrieval._REPORTS_TO, token=manager_token).single(strict=True)
+        # A driver can leave a failed hydration marker inside a map for Python to reject.
+        assert row["node"]["id"] is None
+
+    _run(constrained_graph, """
+        MATCH (a:Employee {employee_id: $prefix + 'a'})-[:REPORTS_TO]->()-[:REPORTS_TO]->(c)
+        CREATE (a)-[:REPORTS_TO]->(c)
+    """)
+    result = get_management_chain(session, prefix + "a")
+    assert result.termination == ChainTermination.AMBIGUOUS_MANAGER and not result.hops
 
 
 def test_reporting_chain_rejects_manager_with_disconnected_identity_duplicate(unconstrained_graph):
@@ -444,7 +524,9 @@ def test_skill_requirement_edge_boundaries(constrained_graph, count):
                            retrieval_fixture: $prefix})
         WITH p UNWIND range(1, $count) AS i
         CREATE (s:Skill {skill_id: $prefix + toString(i), name: 'Skill', retrieval_fixture: $prefix}),
-               (p)-[:REQUIRES_SKILL {required_proficiency: 'intermediate'}]->(s)
+               (p)-[r:REQUIRES_SKILL {required_proficiency: 'intermediate'}]->(s)
+        FOREACH (_ IN CASE WHEN $count = 51 AND i = 1 THEN [1] ELSE [] END |
+            SET r.required_proficiency = date({year: 10000, month: 1, day: 1}))
     """, count=count)
     session, prefix = constrained_graph
     result = get_recorded_skill_coverage(session, prefix + "p")
@@ -474,6 +556,60 @@ def test_coverage_inspects_requirements_before_endpoint_or_level_filtering(const
     assert {issue.code for issue in result.issues} == {
         IssueCode.DUPLICATE_EDGE, IssueCode.MALFORMED_ENDPOINT, IssueCode.MALFORMED_PROPERTIES,
     }
+
+
+@pytest.mark.parametrize("target", ["skill", "relationship"])
+def test_coverage_reports_unhydratable_requirements(constrained_graph, target):
+    _run(constrained_graph, """
+        WITH date({year: 10000, month: 1, day: 1}) AS bad
+        CREATE (p:Project {project_id: $prefix + 'p', name: 'Payroll', status: 'active', retrieval_fixture: $prefix}),
+               (s:Skill {skill_id: $prefix + 's', name: 'SQL', retrieval_fixture: $prefix}),
+               (p)-[r:REQUIRES_SKILL {required_proficiency: 'intermediate'}]->(s)
+        FOREACH (_ IN CASE $target WHEN 'skill' THEN [1] ELSE [] END | SET s.name = bad)
+        FOREACH (_ IN CASE $target WHEN 'relationship' THEN [1] ELSE [] END | SET r.required_proficiency = bad)
+    """, target=target)
+    session, prefix = constrained_graph
+    result = get_recorded_skill_coverage(session, prefix + "p")
+    assert result.assessment == CoverageAssessment.INDETERMINATE
+    assert not result.requirements and not result.candidates
+    assert {issue.code: issue.count for issue in result.issues} == {IssueCode.MALFORMED_PROPERTIES: 1}
+
+
+def test_coverage_preserves_valid_candidates_with_unhydratable_properties(constrained_graph):
+    _run(constrained_graph, """
+        CREATE (p:Project {project_id: $prefix + 'p', name: 'Payroll', status: 'active', retrieval_fixture: $prefix}),
+               (s:Skill {skill_id: $prefix + 's', name: 'SQL', retrieval_fixture: $prefix}),
+               (p)-[:REQUIRES_SKILL {required_proficiency: 'intermediate'}]->(s)
+        WITH s, date({year: 10000, month: 1, day: 1}) AS bad
+        UNWIND ['valid', 'single', 'duplicate', 'status'] AS kind
+        CREATE (e:Employee {employee_id: $prefix + kind, first_name: 'Ada', last_name: 'Ng',
+                            job_title: 'Engineer', employment_status: 'active', retrieval_fixture: $prefix}),
+               (e)-[r:HAS_SKILL {proficiency: 'advanced'}]->(s)
+        FOREACH (_ IN CASE kind WHEN 'single' THEN [1] WHEN 'duplicate' THEN [1] ELSE [] END |
+            SET r.proficiency = bad)
+        FOREACH (_ IN CASE kind WHEN 'duplicate' THEN [1] ELSE [] END |
+            CREATE (e)-[:HAS_SKILL {proficiency: bad}]->(s))
+        FOREACH (_ IN CASE kind WHEN 'status' THEN [1] ELSE [] END | SET e.employment_status = bad)
+    """)
+    session, prefix = constrained_graph
+    result = get_recorded_skill_coverage(session, prefix + "p")
+    assert result.assessment == CoverageAssessment.ASSESSED
+    assert [candidate.employee.employee_id for candidate in result.candidates] == [prefix + "valid"]
+    assert result.candidates[0].skills[0].recorded_proficiency == "advanced"
+    assert {issue.code: issue.count for issue in result.issues} == {
+        IssueCode.DUPLICATE_EDGE: 1, IssueCode.MALFORMED_PROPERTIES: 2,
+    }
+    with session.begin_transaction() as tx:
+        skill_token = tx.run(
+            "MATCH (s:Skill {skill_id: $id}) RETURN elementId(s) AS token", id=prefix + "s",
+        ).single(strict=True)["token"]
+        proficiencies = {
+            row["employee"]["id"]: row["skills"][0]["proficiency"]
+            for row in tx.run(retrieval._SKILL_CANDIDATES, skill_tokens=[skill_token])
+        }
+    assert proficiencies[prefix + "valid"] == "advanced"
+    assert proficiencies[prefix + "single"] is None
+    assert proficiencies[prefix + "duplicate"] is None
 
 
 def test_coverage_never_combines_distinct_employees_with_the_same_id(unconstrained_graph):

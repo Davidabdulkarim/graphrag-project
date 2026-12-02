@@ -73,12 +73,17 @@ def _text(value: object) -> bool:
     return isinstance(value, str) and bool(value)
 
 
+def _string_property(expression: str) -> str:
+    """Project a stored string or null from a module-defined property reference."""
+    return f"CASE WHEN {expression} IS :: STRING NOT NULL THEN {expression} END"
+
+
 def _node_projection(alias: str, label: EntityType, *fields: str) -> str:
-    """Build projections from module-defined schema identifiers only."""
+    """Project an identity and string fields named by module-defined identifiers."""
     identifier = ENTITY_ID_FIELDS[label]
-    extra = "".join(f", {field}: {alias}.{field}" for field in fields)
+    extra = "".join(f", {field}: {_string_property(f'{alias}.{field}')}" for field in fields)
     return (
-        f"{{id: {alias}.{identifier}, token: elementId({alias}), labels: labels({alias}), "
+        f"{{id: {_string_property(f'{alias}.{identifier}')}, token: elementId({alias}), labels: labels({alias}), "
         f"matches: COUNT {{ MATCH (same:{label} {{{identifier}: {alias}.{identifier}}}) }}"
         f"{extra}}}"
     )
@@ -87,13 +92,15 @@ def _node_projection(alias: str, label: EntityType, *fields: str) -> str:
 _EMPLOYEE_FIELDS = ("first_name", "last_name", "job_title")
 _PROJECT_ANCHOR = (
     f"MATCH (node:Project {{{ENTITY_ID_FIELDS['Project']}: $id}}) "
-    "RETURN {token: elementId(node), labels: labels(node), name: node.name, status: node.status} "
-    "AS node LIMIT 2"
+    "RETURN {token: elementId(node), labels: labels(node), "
+    f"name: {_string_property('node.name')}, status: {_string_property('node.status')}}} AS node LIMIT 2"
 )
 _EMPLOYEE_ANCHOR = (
     f"MATCH (node:Employee {{{ENTITY_ID_FIELDS['Employee']}: $id}}) "
-    "RETURN {token: elementId(node), labels: labels(node), id: node.employee_id, "
-    "first_name: node.first_name, last_name: node.last_name, job_title: node.job_title} AS node LIMIT 2"
+    "RETURN {token: elementId(node), labels: labels(node), "
+    f"id: {_string_property('node.employee_id')}, "
+    + ", ".join(f"{field}: {_string_property(f'node.{field}')}" for field in _EMPLOYEE_FIELDS)
+    + "} AS node LIMIT 2"
 )
 _REPORTS_TO = (
     "MATCH (employee)-[:REPORTS_TO]->(manager) WHERE elementId(employee) = $token "
@@ -104,7 +111,7 @@ _REQUIREMENTS = (
     "MATCH (project)-[relationship:REQUIRES_SKILL]->(skill) WHERE elementId(project) = $token "
     "WITH skill, relationship LIMIT $edge_limit "
     f"RETURN {_node_projection('skill', 'Skill', 'name')} AS skill, "
-    "relationship.required_proficiency AS proficiency"
+    f"{_string_property('relationship.required_proficiency')} AS proficiency"
 )
 _SKILL_CANDIDATES = (
     "UNWIND $skill_tokens AS skill_token "
@@ -112,7 +119,8 @@ _SKILL_CANDIDATES = (
     "MATCH (employee)-[relationship:HAS_SKILL]->(skill) "
     "WITH employee, skill_token, count(relationship) AS edge_count, "
     "head(collect(relationship.proficiency)) AS proficiency "
-    "WITH employee, collect({token: skill_token, edge_count: edge_count, proficiency: proficiency}) AS skills "
+    "WITH employee, collect({token: skill_token, edge_count: edge_count, "
+    f"proficiency: {_string_property('proficiency')}}}) AS skills "
     f"RETURN {_node_projection('employee', 'Employee', *_EMPLOYEE_FIELDS, 'employment_status')} AS employee, skills"
 )
 
@@ -122,7 +130,9 @@ def _staffing_query(
 ) -> str:
     endpoint = _node_projection("endpoint", label, *fields)
     properties = (
-        ", edge.role AS role, edge.allocation_percentage AS allocation, "
+        f", {_string_property('edge.role')} AS role, "
+        "CASE WHEN edge.allocation_percentage IS :: INTEGER NOT NULL "
+        "OR edge.allocation_percentage IS :: FLOAT NOT NULL THEN edge.allocation_percentage END AS allocation, "
         "CASE WHEN edge.start_date IS :: DATE NOT NULL THEN toString(edge.start_date) END AS start_date, "
         "CASE WHEN edge.end_date IS :: DATE NOT NULL THEN toString(edge.end_date) END AS end_date"
         if assignment
