@@ -3,6 +3,7 @@
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from heapq import nsmallest
 from math import isfinite
 from typing import Any, TypeVar
 
@@ -12,6 +13,7 @@ from neo4j.time import Date
 
 from graphrag.retrieval_models import (
     ChainTermination,
+    CoverageAssessment,
     DataIssue,
     DepartmentSummary,
     EdgeEvidence,
@@ -26,13 +28,24 @@ from graphrag.retrieval_models import (
     ProjectOwnership,
     ProjectStaffingResult,
     ProjectSummary,
+    RecordedSkillCoverageResult,
+    SkillCoverageCandidate,
+    SkillCoverageEvidence,
+    SkillRequirement,
 )
 from graphrag.synthetic_data.graph_mapping import ENTITY_ID_FIELDS, _validate_graph_id
-from graphrag.synthetic_data.schema import EntityType, ProjectStatus, RelationshipType
+from graphrag.synthetic_data.schema import EmploymentStatus, EntityType, Proficiency, ProjectStatus, RelationshipType
 
 _RESULT_LIMIT = 100
 _MANAGEMENT_DEPTH = 16
+_REQUIREMENT_LIMIT = 50
 _TRANSACTION_TIMEOUT = 5.0
+_PROFICIENCY_RANK = {
+    Proficiency.BEGINNER: 0,
+    Proficiency.INTERMEDIATE: 1,
+    Proficiency.ADVANCED: 2,
+    Proficiency.EXPERT: 3,
+}
 _T = TypeVar("_T")
 _Fields = Mapping[str, Any]
 
@@ -86,6 +99,21 @@ _REPORTS_TO = (
     "MATCH (employee)-[:REPORTS_TO]->(manager) WHERE elementId(employee) = $token "
     "WITH manager LIMIT 2 "
     f"RETURN {_node_projection('manager', 'Employee', *_EMPLOYEE_FIELDS)} AS node"
+)
+_REQUIREMENTS = (
+    "MATCH (project)-[relationship:REQUIRES_SKILL]->(skill) WHERE elementId(project) = $token "
+    "WITH skill, relationship LIMIT $edge_limit "
+    f"RETURN {_node_projection('skill', 'Skill', 'name')} AS skill, "
+    "relationship.required_proficiency AS proficiency"
+)
+_SKILL_CANDIDATES = (
+    "UNWIND $skill_tokens AS skill_token "
+    "MATCH (skill) WHERE elementId(skill) = skill_token "
+    "MATCH (employee)-[relationship:HAS_SKILL]->(skill) "
+    "WITH employee, skill_token, count(relationship) AS edge_count, "
+    "head(collect(relationship.proficiency)) AS proficiency "
+    "WITH employee, collect({token: skill_token, edge_count: edge_count, proficiency: proficiency}) AS skills "
+    f"RETURN {_node_projection('employee', 'Employee', *_EMPLOYEE_FIELDS, 'employment_status')} AS employee, skills"
 )
 
 
@@ -333,3 +361,102 @@ def get_management_chain(session: Session, employee_id: str) -> ManagementChainR
     """Follow the unambiguous prefix of an employee's reporting chain."""
     _validate_id(employee_id, "employee_id")
     return _read(session, "Management chain retrieval", lambda tx: _management_chain(tx, employee_id))
+
+
+def _proficiency(value: object) -> Proficiency | None:
+    if isinstance(value, str) and value in _PROFICIENCY_RANK:
+        return Proficiency(value)
+    return None
+
+
+def _skill_requirements(
+    rows: list[_Fields], project_id: str, issues: Counter[IssueCode],
+) -> dict[str, SkillRequirement]:
+    edge_counts = Counter(row["skill"]["token"] for row in rows)
+    duplicate_count = sum(count > 1 for count in edge_counts.values())
+    if duplicate_count:
+        issues[IssueCode.DUPLICATE_EDGE] += duplicate_count
+    requirements = {}
+    for row in rows:
+        skill = row["skill"]
+        issue = _endpoint_issue(skill, "Skill", "name")
+        level = _proficiency(row["proficiency"])
+        if issue is not None:
+            issues[issue] += 1
+        if level is None:
+            issues[IssueCode.MALFORMED_PROPERTIES] += 1
+        if issue is None and level is not None and edge_counts[skill["token"]] == 1:
+            requirements[skill["token"]] = SkillRequirement(
+                skill["id"], skill["name"], level,
+                _edge("Project", project_id, "REQUIRES_SKILL", "Skill", skill["id"]),
+            )
+    return dict(sorted(requirements.items(), key=lambda item: item[1].skill_id))
+
+
+def _skill_candidates(
+    tx: ManagedTransaction, requirements: dict[str, SkillRequirement], issues: Counter[IssueCode],
+) -> Iterator[SkillCoverageCandidate]:
+    for row in tx.run(_SKILL_CANDIDATES, skill_tokens=list(requirements)):
+        employee = row["employee"]
+        issue = _endpoint_issue(employee, "Employee", *_EMPLOYEE_FIELDS)
+        if issue is not None:
+            issues[issue] += 1
+        status = employee["employment_status"]
+        if status not in tuple(EmploymentStatus):
+            issues[IssueCode.MALFORMED_PROPERTIES] += 1
+
+        levels = {}
+        for skill in row["skills"]:
+            if skill["edge_count"] != 1:
+                issues[IssueCode.DUPLICATE_EDGE] += 1
+                continue
+            level = _proficiency(skill["proficiency"])
+            if level is None:
+                issues[IssueCode.MALFORMED_PROPERTIES] += 1
+                continue
+            requirement = requirements[skill["token"]]
+            if _PROFICIENCY_RANK[level] >= _PROFICIENCY_RANK[requirement.required_proficiency]:
+                levels[skill["token"]] = level
+
+        if issue is None and status == EmploymentStatus.ACTIVE and len(levels) == len(requirements):
+            yield SkillCoverageCandidate(_employee(employee), tuple(
+                SkillCoverageEvidence(
+                    requirement, levels[token],
+                    _edge("Employee", employee["id"], "HAS_SKILL", "Skill", requirement.skill_id),
+                )
+                for token, requirement in requirements.items()
+            ))
+
+
+def _recorded_skill_coverage(tx: ManagedTransaction, project_id: str) -> RecordedSkillCoverageResult:
+    lookup, project, token = _project_anchor(tx, project_id)
+    if project is None or token is None:
+        return RecordedSkillCoverageResult(lookup)
+
+    rows = list(tx.run(_REQUIREMENTS, token=token, edge_limit=_REQUIREMENT_LIMIT + 1))
+    if len(rows) > _REQUIREMENT_LIMIT:
+        return RecordedSkillCoverageResult(lookup, project, CoverageAssessment.REQUIREMENT_LIMIT)
+    if not rows:
+        return RecordedSkillCoverageResult(
+            lookup, project, CoverageAssessment.INDETERMINATE,
+            issues=(DataIssue(IssueCode.MISSING_REQUIREMENTS, 1),),
+        )
+
+    issues: Counter[IssueCode] = Counter()
+    requirements = _skill_requirements(rows, project_id, issues)
+    if issues:
+        return RecordedSkillCoverageResult(lookup, project, CoverageAssessment.INDETERMINATE, issues=_summarize(issues))
+
+    candidates = nsmallest(
+        _RESULT_LIMIT + 1, _skill_candidates(tx, requirements, issues), key=lambda candidate: candidate.employee.employee_id,
+    )
+    return RecordedSkillCoverageResult(
+        lookup, project, CoverageAssessment.ASSESSED, tuple(requirements.values()),
+        tuple(candidates[:_RESULT_LIMIT]), _summarize(issues), len(candidates) > _RESULT_LIMIT,
+    )
+
+
+def get_recorded_skill_coverage(session: Session, project_id: str) -> RecordedSkillCoverageResult:
+    """Assess recorded skills of active employees against all project requirements."""
+    _validate_id(project_id, "project_id")
+    return _read(session, "Recorded skill coverage retrieval", lambda tx: _recorded_skill_coverage(tx, project_id))

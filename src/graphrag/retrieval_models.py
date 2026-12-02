@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import date
 from enum import StrEnum
 
-from graphrag.synthetic_data.schema import EntityType, ProjectStatus, RelationshipType
+from graphrag.synthetic_data.schema import EntityType, Proficiency, ProjectStatus, RelationshipType
 
 
 class LookupStatus(StrEnum):
@@ -24,6 +24,7 @@ class IssueCode(StrEnum):
     MISSING_MANAGER = "missing_manager"
     MISSING_MANAGER_ASSIGNMENT = "missing_manager_assignment"
     MISSING_OWNER = "missing_owner"
+    MISSING_REQUIREMENTS = "missing_requirements"
 
 
 @dataclass(frozen=True)
@@ -122,3 +123,41 @@ class ManagementChainResult:
     employee: EmployeeSummary | None = None
     hops: tuple[ManagementHop, ...] = ()
     termination: ChainTermination | None = None
+
+
+class CoverageAssessment(StrEnum):
+    ASSESSED = "assessed"
+    INDETERMINATE = "indeterminate"
+    REQUIREMENT_LIMIT = "requirement_limit"
+
+
+@dataclass(frozen=True)
+class SkillRequirement:
+    skill_id: str
+    skill_name: str
+    required_proficiency: Proficiency
+    evidence: EdgeEvidence
+
+
+@dataclass(frozen=True)
+class SkillCoverageEvidence:
+    requirement: SkillRequirement
+    recorded_proficiency: Proficiency
+    evidence: EdgeEvidence
+
+
+@dataclass(frozen=True)
+class SkillCoverageCandidate:
+    employee: EmployeeSummary
+    skills: tuple[SkillCoverageEvidence, ...]
+
+
+@dataclass(frozen=True)
+class RecordedSkillCoverageResult:
+    lookup: LookupStatus
+    project: ProjectSummary | None = None
+    assessment: CoverageAssessment | None = None
+    requirements: tuple[SkillRequirement, ...] = ()
+    candidates: tuple[SkillCoverageCandidate, ...] = ()
+    issues: tuple[DataIssue, ...] = ()
+    truncated: bool = False

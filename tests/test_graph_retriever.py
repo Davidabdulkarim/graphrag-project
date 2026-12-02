@@ -6,7 +6,7 @@ from neo4j.exceptions import ServiceUnavailable
 from neo4j.time import Date
 
 from graphrag import graph_retriever as retrieval
-from graphrag.retrieval_models import ChainTermination, IssueCode, LookupStatus
+from graphrag.retrieval_models import ChainTermination, CoverageAssessment, IssueCode, LookupStatus
 
 
 def _session(responses):
@@ -155,3 +155,62 @@ def test_chain_checks_boundary_without_expanding_it(boundary, termination):
     assert result.hops[-1].evidence.source.business_id == "15"
     assert result.hops[-1].evidence.target.business_id == "16"
     assert tx.run.call_count == 18
+
+
+def _requirement(identifier, **kwargs):
+    skill = {"id": identifier, "token": f"skill-{identifier}", "labels": ["Skill"], "matches": 1, "name": identifier}
+    return {"skill": {**skill, **kwargs}, "proficiency": "intermediate"}
+
+
+def _candidate(identifier, *skills, status="active", **kwargs):
+    return {
+        "employee": {**_employee(identifier, **kwargs), "employment_status": status},
+        "skills": [{"token": f"skill-{name}", "proficiency": level, "edge_count": count} for name, level, count in skills],
+    }
+
+
+@pytest.mark.parametrize(
+    ("requirements", "assessment", "issues"),
+    [
+        ([], CoverageAssessment.INDETERMINATE, {IssueCode.MISSING_REQUIREMENTS}),
+        ([_requirement("sql", matches=2)], CoverageAssessment.INDETERMINATE, {IssueCode.AMBIGUOUS_IDENTITY}),
+        ([_requirement("sql")] * 2, CoverageAssessment.INDETERMINATE, {IssueCode.DUPLICATE_EDGE}),
+        ([_requirement("sql", labels=["Technology"])], CoverageAssessment.INDETERMINATE, {IssueCode.MALFORMED_ENDPOINT}),
+        ([_requirement(f"skill-{i}") for i in range(51)], CoverageAssessment.REQUIREMENT_LIMIT, set()),
+    ],
+)
+def test_unassessable_requirements_do_not_query_candidates(requirements, assessment, issues):
+    session, tx = _session({retrieval._PROJECT_ANCHOR: _project(), retrieval._REQUIREMENTS: requirements})
+    result = retrieval.get_recorded_skill_coverage(session, "p")
+    assert result.assessment == assessment
+    assert not result.requirements and not result.candidates and not result.truncated
+    assert {issue.code for issue in result.issues} == issues
+    assert tx.run.call_count == 2
+    assert tx.run.call_args.kwargs["edge_limit"] == 51
+
+
+def test_coverage_qualifies_all_requirements_before_applying_the_limit():
+    matched = (("sql", "intermediate", 1), ("api", "expert", 1))
+    session, tx = _session({
+        retrieval._PROJECT_ANCHOR: _project(),
+        retrieval._REQUIREMENTS: [_requirement("sql"), _requirement("api")],
+        retrieval._SKILL_CANDIDATES: [
+            _candidate("a-beginner", ("sql", "beginner", 1), matched[1]),
+            _candidate("b-partial", matched[0]),
+            _candidate("c-inactive", *matched, status="inactive"),
+            _candidate("d-duplicate-id", *matched, matches=2),
+            *[_candidate(f"valid-{i:03}", *matched) for i in reversed(range(101))],
+            _candidate("z-bad", matched[0], ("api", "expert", 2)),
+            _candidate("zz-invalid", matched[0], ("api", ["expert"], 1)),
+        ],
+    })
+    result = retrieval.get_recorded_skill_coverage(session, "p")
+    assert result.assessment == CoverageAssessment.ASSESSED and result.truncated
+    assert result.candidates[-1].employee.employee_id == "valid-099"
+    assert [skill.requirement.skill_id for skill in result.candidates[0].skills] == ["api", "sql"]
+    assert result.candidates[0].skills[0].evidence.source.business_id == "valid-000"
+    assert result.candidates[0].skills[0].requirement.evidence.source.business_id == "p"
+    assert {issue.code for issue in result.issues} == {
+        IssueCode.AMBIGUOUS_IDENTITY, IssueCode.DUPLICATE_EDGE, IssueCode.MALFORMED_PROPERTIES,
+    }
+    assert tx.run.call_args.kwargs["skill_tokens"] == ["skill-api", "skill-sql"]

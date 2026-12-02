@@ -7,8 +7,8 @@ import pytest
 from neo4j import GraphDatabase
 
 from graphrag.constraints import initialize_constraints
-from graphrag.graph_retriever import get_management_chain, get_project_staffing
-from graphrag.retrieval_models import ChainTermination, IssueCode, LookupStatus
+from graphrag.graph_retriever import get_management_chain, get_project_staffing, get_recorded_skill_coverage
+from graphrag.retrieval_models import ChainTermination, CoverageAssessment, IssueCode, LookupStatus
 from graphrag.synthetic_data.graph_mapping import ENTITY_ID_FIELDS
 
 
@@ -183,3 +183,136 @@ def test_reporting_chain_rejects_manager_with_disconnected_identity_duplicate(un
     session, prefix = unconstrained_graph
     result = get_management_chain(session, prefix + "e")
     assert result.termination == ChainTermination.AMBIGUOUS_IDENTITY and not result.hops
+
+
+@pytest.mark.parametrize("valid_count", [100, 101])
+def test_coverage_assesses_full_scope_before_sorting_and_capping(constrained_graph, valid_count):
+    _run(constrained_graph, """
+        CREATE (p:Project {project_id: $prefix + 'p', name: 'Payroll', status: 'planned',
+                           retrieval_fixture: $prefix}),
+               (a:Skill {skill_id: $prefix + 'a', name: 'API', retrieval_fixture: $prefix}),
+               (b:Skill {skill_id: $prefix + 'b', name: 'SQL', retrieval_fixture: $prefix})
+        CREATE (p)-[:REQUIRES_SKILL {required_proficiency: 'expert'}]->(b),
+               (p)-[:REQUIRES_SKILL {required_proficiency: 'intermediate'}]->(a)
+        WITH a, b UNWIND range(1000, 999 + $valid_count) AS i
+        CREATE (e:Employee {employee_id: $prefix + toString(i), first_name: 'Ada', last_name: 'Ng',
+                            job_title: 'Engineer', employment_status: 'active', retrieval_fixture: $prefix})
+        CREATE (e)-[:HAS_SKILL {proficiency: 'advanced'}]->(a), (e)-[:HAS_SKILL {proficiency: 'expert'}]->(b)
+        WITH DISTINCT a, b
+        UNWIND [
+            {id: '00-low', status: 'active', level: 'beginner', other: true},
+            {id: '01-partial', status: 'active', level: 'expert', other: false},
+            {id: '02-inactive', status: 'inactive', level: 'expert', other: true},
+            {id: 'z-duplicate', status: 'active', level: 'expert', other: true},
+            {id: 'zz-invalid', status: 'active', level: 'unknown', other: true}
+        ] AS candidate
+        CREATE (e:Employee {employee_id: $prefix + candidate.id, first_name: 'Ada', last_name: 'Ng',
+                            job_title: 'Engineer', employment_status: candidate.status, retrieval_fixture: $prefix})
+        CREATE (e)-[:HAS_SKILL {proficiency: candidate.level}]->(a)
+        FOREACH (_ IN CASE WHEN candidate.other THEN [1] ELSE [] END |
+            CREATE (e)-[:HAS_SKILL {proficiency: 'expert'}]->(b))
+        FOREACH (_ IN CASE WHEN candidate.id = 'z-duplicate' THEN [1] ELSE [] END |
+            CREATE (e)-[:HAS_SKILL]->(a))
+        WITH DISTINCT a
+        CREATE (:Wrong {employee_id: $prefix + 'wrong', retrieval_fixture: $prefix})
+               -[:HAS_SKILL {proficiency: 'expert'}]->(a),
+               (:Employee {retrieval_fixture: $prefix})-[:HAS_SKILL {proficiency: 'expert'}]->(a)
+    """, valid_count=valid_count)
+    session, prefix = constrained_graph
+    result = get_recorded_skill_coverage(session, prefix + "p")
+    assert result.assessment == CoverageAssessment.ASSESSED
+    assert result.truncated == (valid_count == 101)
+    assert tuple(item.employee.employee_id for item in result.candidates) == tuple(
+        prefix + str(i) for i in range(1000, 1100)
+    )
+    assert tuple(requirement.skill_id for requirement in result.requirements) == (prefix + "a", prefix + "b")
+    first = result.candidates[0].skills[0]
+    assert first.recorded_proficiency == "advanced" and first.requirement.required_proficiency == "intermediate"
+    assert first.evidence.source.business_id == prefix + "1000"
+    assert first.requirement.evidence.source.business_id == prefix + "p"
+    assert first.evidence.target == first.requirement.evidence.target
+    assert {issue.code for issue in result.issues} == {
+        IssueCode.DUPLICATE_EDGE, IssueCode.MALFORMED_PROPERTIES, IssueCode.MALFORMED_ENDPOINT,
+    }
+
+
+@pytest.mark.parametrize("count", [0, 50, 51])
+def test_skill_requirement_edge_boundaries(constrained_graph, count):
+    _run(constrained_graph, """
+        CREATE (p:Project {project_id: $prefix + 'p', name: 'Payroll', status: 'planned',
+                           retrieval_fixture: $prefix})
+        WITH p UNWIND range(1, $count) AS i
+        CREATE (s:Skill {skill_id: $prefix + toString(i), name: 'Skill', retrieval_fixture: $prefix}),
+               (p)-[:REQUIRES_SKILL {required_proficiency: 'intermediate'}]->(s)
+    """, count=count)
+    session, prefix = constrained_graph
+    result = get_recorded_skill_coverage(session, prefix + "p")
+    assert result.assessment == {
+        0: CoverageAssessment.INDETERMINATE,
+        50: CoverageAssessment.ASSESSED,
+        51: CoverageAssessment.REQUIREMENT_LIMIT,
+    }[count]
+    assert len(result.requirements) == (50 if count == 50 else 0)
+    assert not result.candidates and not result.truncated
+
+
+def test_coverage_inspects_requirements_before_endpoint_or_level_filtering(constrained_graph):
+    _run(constrained_graph, """
+        CREATE (p:Project {project_id: $prefix + 'p', name: 'Payroll', status: 'planned',
+                           retrieval_fixture: $prefix}),
+               (s:Skill {skill_id: $prefix + 's', name: 'SQL', retrieval_fixture: $prefix}),
+               (p)-[:REQUIRES_SKILL {required_proficiency: 'intermediate'}]->(s),
+               (p)-[:REQUIRES_SKILL]->(s),
+               (p)-[:REQUIRES_SKILL {required_proficiency: 'expert'}]->
+                   (:Wrong {skill_id: $prefix + 'wrong', retrieval_fixture: $prefix})
+    """)
+    session, prefix = constrained_graph
+    result = get_recorded_skill_coverage(session, prefix + "p")
+    assert result.assessment == CoverageAssessment.INDETERMINATE
+    assert not result.requirements and not result.candidates
+    assert {issue.code for issue in result.issues} == {
+        IssueCode.DUPLICATE_EDGE, IssueCode.MALFORMED_ENDPOINT, IssueCode.MALFORMED_PROPERTIES,
+    }
+
+
+def test_coverage_never_combines_distinct_employees_with_the_same_id(unconstrained_graph):
+    _run(unconstrained_graph, """
+        CREATE (p:Project {project_id: $prefix + 'p', name: 'Payroll', status: 'planned',
+                           retrieval_fixture: $prefix}),
+               (a:Skill {skill_id: $prefix + 'a', name: 'API', retrieval_fixture: $prefix}),
+               (b:Skill {skill_id: $prefix + 'b', name: 'SQL', retrieval_fixture: $prefix}),
+               (p)-[:REQUIRES_SKILL {required_proficiency: 'expert'}]->(a),
+               (p)-[:REQUIRES_SKILL {required_proficiency: 'expert'}]->(b)
+        WITH a, b UNWIND ['split', 'split', 'full', 'full', 'unique'] AS id
+        CREATE (e:Employee {employee_id: $prefix + id, first_name: 'Ada', last_name: 'Ng',
+                            job_title: 'Engineer', employment_status: 'active', retrieval_fixture: $prefix})
+        WITH a, b, id, collect(e) AS employees
+        WITH a, b, id, employees[0] AS first, employees[1] AS second
+        CREATE (first)-[:HAS_SKILL {proficiency: 'expert'}]->(a)
+        FOREACH (_ IN CASE WHEN id = 'split' THEN [1] ELSE [] END |
+            CREATE (second)-[:HAS_SKILL {proficiency: 'expert'}]->(b))
+        FOREACH (_ IN CASE WHEN id <> 'split' THEN [1] ELSE [] END |
+            CREATE (first)-[:HAS_SKILL {proficiency: 'expert'}]->(b))
+    """)
+    session, prefix = unconstrained_graph
+    result = get_recorded_skill_coverage(session, prefix + "p")
+    assert result.assessment == CoverageAssessment.ASSESSED
+    assert [candidate.employee.employee_id for candidate in result.candidates] == [prefix + "unique"]
+    assert {issue.code for issue in result.issues} == {IssueCode.AMBIGUOUS_IDENTITY}
+
+
+def test_coverage_never_uses_evidence_at_a_duplicate_skill_node(unconstrained_graph):
+    _run(unconstrained_graph, """
+        CREATE (p:Project {project_id: $prefix + 'p', name: 'Payroll', status: 'planned',
+                           retrieval_fixture: $prefix}),
+               (s:Skill {skill_id: $prefix + 's', name: 'SQL', retrieval_fixture: $prefix}),
+               (other:Skill {skill_id: $prefix + 's', name: 'SQL duplicate', retrieval_fixture: $prefix}),
+               (e:Employee {employee_id: $prefix + 'e', first_name: 'Ada', last_name: 'Ng',
+                            job_title: 'Engineer', employment_status: 'active', retrieval_fixture: $prefix}),
+               (p)-[:REQUIRES_SKILL {required_proficiency: 'intermediate'}]->(s),
+               (e)-[:HAS_SKILL {proficiency: 'expert'}]->(other)
+    """)
+    session, prefix = unconstrained_graph
+    result = get_recorded_skill_coverage(session, prefix + "p")
+    assert result.assessment == CoverageAssessment.INDETERMINATE and not result.candidates
+    assert {issue.code for issue in result.issues} == {IssueCode.AMBIGUOUS_IDENTITY}
