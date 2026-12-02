@@ -97,3 +97,28 @@ class ProjectStaffingResult:
     assignments: tuple[ProjectAssignment, ...] = ()
     issues: tuple[DataIssue, ...] = ()
     truncated: bool = False
+
+
+class ChainTermination(StrEnum):
+    REACHED_CEO = "reached_ceo"
+    CEO_HAS_MANAGER = "ceo_has_manager"
+    MISSING_MANAGER = "missing_manager"
+    AMBIGUOUS_MANAGER = "ambiguous_manager"
+    MALFORMED_MANAGER = "malformed_manager"
+    AMBIGUOUS_IDENTITY = "ambiguous_identity"
+    CYCLE = "cycle"
+    DEPTH_LIMIT = "depth_limit"
+
+
+@dataclass(frozen=True)
+class ManagementHop:
+    manager: EmployeeSummary
+    evidence: EdgeEvidence
+
+
+@dataclass(frozen=True)
+class ManagementChainResult:
+    lookup: LookupStatus
+    employee: EmployeeSummary | None = None
+    hops: tuple[ManagementHop, ...] = ()
+    termination: ChainTermination | None = None

@@ -6,7 +6,7 @@ from neo4j.exceptions import ServiceUnavailable
 from neo4j.time import Date
 
 from graphrag import graph_retriever as retrieval
-from graphrag.retrieval_models import IssueCode, LookupStatus
+from graphrag.retrieval_models import ChainTermination, IssueCode, LookupStatus
 
 
 def _session(responses):
@@ -123,3 +123,35 @@ def test_staffing_rejects_conflicting_manager_and_malformed_or_duplicate_assignm
         IssueCode.MALFORMED_PROPERTIES: 1,
         IssueCode.MISSING_OWNER: 1,
     }
+
+
+@pytest.mark.parametrize(
+    ("boundary", "termination"),
+    [
+        ([], ChainTermination.MISSING_MANAGER),
+        ([_employee("17")], ChainTermination.DEPTH_LIMIT),
+        ([_employee("00")], ChainTermination.CYCLE),
+        ([_employee("17", matches=2)], ChainTermination.AMBIGUOUS_IDENTITY),
+        ([_employee("17"), _employee(None)], ChainTermination.AMBIGUOUS_MANAGER),
+        ([_employee("17", labels=["Wrong"])], ChainTermination.MALFORMED_MANAGER),
+    ],
+)
+def test_chain_checks_boundary_without_expanding_it(boundary, termination):
+    session, tx = _session({})
+    nodes = [_employee(f"{i:02}") for i in range(17)]
+    next_nodes = {node["token"]: [following] for node, following in zip(nodes, nodes[1:])}
+    next_nodes[nodes[-1]["token"]] = boundary
+
+    def run(query, **params):
+        if query == retrieval._EMPLOYEE_ANCHOR:
+            return iter([{"node": nodes[0]}])
+        assert query == retrieval._REPORTS_TO
+        return iter({"node": node} for node in next_nodes[params["token"]])
+
+    tx.run.side_effect = run
+    result = retrieval.get_management_chain(session, "00")
+    assert result.termination == termination
+    assert [hop.manager.employee_id for hop in result.hops] == [f"{i:02}" for i in range(1, 17)]
+    assert result.hops[-1].evidence.source.business_id == "15"
+    assert result.hops[-1].evidence.target.business_id == "16"
+    assert tx.run.call_count == 18

@@ -11,6 +11,7 @@ from neo4j.exceptions import DriverError, Neo4jError
 from neo4j.time import Date
 
 from graphrag.retrieval_models import (
+    ChainTermination,
     DataIssue,
     DepartmentSummary,
     EdgeEvidence,
@@ -18,6 +19,8 @@ from graphrag.retrieval_models import (
     EntityIdentity,
     IssueCode,
     LookupStatus,
+    ManagementChainResult,
+    ManagementHop,
     ProjectAssignment,
     ProjectManagement,
     ProjectOwnership,
@@ -28,6 +31,7 @@ from graphrag.synthetic_data.graph_mapping import ENTITY_ID_FIELDS, _validate_gr
 from graphrag.synthetic_data.schema import EntityType, ProjectStatus, RelationshipType
 
 _RESULT_LIMIT = 100
+_MANAGEMENT_DEPTH = 16
 _TRANSACTION_TIMEOUT = 5.0
 _T = TypeVar("_T")
 _Fields = Mapping[str, Any]
@@ -72,6 +76,16 @@ _PROJECT_ANCHOR = (
     f"MATCH (node:Project {{{ENTITY_ID_FIELDS['Project']}: $id}}) "
     "RETURN {token: elementId(node), labels: labels(node), name: node.name, status: node.status} "
     "AS node LIMIT 2"
+)
+_EMPLOYEE_ANCHOR = (
+    f"MATCH (node:Employee {{{ENTITY_ID_FIELDS['Employee']}: $id}}) "
+    "RETURN {token: elementId(node), labels: labels(node), id: node.employee_id, "
+    "first_name: node.first_name, last_name: node.last_name, job_title: node.job_title} AS node LIMIT 2"
+)
+_REPORTS_TO = (
+    "MATCH (employee)-[:REPORTS_TO]->(manager) WHERE elementId(employee) = $token "
+    "WITH manager LIMIT 2 "
+    f"RETURN {_node_projection('manager', 'Employee', *_EMPLOYEE_FIELDS)} AS node"
 )
 
 
@@ -268,3 +282,54 @@ def get_project_staffing(session: Session, project_id: str) -> ProjectStaffingRe
     """Read project ownership, management, and recorded assignments by exact ID."""
     _validate_id(project_id, "project_id")
     return _read(session, "Project staffing retrieval", lambda tx: _project_staffing(tx, project_id))
+
+
+def _management_chain(tx: ManagedTransaction, employee_id: str) -> ManagementChainResult:
+    lookup, node = _anchor(tx, _EMPLOYEE_ANCHOR, employee_id, "Employee")
+    if node is None:
+        return ManagementChainResult(lookup)
+    if not all(_text(node[field]) for field in _EMPLOYEE_FIELDS):
+        return ManagementChainResult(LookupStatus.MALFORMED_ANCHOR)
+
+    start = current = _employee(node)
+    token = node["token"]
+    visited = {token}
+    hops: list[ManagementHop] = []
+    while True:
+        next_rows = list(tx.run(_REPORTS_TO, token=token))
+        if current.job_title == "CEO":
+            termination = ChainTermination.CEO_HAS_MANAGER if next_rows else ChainTermination.REACHED_CEO
+            break
+        if len(next_rows) != 1:
+            termination = ChainTermination.AMBIGUOUS_MANAGER if next_rows else ChainTermination.MISSING_MANAGER
+            break
+
+        manager_node = next_rows[0]["node"]
+        issue = _endpoint_issue(manager_node, "Employee", *_EMPLOYEE_FIELDS)
+        if issue == IssueCode.AMBIGUOUS_IDENTITY:
+            termination = ChainTermination.AMBIGUOUS_IDENTITY
+            break
+        if issue is not None:
+            termination = ChainTermination.MALFORMED_MANAGER
+            break
+        token = manager_node["token"]
+        if token in visited:
+            termination = ChainTermination.CYCLE
+            break
+        if len(hops) == _MANAGEMENT_DEPTH:
+            termination = ChainTermination.DEPTH_LIMIT
+            break
+        manager = _employee(manager_node)
+        hops.append(ManagementHop(
+            manager, _edge("Employee", current.employee_id, "REPORTS_TO", "Employee", manager.employee_id),
+        ))
+        visited.add(token)
+        current = manager
+
+    return ManagementChainResult(lookup, start, tuple(hops), termination)
+
+
+def get_management_chain(session: Session, employee_id: str) -> ManagementChainResult:
+    """Follow the unambiguous prefix of an employee's reporting chain."""
+    _validate_id(employee_id, "employee_id")
+    return _read(session, "Management chain retrieval", lambda tx: _management_chain(tx, employee_id))
