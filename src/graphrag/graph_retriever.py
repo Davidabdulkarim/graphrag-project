@@ -7,6 +7,7 @@ from datetime import date
 from heapq import nsmallest
 from math import isfinite
 from typing import Any, Literal, TypeVar
+from unicodedata import category, normalize
 
 from neo4j import ManagedTransaction, Session, unit_of_work
 from neo4j.exceptions import DriverError, Neo4jError
@@ -23,6 +24,8 @@ from graphrag.retrieval_models import (
     EntityMatchBasis,
     EntityResolutionResult,
     EntityResolutionStatus,
+    EntitySuggestionsResult,
+    EntitySuggestionsStatus,
     IssueCode,
     LookupStatus,
     ManagementChainResult,
@@ -37,13 +40,23 @@ from graphrag.retrieval_models import (
     SkillCoverageEvidence,
     SkillRequirement,
 )
-from graphrag.synthetic_data.graph_mapping import ENTITY_ID_FIELDS, _validate_graph_id
+from graphrag.synthetic_data.graph_mapping import ENTITY_ID_FIELDS, _MAX_GRAPH_ID_UTF8_BYTES, _validate_graph_id
 from graphrag.synthetic_data.schema import EmploymentStatus, EntityType, Proficiency, ProjectStatus, RelationshipType
 
 _RESULT_LIMIT = 100
 _MANAGEMENT_DEPTH = 16
 _REQUIREMENT_LIMIT = 50
 _TRANSACTION_TIMEOUT = 5.0
+_NAME_SEARCH_LIMIT = 1_000
+_NAME_CANDIDATE_LIMIT = 10
+_NAME_INPUT_BYTES = 512
+_NAME_PROPERTY_CODE_POINTS = 1_024
+# Unicode White_Space, as defined in the Unicode Character Database's PropList.txt.
+_NAME_WHITESPACE = frozenset(
+    "\t\n\v\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000"
+)
+_NAME_WHITESPACE_TRANSLATION = dict.fromkeys(map(ord, _NAME_WHITESPACE), " ")
 _PROFICIENCY_RANK = {
     Proficiency.BEGINNER: 0,
     Proficiency.INTERMEDIATE: 1,
@@ -52,6 +65,7 @@ _PROFICIENCY_RANK = {
 }
 _T = TypeVar("_T")
 _Fields = Mapping[str, Any]
+_ResolutionEntityType = Literal["Employee", "Project"]
 
 
 class RetrievalError(RuntimeError):
@@ -106,6 +120,43 @@ _EMPLOYEE_ANCHOR = (
     + ", ".join(f"{field}: {_string_property(f'node.{field}')}" for field in _EMPLOYEE_FIELDS)
     + "} AS node LIMIT 2"
 )
+
+
+_NAME_FIELDS = {"Employee": ("first_name", "last_name"), "Project": ("name",)}
+
+
+def _name_scan_query(label: _ResolutionEntityType) -> str:
+    name_fields = _NAME_FIELDS[label]
+    fields = (*name_fields, "job_title" if label == "Employee" else "status")
+    guarded = ", ".join(
+        f"{_string_property(f'node.{field}')} AS {field}"
+        for field in (ENTITY_ID_FIELDS[label], *fields)
+    )
+    limit = _NAME_PROPERTY_CODE_POINTS
+    names = ", ".join(f"{field}: CASE WHEN size({field}) <= {limit} THEN {field} END" for field in name_fields)
+    readable = " AND ".join(f"{field} IS NOT NULL" for field in name_fields)
+    oversized = " OR ".join(f"size({field}) > {limit}" for field in name_fields)
+    if label == "Employee":
+        summary = (
+            f"job_title: CASE WHEN size(job_title) <= {limit} THEN job_title END, "
+            f"title_overflow: coalesce(size(job_title) > {limit}, false)"
+        )
+    else:
+        statuses = ", ".join(repr(status.value) for status in ProjectStatus)
+        summary = f"status: CASE WHEN status IN [{statuses}] THEN status END"
+    identifier = ENTITY_ID_FIELDS[label]
+    return (
+        f"MATCH (node:{label}) WITH node LIMIT $row_limit "
+        f"WITH size(labels(node)) = 1 AS labels_ok, {guarded} "
+        f"RETURN {{id: CASE WHEN size({identifier}) <= {_MAX_GRAPH_ID_UTF8_BYTES} THEN {identifier} END, "
+        f"labels_ok: labels_ok, {names}, name_overflow: {readable} AND ({oversized}), {summary}}} AS node"
+    )
+
+
+_NAME_SCAN_QUERIES = {
+    "Employee": _name_scan_query("Employee"),
+    "Project": _name_scan_query("Project"),
+}
 _REPORTS_TO = (
     "MATCH (employee)-[:REPORTS_TO]->(manager) WHERE elementId(employee) = $token "
     "WITH manager LIMIT 2 "
@@ -221,8 +272,18 @@ def _summarize(issues: Counter[IssueCode]) -> tuple[DataIssue, ...]:
     return tuple(DataIssue(code, count) for code, count in sorted(issues.items()))
 
 
+def _resolution_summary(
+    node: _Fields, entity_type: _ResolutionEntityType, identifier: str,
+) -> EmployeeSummary | ProjectSummary | None:
+    if entity_type == "Project":
+        return _project_summary(node, identifier)
+    if all(_text(node[field]) for field in _EMPLOYEE_FIELDS):
+        return _employee(node)
+    return None
+
+
 def _resolve_exact_id(
-    tx: ManagedTransaction, entity_type: Literal["Employee", "Project"], identifier: str,
+    tx: ManagedTransaction, entity_type: _ResolutionEntityType, identifier: str,
 ) -> EntityResolutionResult:
     query = _EMPLOYEE_ANCHOR if entity_type == "Employee" else _PROJECT_ANCHOR
     lookup, node = _anchor(tx, query, identifier, entity_type)
@@ -237,11 +298,7 @@ def _resolve_exact_id(
         )
         return EntityResolutionResult(EntityResolutionStatus.INDETERMINATE, issues=(DataIssue(issue, 1),))
 
-    summary: EmployeeSummary | ProjectSummary | None
-    if entity_type == "Employee":
-        summary = _employee(node) if all(_text(node[field]) for field in _EMPLOYEE_FIELDS) else None
-    else:
-        summary = _project_summary(node, identifier)
+    summary = _resolution_summary(node, entity_type, identifier)
     if summary is None:
         return EntityResolutionResult(
             EntityResolutionStatus.INDETERMINATE,
@@ -252,16 +309,180 @@ def _resolve_exact_id(
     return EntityResolutionResult(EntityResolutionStatus.FOUND, (candidate,))
 
 
-def resolve_entity(
-    session: Session, entity_type: Literal["Employee", "Project"], value: str, *, match_by: Literal["id"],
-) -> EntityResolutionResult:
-    """Resolve an employee or project by its exact business ID."""
+def _validate_resolution_type(entity_type: object) -> None:
     if not isinstance(entity_type, str) or entity_type not in ("Employee", "Project"):
         raise ValueError("unsupported entity type")
-    if not isinstance(match_by, str) or match_by != "id":
+
+
+def _name_tokens(name: str) -> tuple[str, ...]:
+    words = name.translate(_NAME_WHITESPACE_TRANSLATION).split(" ")
+    return tuple(normalize("NFC", normalize("NFC", word).casefold()) for word in words if word)
+
+
+def _validate_name(value: object) -> tuple[str, ...]:
+    if not isinstance(value, str):
+        raise ValueError("name must be a string")
+    # Each valid UTF-8 code point takes at least one byte.
+    if str.__len__(value) > _NAME_INPUT_BYTES:
+        raise ValueError(f"name exceeds the {_NAME_INPUT_BYTES}-byte UTF-8 limit")
+    value = str.__str__(value)
+    try:
+        size = len(value.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise ValueError("name must be valid UTF-8") from None
+    if size > _NAME_INPUT_BYTES:
+        raise ValueError(f"name exceeds the {_NAME_INPUT_BYTES}-byte UTF-8 limit")
+    if any(category(char) == "Cc" and char not in _NAME_WHITESPACE for char in value):
+        raise ValueError("name must not contain non-whitespace control characters")
+    tokens = _name_tokens(value)
+    if not tokens:
+        raise ValueError("name must not be blank")
+    return tokens
+
+
+def _matches_token_prefix(name: tuple[str, ...], query: tuple[str, ...]) -> bool:
+    preceding = query[:-1]
+    prefix_index = len(preceding)
+    return any(
+        name[start:start + prefix_index] == preceding
+        and name[start + prefix_index].startswith(query[-1])
+        for start in range(len(name) - prefix_index)
+    )
+
+
+@dataclass(frozen=True)
+class _NameMatches:
+    candidates: tuple[EntityCandidate, ...]
+    issues: tuple[DataIssue, ...]
+    truncated: bool
+
+
+def _name_scan_id(row: _Fields) -> str | None:
+    identifier = row["id"]
+    try:
+        _validate_id(identifier, "stored business ID")
+    except ValueError:
+        return None
+    return identifier
+
+
+def _find_name_matches(
+    tx: ManagedTransaction, entity_type: _ResolutionEntityType, query: tuple[str, ...], *, partial: bool,
+) -> _NameMatches | None:
+    rows = [record["node"] for record in tx.run(_NAME_SCAN_QUERIES[entity_type], row_limit=_NAME_SEARCH_LIMIT + 1)]
+    if len(rows) > _NAME_SEARCH_LIMIT:
+        return None
+
+    # Count before matching names so an unreadable or nonmatching duplicate still blocks its identity.
+    identifiers = [_name_scan_id(row) for row in rows]
+    identity_counts = Counter(identifier for identifier in identifiers if identifier is not None)
+    duplicate_ids: set[str] = set()
+    overflow_ids: set[str | None] = set()
+    issues: Counter[IssueCode] = Counter()
+    ranked: list[tuple[str, EntityMatchBasis, EmployeeSummary | ProjectSummary | None]] = []
+    name_fields = _NAME_FIELDS[entity_type]
+    for row, identifier in zip(rows, identifiers, strict=True):
+        if row["name_overflow"]:
+            overflow_ids.add(identifier)
+            continue
+        name_parts = tuple(row[field] for field in name_fields)
+        if not all(isinstance(part, str) for part in name_parts):
+            continue
+        tokens = _name_tokens(" ".join(name_parts))
+        full_match = tokens == query
+        if not full_match and not (partial and _matches_token_prefix(tokens, query)):
+            continue
+
+        if identifier is None:
+            issues[IssueCode.MALFORMED_ENDPOINT] += 1
+            continue
+        if identity_counts[identifier] > 1:
+            duplicate_ids.add(identifier)
+            continue
+        if not row["labels_ok"]:
+            issues[IssueCode.MALFORMED_ENDPOINT] += 1
+            continue
+        if any(all(char in _NAME_WHITESPACE for char in part) for part in name_parts):
+            issues[IssueCode.MALFORMED_PROPERTIES] += 1
+            continue
+
+        title_overflow = entity_type == "Employee" and row["title_overflow"]
+        summary = None if title_overflow else _resolution_summary(row, entity_type, identifier)
+        if summary is None and not title_overflow:
+            issues[IssueCode.MALFORMED_PROPERTIES] += 1
+            continue
+        basis = EntityMatchBasis.NORMALIZED_FULL_NAME if full_match else EntityMatchBasis.TOKEN_PREFIX
+        ranked.append((identifier, basis, summary))
+
+    # A confirmed match has already accounted for every row in that duplicate group.
+    if overflow_ids.difference(duplicate_ids):
+        return None
+    if duplicate_ids:
+        issues[IssueCode.AMBIGUOUS_IDENTITY] = len(duplicate_ids)
+    ranked.sort(key=lambda match: (match[1] != EntityMatchBasis.NORMALIZED_FULL_NAME, match[0]))
+    candidates = []
+    for identifier, basis, summary in ranked[:_NAME_CANDIDATE_LIMIT]:
+        if summary is None:
+            return None
+        candidates.append(EntityCandidate(EntityIdentity(entity_type, identifier), summary, basis))
+    return _NameMatches(
+        tuple(candidates), _summarize(issues), len(ranked) > _NAME_CANDIDATE_LIMIT,
+    )
+
+
+def _resolve_full_name(
+    tx: ManagedTransaction, entity_type: _ResolutionEntityType, query: tuple[str, ...],
+) -> EntityResolutionResult:
+    matches = _find_name_matches(tx, entity_type, query, partial=False)
+    if matches is None:
+        return EntityResolutionResult(EntityResolutionStatus.SEARCH_LIMIT)
+    if len(matches.candidates) > 1:
+        status = EntityResolutionStatus.AMBIGUOUS
+    elif matches.issues:
+        status = EntityResolutionStatus.INDETERMINATE
+    elif matches.candidates:
+        status = EntityResolutionStatus.FOUND
+    else:
+        status = EntityResolutionStatus.NOT_FOUND
+    return EntityResolutionResult(status, matches.candidates, matches.issues, matches.truncated)
+
+
+def _suggest_by_name(
+    tx: ManagedTransaction, entity_type: _ResolutionEntityType, query: tuple[str, ...],
+) -> EntitySuggestionsResult:
+    matches = _find_name_matches(tx, entity_type, query, partial=True)
+    if matches is None:
+        return EntitySuggestionsResult(EntitySuggestionsStatus.SEARCH_LIMIT)
+    if matches.candidates:
+        status = EntitySuggestionsStatus.SUGGESTIONS
+    elif matches.issues:
+        status = EntitySuggestionsStatus.INDETERMINATE
+    else:
+        status = EntitySuggestionsStatus.NOT_FOUND
+    return EntitySuggestionsResult(status, matches.candidates, matches.issues, matches.truncated)
+
+
+def resolve_entity(
+    session: Session, entity_type: _ResolutionEntityType, value: str, *, match_by: Literal["id", "full_name"],
+) -> EntityResolutionResult:
+    """Resolve an employee or project by exact business ID or normalized full name."""
+    _validate_resolution_type(entity_type)
+    if not isinstance(match_by, str) or match_by not in ("id", "full_name"):
         raise ValueError("unsupported entity matching mode")
-    _validate_id(value, "business ID")
-    return _read(session, "Entity resolution", lambda tx: _resolve_exact_id(tx, entity_type, value))
+    if match_by == "id":
+        _validate_id(value, "business ID")
+        return _read(session, "Entity resolution", lambda tx: _resolve_exact_id(tx, entity_type, value))
+    query = _validate_name(value)
+    return _read(session, "Entity resolution", lambda tx: _resolve_full_name(tx, entity_type, query))
+
+
+def suggest_entities(session: Session, entity_type: _ResolutionEntityType, text: str) -> EntitySuggestionsResult:
+    """Suggest employee or project names for explicit user selection."""
+    _validate_resolution_type(entity_type)
+    query = _validate_name(text)
+    if sum(map(len, query)) < 2:
+        raise ValueError("name suggestions require at least two non-whitespace characters")
+    return _read(session, "Entity suggestions", lambda tx: _suggest_by_name(tx, entity_type, query))
 
 
 @dataclass(frozen=True)

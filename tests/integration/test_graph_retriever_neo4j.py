@@ -15,8 +15,8 @@ from graphrag.constraints import initialize_constraints
 from graphrag.graph_retriever import get_management_chain, get_project_staffing, get_recorded_skill_coverage
 from graphrag.ingestion import ingest_dataset
 from graphrag.retrieval_models import (
-    ChainTermination, CoverageAssessment, DataIssue, EdgeEvidence, EntityIdentity, EntityResolutionStatus,
-    IssueCode, LookupStatus, RecordedSkillCoverageResult,
+    ChainTermination, CoverageAssessment, DataIssue, EdgeEvidence, EntityIdentity, EntityMatchBasis,
+    EntityResolutionStatus, EntitySuggestionsStatus, IssueCode, LookupStatus, RecordedSkillCoverageResult,
 )
 from graphrag.synthetic_data.config import load_synthetic_data_config
 from graphrag.synthetic_data.generator import SyntheticDataset, generate_initial_dataset
@@ -222,6 +222,8 @@ def profile_retrieval(request, monkeypatch):
     queries = {
         retrieval._PROJECT_ANCHOR: "project",
         retrieval._EMPLOYEE_ANCHOR: "employee",
+        retrieval._NAME_SCAN_QUERIES["Employee"]: "employee_names",
+        retrieval._NAME_SCAN_QUERIES["Project"]: "project_names",
         retrieval._OWNERS: "owners",
         retrieval._MANAGERS: "managers",
         retrieval._ASSIGNMENTS: "assignments",
@@ -832,6 +834,264 @@ def test_entity_resolution_exact_id_handoff_against_completed_dataset(completed_
     project = next(entity for entity in dataset.entities if entity.entity_type == "Project")
     resolved_project = retrieval.resolve_entity(session, "Project", project.project_id, match_by="id")
     resolved_employee = retrieval.resolve_entity(session, "Employee", prefix + "EMP-000002", match_by="id")
+
+    assert resolved_project.status == resolved_employee.status == EntityResolutionStatus.FOUND
+    project_id = resolved_project.candidates[0].identity.business_id
+    employee_id = resolved_employee.candidates[0].identity.business_id
+    staffing = get_project_staffing(session, project_id)
+    coverage = get_recorded_skill_coverage(session, project_id)
+    chain = get_management_chain(session, employee_id)
+    assert staffing.lookup == coverage.lookup == chain.lookup == LookupStatus.FOUND
+    assert staffing.project == coverage.project == resolved_project.candidates[0].summary
+    assert chain.employee == resolved_employee.candidates[0].summary
+
+
+def test_entity_resolution_names_normalize_unicode_and_keep_label_scope(constrained_graph):
+    session, prefix = constrained_graph
+    name = prefix + " Jos\u00e9 Ng"
+    _run(constrained_graph, """
+        CREATE (:Employee {employee_id: $prefix + 'employee', first_name: $prefix + ' Jos\u00e9',
+                           last_name: 'Ng', job_title: 'Engineer', email: 'private@example.invalid',
+                           retrieval_fixture: $prefix}),
+               (:Project {project_id: $prefix + 'project', name: $name, status: 'planned',
+                          budget: 1200, retrieval_fixture: $prefix})
+    """, name=name)
+    query = prefix.upper() + "\u00a0JOSE\u0301\tNG"
+    for label, suffix in (("Employee", "employee"), ("Project", "project")):
+        resolved = retrieval.resolve_entity(session, label, query, match_by="full_name")
+        suggested = retrieval.suggest_entities(session, label, query)
+        assert resolved.status == EntityResolutionStatus.FOUND
+        assert suggested.status == EntitySuggestionsStatus.SUGGESTIONS
+        assert resolved.candidates == suggested.candidates
+        assert resolved.candidates[0].identity == EntityIdentity(label, prefix + suffix)
+        assert resolved.candidates[0].display_name == name
+        assert resolved.candidates[0].match_basis == EntityMatchBasis.NORMALIZED_FULL_NAME
+        assert "private@example.invalid" not in repr(resolved)
+        assert not hasattr(resolved.candidates[0].summary, "budget")
+
+
+def test_entity_resolution_names_handle_ambiguity_order_and_malformed_matches(constrained_graph):
+    session, prefix = constrained_graph
+    name = prefix + " Horizon"
+    _run(constrained_graph, """
+        CREATE (:Project {project_id: $prefix + 'z-full', name: $name, status: 'active', retrieval_fixture: $prefix}),
+               (:Project {project_id: $prefix + 'y-full', name: toUpper($name), status: 'planned',
+                          retrieval_fixture: $prefix}),
+               (:Project {project_id: $prefix + 'a-prefix', name: $name + ' Data', status: 'planned',
+                          retrieval_fixture: $prefix}),
+               (:Project {project_id: $prefix + 'bad-status', name: $name,
+                          status: date({year: 10000, month: 1, day: 1}), retrieval_fixture: $prefix}),
+               (:Project {project_id: $prefix + 'unreadable-name', name: date({year: 10000, month: 1, day: 1}),
+                          status: 'planned', retrieval_fixture: $prefix})
+    """, name=name)
+
+    resolved = retrieval.resolve_entity(session, "Project", name, match_by="full_name")
+    suggested = retrieval.suggest_entities(session, "Project", name)
+
+    assert resolved.status == EntityResolutionStatus.AMBIGUOUS
+    assert suggested.status == EntitySuggestionsStatus.SUGGESTIONS
+    assert [item.identity.business_id for item in resolved.candidates] == [prefix + "y-full", prefix + "z-full"]
+    assert [item.identity.business_id for item in suggested.candidates] == [
+        prefix + "y-full", prefix + "z-full", prefix + "a-prefix",
+    ]
+    assert suggested.candidates[-1].match_basis == EntityMatchBasis.TOKEN_PREFIX
+    assert resolved.issues == suggested.issues == (DataIssue(IssueCode.MALFORMED_PROPERTIES, 1),)
+    partial_token = retrieval.suggest_entities(session, "Project", prefix + " Hor")
+    assert [item.identity.business_id for item in partial_token.candidates] == [
+        prefix + "a-prefix", prefix + "y-full", prefix + "z-full",
+    ]
+    assert all(item.match_basis == EntityMatchBasis.TOKEN_PREFIX for item in partial_token.candidates)
+
+
+def test_entity_resolution_employee_scan_bounds_each_property_before_hydration(constrained_graph):
+    session, prefix = constrained_graph
+    boundary = "\U0001f600" * 1024
+    oversized = boundary + "\U0001f600"
+    literal_id = prefix + "oversized\x1c\x1d\x1e\x1f"
+    _run(constrained_graph, """
+        CREATE (:Employee {employee_id: $prefix + 'boundary', first_name: $boundary, last_name: $boundary,
+                           job_title: $boundary, retrieval_fixture: $prefix}),
+               (:Employee {employee_id: $literal_id, first_name: $oversized, last_name: 'Ng',
+                           job_title: $oversized, retrieval_fixture: $prefix}),
+               (:Employee:Extra {employee_id: $prefix + 'unreadable', first_name: $oversized,
+                                 last_name: date({year: 10000, month: 1, day: 1}), retrieval_fixture: $prefix})
+    """, boundary=boundary, oversized=oversized, literal_id=literal_id)
+    rows = {row["node"]["id"]: row["node"] for row in session.run(
+        retrieval._NAME_SCAN_QUERIES["Employee"], row_limit=1001,
+    )}
+    assert rows[prefix + "boundary"] == {
+        "id": prefix + "boundary", "labels_ok": True, "first_name": boundary, "last_name": boundary,
+        "job_title": boundary, "name_overflow": False, "title_overflow": False,
+    }
+    assert rows[literal_id] == {
+        "id": literal_id, "labels_ok": True, "first_name": None, "last_name": "Ng",
+        "job_title": None, "name_overflow": True, "title_overflow": True,
+    }
+    assert rows[prefix + "unreadable"] == {
+        "id": prefix + "unreadable", "labels_ok": False, "first_name": None, "last_name": None,
+        "job_title": None, "name_overflow": False, "title_overflow": False,
+    }
+    exact = retrieval.resolve_entity(session, "Employee", literal_id, match_by="id")
+    assert exact.status == EntityResolutionStatus.FOUND
+    assert exact.candidates[0].identity == EntityIdentity("Employee", literal_id)
+    assert exact.candidates[0].summary.first_name == exact.candidates[0].summary.job_title == oversized
+
+
+@pytest.mark.parametrize("name_kind", ["padded", "late-token"])
+def test_entity_resolution_project_scan_bounds_names_and_status_before_hydration(constrained_graph, name_kind):
+    session, prefix = constrained_graph
+    boundary = "\U0001f600" * 1024
+    name = "Stra\u00dfe"
+    oversized = "\u00a0" * 1024 + "STRASSE" if name_kind == "padded" else "Noise " * 200 + "STRASSE"
+    _run(constrained_graph, """
+        CREATE (:Project {project_id: $prefix + 'boundary', name: $boundary, status: 'completed',
+                          retrieval_fixture: $prefix}),
+               (:Project {project_id: $prefix + 'safe', name: $name, status: 'planned', retrieval_fixture: $prefix}),
+               (:Project {project_id: $prefix + 'overflow', name: $oversized, status: 'active',
+                          retrieval_fixture: $prefix}),
+               (:Project {project_id: $prefix + 'invalid-status', name: $name, status: $invalid,
+                          retrieval_fixture: $prefix})
+    """, boundary=boundary, name=name, oversized=oversized, invalid="x" * 1025)
+    rows = {row["node"]["id"]: row["node"] for row in session.run(
+        retrieval._NAME_SCAN_QUERIES["Project"], row_limit=1001,
+    )}
+    assert rows[prefix + "boundary"] == {
+        "id": prefix + "boundary", "labels_ok": True, "name": boundary, "status": "completed", "name_overflow": False,
+    }
+    assert rows[prefix + "overflow"] == {
+        "id": prefix + "overflow", "labels_ok": True, "name": None, "status": "active", "name_overflow": True,
+    }
+    assert rows[prefix + "invalid-status"]["status"] is None
+
+    resolved = retrieval.resolve_entity(session, "Project", "Strasse", match_by="full_name")
+    suggested = retrieval.suggest_entities(session, "Project", "Strasse")
+    for result in (resolved, suggested):
+        assert result.status == "search_limit"
+        assert result.candidates == result.issues == ()
+        assert not result.truncated
+    exact = retrieval.resolve_entity(session, "Project", prefix + "overflow", match_by="id")
+    assert exact.status == EntityResolutionStatus.FOUND
+    assert exact.candidates[0].display_name == oversized
+
+
+def test_entity_resolution_name_scan_preserves_valid_utf8_ids(unconstrained_graph):
+    session, prefix = unconstrained_graph
+    boundary = prefix + "\u00e9" * ((7680 - len(prefix)) // 2) + "x" * ((7680 - len(prefix)) % 2)
+    too_many_bytes = boundary + "\u00e9"
+    too_many_chars = prefix + "x" * (7681 - len(prefix))
+    _run(unconstrained_graph, """
+        CREATE (:Project {project_id: $boundary, name: 'Payroll', status: 'planned', retrieval_fixture: $prefix}),
+               (:Project {project_id: $too_many_bytes, name: 'Payroll', status: 'planned',
+                          retrieval_fixture: $prefix}),
+               (:Project {project_id: $too_many_chars, name: 'Other', status: 'planned', retrieval_fixture: $prefix})
+    """, boundary=boundary, too_many_bytes=too_many_bytes, too_many_chars=too_many_chars)
+    rows = {row["node"]["id"]: row["node"] for row in session.run(
+        retrieval._NAME_SCAN_QUERIES["Project"], row_limit=1001,
+    )}
+    assert rows[boundary]["name"] == rows[too_many_bytes]["name"] == "Payroll"
+    assert rows[None]["name"] == "Other"
+    result = retrieval.resolve_entity(session, "Project", "Payroll", match_by="full_name")
+    assert result.status == EntityResolutionStatus.INDETERMINATE
+    assert [candidate.identity.business_id for candidate in result.candidates] == [boundary]
+    assert result.issues == (DataIssue(IssueCode.MALFORMED_ENDPOINT, 1),)
+
+
+@pytest.mark.parametrize("count", [10, 11])
+def test_entity_resolution_names_cap_only_usable_candidates(constrained_graph, count):
+    session, prefix = constrained_graph
+    name = prefix + " Horizon"
+    _run(constrained_graph, """
+        UNWIND reverse(range(100, 99 + $count)) AS ordinal
+        CREATE (:Project {project_id: $prefix + toString(ordinal), name: $name, status: 'planned',
+                          retrieval_fixture: $prefix})
+    """, name=name, count=count)
+    _run(constrained_graph, """
+        CREATE (:Project {project_id: $prefix + 'zz-bad', name: $name, retrieval_fixture: $prefix})
+    """, name=name)
+
+    resolved = retrieval.resolve_entity(session, "Project", name, match_by="full_name")
+    suggested = retrieval.suggest_entities(session, "Project", name)
+
+    assert resolved.status == EntityResolutionStatus.AMBIGUOUS
+    assert suggested.status == EntitySuggestionsStatus.SUGGESTIONS
+    assert resolved.candidates == suggested.candidates
+    assert [item.identity.business_id for item in resolved.candidates] == [prefix + str(i) for i in range(100, 110)]
+    assert resolved.truncated == suggested.truncated == (count == 11)
+    assert resolved.issues == suggested.issues == (DataIssue(IssueCode.MALFORMED_PROPERTIES, 1),)
+
+
+@pytest.mark.parametrize("count", [1000, 1001])
+def test_entity_resolution_names_bound_entire_label_and_leave_exact_id_available(constrained_graph, count):
+    session, prefix = constrained_graph
+    if session.run("MATCH (node:Project) RETURN count(node) AS count").single()["count"] != 0:
+        pytest.fail("name scan limit test requires an empty Project label in the isolated database")
+    name = prefix + " Horizon"
+    _run(constrained_graph, """
+        CREATE (:Project {project_id: $prefix + 'target', name: $name, status: 'planned', retrieval_fixture: $prefix})
+    """, name=name)
+    _run(constrained_graph, """
+        UNWIND range(1, $count - 1) AS ordinal
+        CREATE (:Project {project_id: $prefix + toString(ordinal), retrieval_fixture: $prefix})
+    """, count=count)
+    assert len(list(session.run(retrieval._NAME_SCAN_QUERIES["Project"], row_limit=1001))) == count
+
+    resolved = retrieval.resolve_entity(session, "Project", name, match_by="full_name")
+    suggested = retrieval.suggest_entities(session, "Project", name)
+    exact = retrieval.resolve_entity(session, "Project", prefix + "target", match_by="id")
+
+    assert exact.status == EntityResolutionStatus.FOUND
+    if count == 1001:
+        assert resolved.status == EntityResolutionStatus.SEARCH_LIMIT
+        assert suggested.status == EntitySuggestionsStatus.SEARCH_LIMIT
+        assert resolved.candidates == suggested.candidates == ()
+    else:
+        assert resolved.status == EntityResolutionStatus.FOUND
+        assert suggested.status == EntitySuggestionsStatus.SUGGESTIONS
+        assert resolved.candidates[0].identity == suggested.candidates[0].identity == exact.candidates[0].identity
+    assert resolved.issues == suggested.issues == ()
+    assert not resolved.truncated and not suggested.truncated
+
+
+def test_entity_resolution_names_reject_duplicates_outside_the_name_match(unconstrained_graph):
+    session, prefix = unconstrained_graph
+    _run(unconstrained_graph, """
+        UNWIND ['different-name', 'unreadable-name', 'extra-label', 'overflow-name', 'safe'] AS suffix
+        CREATE (:Employee {employee_id: $prefix + suffix, first_name: $prefix + ' Ada',
+                           last_name: 'Ng', job_title: 'Engineer', retrieval_fixture: $prefix})
+    """)
+    _run(unconstrained_graph, """
+        CREATE (:Employee {employee_id: $prefix + 'different-name', first_name: 'Grace',
+                           last_name: 'Hopper', job_title: 'Engineer', retrieval_fixture: $prefix}),
+               (:Employee {employee_id: $prefix + 'unreadable-name', first_name: ['Ada'],
+                           last_name: 'Ng', job_title: 'Engineer', retrieval_fixture: $prefix}),
+               (:Employee:Extra {employee_id: $prefix + 'extra-label', first_name: $prefix + ' Ada',
+                                 last_name: 'Ng', retrieval_fixture: $prefix}),
+               (:Employee {employee_id: $prefix + 'overflow-name', first_name: $oversized,
+                           last_name: 'Ng', job_title: 'Engineer', retrieval_fixture: $prefix})
+    """, oversized="\u00a0" * 1024 + prefix + " Ada")
+    name = prefix + " Ada Ng"
+
+    resolved = retrieval.resolve_entity(session, "Employee", name, match_by="full_name")
+    suggested = retrieval.suggest_entities(session, "Employee", name)
+
+    assert resolved.status == EntityResolutionStatus.INDETERMINATE
+    assert suggested.status == EntitySuggestionsStatus.SUGGESTIONS
+    assert resolved.candidates == suggested.candidates
+    assert [item.identity.business_id for item in resolved.candidates] == [prefix + "safe"]
+    assert resolved.issues == suggested.issues == (DataIssue(IssueCode.AMBIGUOUS_IDENTITY, 4),)
+
+
+def test_entity_resolution_full_name_handoff_against_completed_dataset(completed_dataset):
+    session, prefix, dataset = completed_dataset
+    project = next(entity for entity in dataset.entities if entity.entity_type == "Project")
+    employee_id = prefix + "EMP-000002"
+    session.run("""
+        MATCH (p:Project {project_id: $project_id}), (e:Employee {employee_id: $employee_id})
+        SET p.name = $prefix + ' Horizon', e.first_name = $prefix + ' Ada', e.last_name = 'Ng'
+    """, project_id=project.project_id, employee_id=employee_id, prefix=prefix).consume()
+
+    resolved_project = retrieval.resolve_entity(session, "Project", prefix + " HORIZON", match_by="full_name")
+    resolved_employee = retrieval.resolve_entity(session, "Employee", prefix + " ADA NG", match_by="full_name")
 
     assert resolved_project.status == resolved_employee.status == EntityResolutionStatus.FOUND
     project_id = resolved_project.candidates[0].identity.business_id

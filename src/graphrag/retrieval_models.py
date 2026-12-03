@@ -70,11 +70,22 @@ class ProjectSummary:
 class EntityResolutionStatus(StrEnum):
     FOUND = "found"
     NOT_FOUND = "not_found"
+    AMBIGUOUS = "ambiguous"
     INDETERMINATE = "indeterminate"
+    SEARCH_LIMIT = "search_limit"
+
+
+class EntitySuggestionsStatus(StrEnum):
+    SUGGESTIONS = "suggestions"
+    NOT_FOUND = "not_found"
+    INDETERMINATE = "indeterminate"
+    SEARCH_LIMIT = "search_limit"
 
 
 class EntityMatchBasis(StrEnum):
     EXACT_ID = "exact_id"
+    NORMALIZED_FULL_NAME = "normalized_full_name"
+    TOKEN_PREFIX = "token_prefix"
 
 
 @dataclass(frozen=True)
@@ -93,6 +104,14 @@ class EntityCandidate:
 @dataclass(frozen=True)
 class EntityResolutionResult:
     status: EntityResolutionStatus
+    candidates: tuple[EntityCandidate, ...] = ()
+    issues: tuple[DataIssue, ...] = ()
+    truncated: bool = False
+
+
+@dataclass(frozen=True)
+class EntitySuggestionsResult:
+    status: EntitySuggestionsStatus
     candidates: tuple[EntityCandidate, ...] = ()
     issues: tuple[DataIssue, ...] = ()
     truncated: bool = False

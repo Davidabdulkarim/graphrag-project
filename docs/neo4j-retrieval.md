@@ -27,9 +27,9 @@ IDs are exact nonempty strings with a maximum length of 7,680 UTF-8 bytes. Looku
 
 Staffing and skill coverage return issue summaries ordered by issue code. Counts reflect detected issue occurrences in the assessed records or groups. A duplicate edge group is reported as ambiguous evidence without choosing one of its properties. Endpoints with unexpected labels, invalid IDs, or non-unique business identities cannot support a returned fact. Distinct stored nodes never contribute combined evidence under a shared business ID.
 
-### Resolve an exact business ID
+### Resolve an exact business ID or full name
 
-`resolve_entity` accepts `Employee` or `Project` and an explicitly selected `match_by="id"`. It checks the ID in the selected label and preserves its case, whitespace, and Unicode spelling. The ID must be a nonempty string of at most 7,680 UTF-8 bytes. The caller owns the session.
+`resolve_entity` accepts `Employee` or `Project` and requires an explicit matching mode. `match_by="id"` checks the mapped business ID in the selected label and preserves its case, whitespace, and Unicode spelling. The ID must be a nonempty string of at most 7,680 UTF-8 bytes. `match_by="full_name"` compares the complete normalized name. Employees use first name followed by last name in stored order. Projects use their stored name. The caller owns the session.
 
 ```python
 from graphrag.graph_retriever import get_project_staffing, resolve_entity
@@ -39,7 +39,32 @@ if resolved.status == "found":
     staffing = get_project_staffing(session, resolved.candidates[0].identity.business_id)
 ```
 
-A `found` result contains one immutable candidate with a business identity, an employee or project summary, and an `exact_id` match basis. A `not_found` result has no candidates or issues. An `indeterminate` result has no candidates and reports whether the ID identifies duplicate records, the record has unexpected labels, or the required summary fields are malformed. Only `found` permits automatic handoff to an existing retrieval operation.
+Both name operations use the Unicode `White_Space` property to validate input, split query and stored names into tokens, and check stored name parts for blanks. They collapse whitespace and normalize to NFC before and after case folding. Accents and punctuation are preserved, and candidates display the stored spelling. Name input must be a nonblank string of at most 512 UTF-8 bytes before normalization. Unpaired surrogates and control characters outside `White_Space`, including U+001C through U+001F, raise `ValueError` before database work. In stored names those four characters are literal. Full-name matching accepts one-character names. Exact-ID lookup uses literal spelling and its existing ID validation. [Unicode property list](https://www.unicode.org/Public/17.0.0/ucd/PropList.txt)
+
+| Resolution status | Meaning |
+|---|---|
+| `found` | Exactly one usable match and no known unusable competitor. Only this status permits automatic handoff to an existing retrieval operation. |
+| `not_found` | The assessed scope contains no matching reference. An unreadable name cannot establish a text match. |
+| `ambiguous` | At least two usable candidates have distinct business IDs. Name collisions return choices even when one spelling matches the input literally. |
+| `indeterminate` | A matching record is malformed or has a duplicate identity, and fewer than two usable candidates remain. Diagnostics explain the unusable evidence. A valid candidate alongside that evidence still requires clarification. |
+| `search_limit` | The label has more than 1,000 physical rows, a stored name remains unresolved under the projection rules below, or a returned candidate would need an oversized title. The result carries no candidates or issues and `truncated` is false. Use exact-ID lookup when the business ID is known. |
+
+### Suggest partial names
+
+`suggest_entities(session, entity_type, text)` uses the same types and name normalization. A query needs at least two normalized non-whitespace characters. Its tokens must match a contiguous part of the stored name, starting at any token. Every query token before the last must match a whole token. The last may match a token prefix. `Ng` and `Ada N` can suggest `Ada Ng`. `da` cannot start inside `Ada`, `Ng Ada` cannot reverse the token order, and `Horizon 003` cannot skip words in `Horizon Data Initiative 003`.
+
+```python
+from graphrag.graph_retriever import suggest_entities
+
+suggestions = suggest_entities(session, "Employee", "Ada N")
+if suggestions.status == "suggestions":
+    choices = [(candidate.display_name, candidate.identity) for candidate in suggestions.candidates]
+    # Present choices and obtain an explicit user selection before any follow-up retrieval.
+```
+
+The immutable suggestions result has statuses `suggestions`, `not_found`, `indeterminate`, and `search_limit`. `suggestions` contains usable choices and can also carry diagnostics about unusable matches. `indeterminate` means matching evidence exists and no usable choice remains. `search_limit` follows the same row and projection rules as full-name resolution and has no candidates or issues and `truncated` is false. Even a single candidate or one with a `normalized_full_name` match basis requires explicit user selection. Application confirmation and its UI tests are outside the Python API.
+
+Both operations return immutable candidates with a typed business identity, an employee or project summary, and a match basis of `exact_id`, `normalized_full_name`, or `token_prefix`. Name searches check the entire label before returning choices within the search limit. All nodes sharing a duplicate ID within the label are unusable, even if only one name matches. Diagnostics count a matching duplicate group once and other malformed matches per row. Full-name results sort by exact business ID. Suggestions put normalized full-name hits first and sort each group by exact business ID. An eleventh usable candidate sets `truncated`.
 
 ## Limits and failure behavior
 
@@ -48,9 +73,15 @@ A `found` result contains one immutable candidate with a business identity, an e
 | 16 reporting hops | Check the boundary node for valid termination, an anomaly, or a valid continuation. Report `depth_limit` only for a valid continuation. At most 17 one-hop statements follow the anchor lookup. |
 | 100 assignments or qualifying employees | Assess and count relevant issues before sorting by employee business ID and limiting the output. A 101st valid result sets `truncated`. Skill evidence is ordered by skill business ID. |
 | 50 physical requirement edges | Missing or invalid requirements make coverage `indeterminate`. Observing a 51st edge yields `requirement_limit`. That outcome carries no requirements or candidates because the project was not fully assessed. An `assessed` result can have an empty shortlist. |
+| 1,000 physical rows per name search and 10 usable candidates per result | Name operations read at most 1,001 rows of one label. The extra row signals `search_limit` before matching or diagnostics. If the scan completes within the limit, assess all matches before returning the first 10 usable candidates. |
+| 1,024 Unicode code points per stored name property or employee title | The name scan measures raw stored values before normalization and returns complete strings within the limit. It flags oversized strings before Bolt hydration. The limit applies independently to each employee name part. |
 | 5-second transaction timeout | The database receives a timeout for each managed transaction attempt. The caller's driver governs retries, connection acquisition, and the overall retry window. |
 
 Each operation uses `Session.execute_read()` with a callback configured by `neo4j.unit_of_work(timeout=5.0)`. It consumes records within that callback and leaves the session and driver open for the caller. A database failure raises a sanitized `RetrievalError` without returning partial results. The operations run fixed, parameterized read statements with explicit projections. Caller and database privileges govern authorization. Managed read mode, sanitized errors, and explicit projections do not control driver logging or warnings. Employee email and project budget are excluded from retrieval projections. [Neo4j managed transactions](https://neo4j.com/docs/python-manual/current/transactions/)
+
+The single name-scan statement counts all projected physical rows toward the limit. Python counts valid exact IDs across those rows, including rows with unreadable or oversized names. The server projects IDs through 7,680 code points and Python enforces the existing 7,680-byte UTF-8 limit. The scan projects exact-label membership as a Boolean and returns only valid enum values for project status. Across 1,001 rows, the worst-case projected UTF-8 string values total 43,051,008 bytes for employees and 34,859,825 bytes for projects. The corresponding compact PackStream record bounds are 43,143,100 and 34,911,877 bytes, excluding transport framing, protocol summaries, and Python object overhead.
+
+An unreadable required name property excludes the row from text matching. When all required name properties are strings, the scan treats an oversized name as unresolved in both name modes, regardless of the other name part's text. A confirmed text match already accounts for all rows in its duplicate-ID group, so an oversized peer in that group does not trigger the limit. Other unresolved name overflow triggers `search_limit`. A matching employee whose oversized title is the only omitted value still counts as usable for ranking and truncation. Title overflow triggers the limit only when that otherwise usable candidate ranks in the first 10. Normal issue reporting and result statuses apply after these limit checks.
 
 Neo4j Community 5.26 LTS is the supported server baseline for retrieval. The local Compose service follows the 5.26 Community patch series. Earlier Neo4j 5 minors are outside the supported baseline.
 
@@ -60,13 +91,15 @@ Cypher projects stored properties as their expected type or `null` before Bolt h
 
 Run the repository test suite with `python -m pytest`. Offline harness tests can run without opt-in. Live Neo4j tests require explicit opt-in and the [ingestion guide's test-only connection settings](neo4j-ingestion.md#testing). Use the pinned `neo4j:5.26.34-community` image for reproducible verification.
 
-Run `python -m pytest tests/integration/test_graph_retriever_neo4j.py` against the constrained fixture. For the duplicate-node regressions, repeat against a separate fresh disposable instance with `GRAPHRAG_TEST_RETRIEVAL_UNCONSTRAINED=1`. The unconstrained run verifies that no constraints exist and never drops a constraint. Run the tests serially on each database.
+Run `python -m pytest tests/integration/test_graph_retriever_neo4j.py` against the constrained fixture. For the duplicate-node regressions, repeat against a separate fresh disposable instance with `GRAPHRAG_TEST_RETRIEVAL_UNCONSTRAINED=1`. The unconstrained run verifies that no constraints exist and never drops a constraint. Run the tests serially on each database. The name-search row-limit cases require an empty Project label before seeding because they assess the entire label. Use `-k entity_resolution` to focus the live run on exact-ID and name retrieval.
 
-On Neo4j Community 5.26.34, Python drivers 5.26.0 and 6.4.1 each reported 35 passed and 4 mode-specific skips in the constrained run, and 8 passed and 31 mode-specific skips in the unconstrained run. The matrix covered the completed Dataset 1 import, server-side timeout, duplicate identities, and malformed scalar and nested properties.
+Before entity resolution was added, Python drivers 5.26.0 and 6.4.1 each reported 35 passed and 4 mode-specific skips in the constrained run on Neo4j Community 5.26.34, and 8 passed and 31 mode-specific skips in the unconstrained run. The matrix covered the completed Dataset 1 import, server-side timeout, duplicate identities, and malformed scalar and nested properties.
 
 With the original queries, malformed scalar assignment and requirement properties raised `RetrievalError`. The 6.4.1 driver used for the comparison left failed hydration markers inside the manager and candidate projections, where the existing Python validators could reject them. The updated queries return `null` in those positions, which the live tests also verify directly.
 
-Set `GRAPHRAG_TEST_RETRIEVAL_PROFILE=1` and run pytest with `-s` to print statement counts, rows, elapsed time, and Neo4j plan operators. Profile only against disposable fixtures.
+Set `GRAPHRAG_TEST_RETRIEVAL_PROFILE=1` and run pytest with `-s` to print statement counts, rows, elapsed time, and Neo4j plan operators. Profile only against disposable fixtures. Use `python -m pytest -s tests/integration/test_graph_retriever_neo4j.py -k entity_resolution` in both fixture modes to inspect exact-ID and bounded name-scan queries. The live projection tests inspect returned values and flags before Python matching. Profile output measures rows and query shape. The byte bounds above are calculated from the projection.
+
+With the bounded name projections on Neo4j Community 5.26.34 and Python driver 6.4.1, the full live retrieval suite reported 48 passed and 7 skipped in constrained mode and 11 passed and 44 skipped in unconstrained mode. Profiling showed one statement per name operation, a label scan with a limit for both name queries, and unique index seeks for constrained exact-ID lookups. The 1,000-row and 1,001-row fixtures returned their respective row counts on each name operation.
 
 The comparison used Neo4j Community 5.26.34 and Python driver 6.4.1. Statement and row totals were identical with `PROFILE` enabled. The timing columns show median end-to-end retrieval time after two warm-ups and five paired measurements on the same fixtures, with `PROFILE` disabled. Timings include result consumption and Python validation and exclude fixture setup.
 
