@@ -67,6 +67,37 @@ class ProjectSummary:
     status: ProjectStatus
 
 
+class EntityResolutionStatus(StrEnum):
+    FOUND = "found"
+    NOT_FOUND = "not_found"
+    INDETERMINATE = "indeterminate"
+
+
+class EntityMatchBasis(StrEnum):
+    EXACT_ID = "exact_id"
+
+
+@dataclass(frozen=True)
+class EntityCandidate:
+    identity: EntityIdentity
+    summary: EmployeeSummary | ProjectSummary
+    match_basis: EntityMatchBasis
+
+    @property
+    def display_name(self) -> str:
+        if isinstance(self.summary, EmployeeSummary):
+            return f"{self.summary.first_name} {self.summary.last_name}"
+        return self.summary.name
+
+
+@dataclass(frozen=True)
+class EntityResolutionResult:
+    status: EntityResolutionStatus
+    candidates: tuple[EntityCandidate, ...] = ()
+    issues: tuple[DataIssue, ...] = ()
+    truncated: bool = False
+
+
 @dataclass(frozen=True)
 class ProjectOwnership:
     department: DepartmentSummary

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import date
 from heapq import nsmallest
 from math import isfinite
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 from neo4j import ManagedTransaction, Session, unit_of_work
 from neo4j.exceptions import DriverError, Neo4jError
@@ -18,7 +18,11 @@ from graphrag.retrieval_models import (
     DepartmentSummary,
     EdgeEvidence,
     EmployeeSummary,
+    EntityCandidate,
     EntityIdentity,
+    EntityMatchBasis,
+    EntityResolutionResult,
+    EntityResolutionStatus,
     IssueCode,
     LookupStatus,
     ManagementChainResult,
@@ -171,9 +175,16 @@ def _project_anchor(
     lookup, node = _anchor(tx, _PROJECT_ANCHOR, project_id, "Project")
     if node is None:
         return lookup, None, None
-    if _text(node["name"]) and node["status"] in tuple(ProjectStatus):
-        return lookup, ProjectSummary(project_id, node["name"], ProjectStatus(node["status"])), node["token"]
+    project = _project_summary(node, project_id)
+    if project is not None:
+        return lookup, project, node["token"]
     return LookupStatus.MALFORMED_ANCHOR, None, None
+
+
+def _project_summary(node: _Fields, project_id: str) -> ProjectSummary | None:
+    if _text(node["name"]) and node["status"] in tuple(ProjectStatus):
+        return ProjectSummary(project_id, node["name"], ProjectStatus(node["status"]))
+    return None
 
 
 def _identity_issue(node: _Fields, label: EntityType) -> IssueCode | None:
@@ -208,6 +219,49 @@ def _edge(
 
 def _summarize(issues: Counter[IssueCode]) -> tuple[DataIssue, ...]:
     return tuple(DataIssue(code, count) for code, count in sorted(issues.items()))
+
+
+def _resolve_exact_id(
+    tx: ManagedTransaction, entity_type: Literal["Employee", "Project"], identifier: str,
+) -> EntityResolutionResult:
+    query = _EMPLOYEE_ANCHOR if entity_type == "Employee" else _PROJECT_ANCHOR
+    lookup, node = _anchor(tx, query, identifier, entity_type)
+    if lookup == LookupStatus.NOT_FOUND:
+        return EntityResolutionResult(EntityResolutionStatus.NOT_FOUND)
+
+    if node is None:
+        issue = (
+            IssueCode.AMBIGUOUS_IDENTITY
+            if lookup == LookupStatus.AMBIGUOUS_ANCHOR
+            else IssueCode.MALFORMED_ENDPOINT
+        )
+        return EntityResolutionResult(EntityResolutionStatus.INDETERMINATE, issues=(DataIssue(issue, 1),))
+
+    summary: EmployeeSummary | ProjectSummary | None
+    if entity_type == "Employee":
+        summary = _employee(node) if all(_text(node[field]) for field in _EMPLOYEE_FIELDS) else None
+    else:
+        summary = _project_summary(node, identifier)
+    if summary is None:
+        return EntityResolutionResult(
+            EntityResolutionStatus.INDETERMINATE,
+            issues=(DataIssue(IssueCode.MALFORMED_PROPERTIES, 1),),
+        )
+
+    candidate = EntityCandidate(EntityIdentity(entity_type, identifier), summary, EntityMatchBasis.EXACT_ID)
+    return EntityResolutionResult(EntityResolutionStatus.FOUND, (candidate,))
+
+
+def resolve_entity(
+    session: Session, entity_type: Literal["Employee", "Project"], value: str, *, match_by: Literal["id"],
+) -> EntityResolutionResult:
+    """Resolve an employee or project by its exact business ID."""
+    if not isinstance(entity_type, str) or entity_type not in ("Employee", "Project"):
+        raise ValueError("unsupported entity type")
+    if not isinstance(match_by, str) or match_by != "id":
+        raise ValueError("unsupported entity matching mode")
+    _validate_id(value, "business ID")
+    return _read(session, "Entity resolution", lambda tx: _resolve_exact_id(tx, entity_type, value))
 
 
 @dataclass(frozen=True)

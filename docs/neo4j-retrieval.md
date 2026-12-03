@@ -27,6 +27,20 @@ IDs are exact nonempty strings with a maximum length of 7,680 UTF-8 bytes. Looku
 
 Staffing and skill coverage return issue summaries ordered by issue code. Counts reflect detected issue occurrences in the assessed records or groups. A duplicate edge group is reported as ambiguous evidence without choosing one of its properties. Endpoints with unexpected labels, invalid IDs, or non-unique business identities cannot support a returned fact. Distinct stored nodes never contribute combined evidence under a shared business ID.
 
+### Resolve an exact business ID
+
+`resolve_entity` accepts `Employee` or `Project` and an explicitly selected `match_by="id"`. It checks the ID in the selected label and preserves its case, whitespace, and Unicode spelling. The ID must be a nonempty string of at most 7,680 UTF-8 bytes. The caller owns the session.
+
+```python
+from graphrag.graph_retriever import get_project_staffing, resolve_entity
+
+resolved = resolve_entity(session, "Project", "PRJ-000001", match_by="id")
+if resolved.status == "found":
+    staffing = get_project_staffing(session, resolved.candidates[0].identity.business_id)
+```
+
+A `found` result contains one immutable candidate with a business identity, an employee or project summary, and an `exact_id` match basis. A `not_found` result has no candidates or issues. An `indeterminate` result has no candidates and reports whether the ID identifies duplicate records, the record has unexpected labels, or the required summary fields are malformed. Only `found` permits automatic handoff to an existing retrieval operation.
+
 ## Limits and failure behavior
 
 | Limit | Behavior |

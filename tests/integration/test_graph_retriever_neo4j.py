@@ -15,7 +15,8 @@ from graphrag.constraints import initialize_constraints
 from graphrag.graph_retriever import get_management_chain, get_project_staffing, get_recorded_skill_coverage
 from graphrag.ingestion import ingest_dataset
 from graphrag.retrieval_models import (
-    ChainTermination, CoverageAssessment, EdgeEvidence, IssueCode, LookupStatus, RecordedSkillCoverageResult,
+    ChainTermination, CoverageAssessment, DataIssue, EdgeEvidence, EntityIdentity, EntityResolutionStatus,
+    IssueCode, LookupStatus, RecordedSkillCoverageResult,
 )
 from graphrag.synthetic_data.config import load_synthetic_data_config
 from graphrag.synthetic_data.generator import SyntheticDataset, generate_initial_dataset
@@ -718,7 +719,8 @@ def _assert_dataset_skill_coverage(
     ) == tuple(sorted(expected.items()))
 
 
-def test_retrieval_against_completed_dataset(constrained_graph):
+@pytest.fixture
+def completed_dataset(constrained_graph):
     session, prefix = constrained_graph
     config = load_synthetic_data_config()
     generated = generate_initial_dataset(config)
@@ -735,26 +737,111 @@ def test_retrieval_against_completed_dataset(constrained_graph):
     )
     with _imported_fixture(session, dataset):
         ingest_dataset(session, dataset, config.reference_date)
+        yield session, prefix, dataset
 
-        project = next(entity for entity in dataset.entities if entity.entity_type == "Project")
-        project_edges = [edge for edge in dataset.relationships if edge.target_id == project.project_id]
-        assigned_ids = {edge.source_id for edge in project_edges if edge.relationship_type == "WORKS_ON"}
-        staffing = get_project_staffing(session, project.project_id)
-        assert not staffing.issues and not staffing.truncated
-        assert staffing.owner.department.department_id == next(
-            edge.source_id for edge in project_edges if edge.relationship_type == "OWNS"
-        )
-        assert staffing.manager.employee.employee_id == next(
-            edge.source_id for edge in project_edges if edge.relationship_type == "MANAGES"
-        )
-        assert tuple(item.employee.employee_id for item in staffing.assignments) == tuple(sorted(assigned_ids))
 
-        chain = get_management_chain(session, prefix + "EMP-000002")
-        assert chain.termination == ChainTermination.REACHED_CEO
-        assert chain.hops[-1].manager.employee_id == prefix + "EMP-000001"
+def test_retrieval_against_completed_dataset(completed_dataset):
+    session, prefix, dataset = completed_dataset
+    project = next(entity for entity in dataset.entities if entity.entity_type == "Project")
+    project_edges = [edge for edge in dataset.relationships if edge.target_id == project.project_id]
+    assigned_ids = {edge.source_id for edge in project_edges if edge.relationship_type == "WORKS_ON"}
+    staffing = get_project_staffing(session, project.project_id)
+    assert not staffing.issues and not staffing.truncated
+    assert staffing.owner.department.department_id == next(
+        edge.source_id for edge in project_edges if edge.relationship_type == "OWNS"
+    )
+    assert staffing.manager.employee.employee_id == next(
+        edge.source_id for edge in project_edges if edge.relationship_type == "MANAGES"
+    )
+    assert tuple(item.employee.employee_id for item in staffing.assignments) == tuple(sorted(assigned_ids))
 
-        coverage = get_recorded_skill_coverage(session, project.project_id)
-        _assert_dataset_skill_coverage(coverage, dataset, project.project_id, assigned_ids)
+    chain = get_management_chain(session, prefix + "EMP-000002")
+    assert chain.termination == ChainTermination.REACHED_CEO
+    assert chain.hops[-1].manager.employee_id == prefix + "EMP-000001"
+
+    coverage = get_recorded_skill_coverage(session, project.project_id)
+    _assert_dataset_skill_coverage(coverage, dataset, project.project_id, assigned_ids)
+
+
+def test_entity_resolution_exact_id_preserves_spelling_and_label_scope(constrained_graph):
+    session, prefix = constrained_graph
+    suffix = " \u00c9-1  "
+    _run(constrained_graph, """
+        CREATE (:Employee {employee_id: $prefix + $suffix, first_name: 'Ada',
+                           last_name: 'Ng', job_title: 'Engineer', email: 'private@example.invalid',
+                           retrieval_fixture: $prefix}),
+               (:Project {project_id: $prefix + $suffix, name: 'Payroll', status: 'planned',
+                          budget: 1200, retrieval_fixture: $prefix})
+    """, suffix=suffix)
+    identifier = prefix + suffix
+
+    employee = retrieval.resolve_entity(session, "Employee", identifier, match_by="id")
+    project = retrieval.resolve_entity(session, "Project", identifier, match_by="id")
+
+    assert employee.status == project.status == EntityResolutionStatus.FOUND
+    assert employee.candidates[0].identity == EntityIdentity("Employee", identifier)
+    assert employee.candidates[0].display_name == "Ada Ng"
+    assert "private@example.invalid" not in repr(employee)
+    assert project.candidates[0].identity == EntityIdentity("Project", identifier)
+    assert project.candidates[0].display_name == "Payroll"
+    assert not hasattr(project.candidates[0].summary, "budget")
+    for different_suffix in (suffix.lower(), suffix.rstrip(), " E\u0301-1  "):
+        result = retrieval.resolve_entity(session, "Employee", prefix + different_suffix, match_by="id")
+        assert result.status == EntityResolutionStatus.NOT_FOUND
+        assert result.candidates == result.issues == ()
+
+
+def test_entity_resolution_exact_id_rejects_malformed_anchors(constrained_graph):
+    session, prefix = constrained_graph
+    _run(constrained_graph, """
+        CREATE (:Project {project_id: $prefix + 'bad-status', name: 'Payroll',
+                          status: date({year: 10000, month: 1, day: 1}), retrieval_fixture: $prefix}),
+               (:Employee {employee_id: $prefix + 'missing-title', first_name: 'Ada', last_name: 'Ng',
+                           retrieval_fixture: $prefix}),
+               (:Project:Extra {project_id: $prefix + 'extra-label', name: 'Payroll', status: 'planned',
+                                retrieval_fixture: $prefix})
+    """)
+    for entity_type, suffix, issue in (
+        ("Project", "bad-status", IssueCode.MALFORMED_PROPERTIES),
+        ("Employee", "missing-title", IssueCode.MALFORMED_PROPERTIES),
+        ("Project", "extra-label", IssueCode.MALFORMED_ENDPOINT),
+    ):
+        result = retrieval.resolve_entity(session, entity_type, prefix + suffix, match_by="id")
+        assert result.status == EntityResolutionStatus.INDETERMINATE
+        assert result.candidates == ()
+        assert result.issues == (DataIssue(issue, 1),)
+
+
+def test_entity_resolution_exact_id_rejects_duplicate_even_with_extra_label(unconstrained_graph):
+    session, prefix = unconstrained_graph
+    _run(unconstrained_graph, """
+        CREATE (:Employee {employee_id: $prefix + 'duplicate', first_name: 'Ada',
+                           last_name: 'Ng', job_title: 'Engineer', retrieval_fixture: $prefix}),
+               (:Employee:Extra {employee_id: $prefix + 'duplicate', first_name: 'Grace',
+                                 last_name: 'Hopper', job_title: 'Engineer', retrieval_fixture: $prefix})
+    """)
+    result = retrieval.resolve_entity(session, "Employee", prefix + "duplicate", match_by="id")
+
+    assert result.status == EntityResolutionStatus.INDETERMINATE
+    assert result.candidates == ()
+    assert result.issues == (DataIssue(IssueCode.AMBIGUOUS_IDENTITY, 1),)
+
+
+def test_entity_resolution_exact_id_handoff_against_completed_dataset(completed_dataset):
+    session, prefix, dataset = completed_dataset
+    project = next(entity for entity in dataset.entities if entity.entity_type == "Project")
+    resolved_project = retrieval.resolve_entity(session, "Project", project.project_id, match_by="id")
+    resolved_employee = retrieval.resolve_entity(session, "Employee", prefix + "EMP-000002", match_by="id")
+
+    assert resolved_project.status == resolved_employee.status == EntityResolutionStatus.FOUND
+    project_id = resolved_project.candidates[0].identity.business_id
+    employee_id = resolved_employee.candidates[0].identity.business_id
+    staffing = get_project_staffing(session, project_id)
+    coverage = get_recorded_skill_coverage(session, project_id)
+    chain = get_management_chain(session, employee_id)
+    assert staffing.lookup == coverage.lookup == chain.lookup == LookupStatus.FOUND
+    assert staffing.project == coverage.project == resolved_project.candidates[0].summary
+    assert chain.employee == resolved_employee.candidates[0].summary
 
 
 def test_managed_read_timeout_reaches_server(constrained_graph, monkeypatch):
