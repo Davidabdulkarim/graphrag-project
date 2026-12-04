@@ -224,6 +224,12 @@ def profile_retrieval(request, monkeypatch):
         return
     queries = {
         retrieval._PROJECT_ANCHOR: "project",
+        retrieval._PROJECT_CONTEXT_ANCHOR: "project_context",
+        retrieval._PREREQUISITES: "project_prerequisites",
+        retrieval._DEPENDENTS: "project_dependents",
+        retrieval._PROJECT_CLIENTS: "project_clients",
+        retrieval._PROJECT_TECHNOLOGIES: "project_technologies",
+        retrieval._PROJECT_REQUIREMENTS: "project_requirements",
         retrieval._EMPLOYEE_ANCHOR: "employee",
         retrieval._NAME_SCAN_QUERIES["Employee"]: "employee_names",
         retrieval._NAME_SCAN_QUERIES["Project"]: "project_names",
@@ -798,6 +804,114 @@ def test_retrieval_against_completed_dataset(completed_dataset):
 
     coverage = get_recorded_skill_coverage(session, project.project_id)
     _assert_dataset_skill_coverage(coverage, dataset, project.project_id, assigned_ids)
+
+
+@pytest.mark.neo4j_live
+def test_project_dependencies_and_project_context_against_completed_dataset(completed_dataset):
+    session, _, dataset = completed_dataset
+    for project in (entity for entity in dataset.entities if entity.entity_type == "Project"):
+        identifier = project.project_id
+        outgoing = [edge for edge in dataset.relationships if edge.source_id == identifier]
+        incoming = [edge for edge in dataset.relationships if edge.target_id == identifier]
+
+        def ids(edges, kind, field):
+            return sorted(getattr(edge, field) for edge in edges if edge.relationship_type == kind)
+
+        dependencies = retrieval.get_project_dependencies(session, identifier)
+        context = retrieval.get_project_context(session, identifier)
+        assert dependencies.lookup == context.lookup == LookupStatus.FOUND
+        assert dependencies.project == context.project == retrieval.ProjectSummary(identifier, project.name, project.status)
+        assert dependencies.issues == context.issues == ()
+        assert not dependencies.prerequisites_truncated and not dependencies.dependents_truncated
+        assert not context.clients_truncated and not context.technologies_truncated and not context.requirements_truncated
+        assert [item.project.project_id for item in dependencies.prerequisites] == ids(outgoing, "DEPENDS_ON", "target_id")
+        assert [item.project.project_id for item in dependencies.dependents] == ids(incoming, "DEPENDS_ON", "source_id")
+        assert context.details == retrieval.ProjectDetails(
+            project.description, project.priority, project.start_date, project.end_date,
+        )
+        assert [context.owner.department.department_id] == ids(incoming, "OWNS", "source_id")
+        assert [item.client_id for item in context.clients] == ids(outgoing, "DELIVERED_FOR", "target_id")
+        assert [item.technology_id for item in context.technologies] == ids(outgoing, "USES_TECHNOLOGY", "target_id")
+        assert {item.skill_id: item.required_proficiency for item in context.requirements} == {
+            edge.target_id: edge.properties["required_proficiency"]
+            for edge in outgoing if edge.relationship_type == "REQUIRES_SKILL"
+        }
+
+
+@pytest.mark.neo4j_live
+def test_project_dependencies_and_project_context_handle_malformed_records(constrained_graph):
+    _run(constrained_graph, """
+        CREATE (p:Project {project_id: $prefix + 'p', retrieval_fixture: $prefix, name: 'Project',
+                          status: 'cancelled', description: point({x: 1, y: 2}), priority: 'high',
+                          start_date: datetime('2026-01-01T00:00:00Z'), end_date: date('2026-02-01'),
+                          budget: point({x: 1, y: 2}), currency: ['USD']}),
+               (q:Project {project_id: $prefix + 'q', retrieval_fixture: $prefix, name: 'Neighbor', status: 'planned'}),
+               (r:Project {project_id: $prefix + 'r', retrieval_fixture: $prefix, name: 'Indirect', status: 'active'}),
+               (s:Skill {skill_id: $prefix + 's', retrieval_fixture: $prefix, name: 'Skill'}),
+               (t:Technology {technology_id: $prefix + 't', retrieval_fixture: $prefix, name: 'Tech', category: 5}),
+               (d:Department {department_id: $prefix + 'd', retrieval_fixture: $prefix, name: 'Owner'}),
+               (bad {retrieval_fixture: $prefix}),
+               (p)-[:DEPENDS_ON]->(q), (q)-[:DEPENDS_ON]->(p), (q)-[:DEPENDS_ON]->(r),
+               (p)-[:DEPENDS_ON]->(p), (p)-[:DEPENDS_ON]->(p), (p)-[:DEPENDS_ON]->(bad),
+               (p)-[:REQUIRES_SKILL {required_proficiency: ['advanced']}]->(s),
+               (p)-[:USES_TECHNOLOGY]->(t), (d)-[:OWNS]->(p), (bad)-[:OWNS]->(p)
+        WITH p
+        UNWIND range(0, 100) AS i
+        CREATE (c:Client {client_id: $prefix + 'client-' + right('00' + toString(i), 3),
+                          name: 'Client', industry: 'Industry', country: 'Country', retrieval_fixture: $prefix}),
+               (p)-[:DELIVERED_FOR]->(c)
+    """)
+    session, prefix = constrained_graph
+    project_id = prefix + "p"
+    dependencies = retrieval.get_project_dependencies(session, project_id)
+    assert [item.project.project_id for item in dependencies.prerequisites] == [prefix + "q"]
+    assert [item.project.project_id for item in dependencies.dependents] == [prefix + "q"]
+    assert dependencies.prerequisites[0].evidence.source.business_id == project_id
+    assert dependencies.dependents[0].evidence.target.business_id == project_id
+    assert dependencies.issues == (
+        DataIssue(IssueCode.DUPLICATE_EDGE, 1), DataIssue(IssueCode.INVALID_DEPENDENCY_EDGE, 1),
+        DataIssue(IssueCode.MALFORMED_ENDPOINT, 1),
+    )
+    context = retrieval.get_project_context(session, project_id)
+    assert context.details == retrieval.ProjectDetails(None, "high", None, None)
+    assert [item.client_id for item in context.clients] == [f"{prefix}client-{i:03}" for i in range(100)]
+    assert context.clients_truncated and not context.technologies_truncated and not context.requirements_truncated
+    assert context.owner is None and context.technologies == context.requirements == ()
+    assert context.issues == (
+        DataIssue(IssueCode.CONFLICTING_EDGES, 1), DataIssue(IssueCode.MALFORMED_ENDPOINT, 1),
+        DataIssue(IssueCode.MALFORMED_PROPERTIES, 4),
+    )
+    assert session.run(retrieval._PROJECT_CONTEXT_ANCHOR, id=project_id).single()["node"].keys() == {
+        "token", "labels", "name", "status", "description", "priority", "start_date", "end_date",
+    }
+
+
+@pytest.mark.neo4j_live
+@pytest.mark.neo4j_unconstrained
+def test_project_dependencies_and_project_context_reject_duplicate_identities(unconstrained_graph):
+    _run(unconstrained_graph, """
+        CREATE (p:Project {project_id: $prefix + 'p', retrieval_fixture: $prefix, name: 'Project', status: 'active',
+                           description: 'Delivery', priority: 'medium', start_date: date('2026-01-01'),
+                           end_date: date('2026-01-02')}),
+               (q:Project {project_id: $prefix + 'q', retrieval_fixture: $prefix, name: 'Neighbor', status: 'active'}),
+               (:Project:Extra {project_id: $prefix + 'q', retrieval_fixture: $prefix}),
+               (c:Client {client_id: $prefix + 'c', retrieval_fixture: $prefix, name: 'Client',
+                          industry: 'Industry', country: 'Country'}),
+               (:Client:Extra {client_id: $prefix + 'c', retrieval_fixture: $prefix}),
+               (p)-[:DEPENDS_ON]->(q), (p)-[:DELIVERED_FOR]->(c)
+    """)
+    session, prefix = unconstrained_graph
+    assert retrieval.get_project_dependencies(session, prefix + "q").lookup == LookupStatus.AMBIGUOUS_ANCHOR
+    assert retrieval.get_project_context(session, prefix + "q").lookup == LookupStatus.AMBIGUOUS_ANCHOR
+    dependencies = retrieval.get_project_dependencies(session, prefix + "p")
+    assert dependencies.prerequisites == dependencies.dependents == ()
+    assert dependencies.issues == (DataIssue(IssueCode.AMBIGUOUS_IDENTITY, 1),)
+    context = retrieval.get_project_context(session, prefix + "p")
+    assert context.clients == ()
+    assert context.issues == (
+        DataIssue(IssueCode.AMBIGUOUS_IDENTITY, 1), DataIssue(IssueCode.MISSING_OWNER, 1),
+        DataIssue(IssueCode.MISSING_REQUIREMENTS, 1), DataIssue(IssueCode.MISSING_TECHNOLOGIES_USED, 1),
+    )
 
 
 @pytest.mark.neo4j_live

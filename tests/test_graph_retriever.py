@@ -1,4 +1,5 @@
 from dataclasses import FrozenInstanceError
+from datetime import date
 from unittest.mock import Mock, call
 
 import pytest
@@ -44,6 +45,140 @@ def _organization_node(label, identifier, **fields):
 
 def _related(node, *, count=1, competing=False):
     return {"endpoint": node, "edge_count": count, "competing": competing}
+
+
+_PROJECT_READS = (
+    (retrieval.get_project_dependencies, retrieval._PROJECT_ANCHOR, retrieval.ProjectDependenciesResult),
+    (retrieval.get_project_context, retrieval._PROJECT_CONTEXT_ANCHOR, retrieval.ProjectContextResult),
+)
+
+
+@pytest.mark.parametrize(("read", "anchor", "result_type"), _PROJECT_READS)
+def test_project_reads_validate_and_short_circuit(read, anchor, result_type):
+    session = Mock()
+    for identifier in ("", None, 42, "\ud800", "é" * 3841):
+        with pytest.raises(ValueError):
+            read(session, identifier)
+    session.execute_read.assert_not_called()
+
+    identifier = " Exact ' e\u0301 "
+    for status, rows in (
+        (LookupStatus.NOT_FOUND, []),
+        (LookupStatus.AMBIGUOUS_ANCHOR, _project() * 2),
+        (LookupStatus.MALFORMED_ANCHOR, [{"node": {**_project()[0]["node"], "status": None}}]),
+    ):
+        session, tx = _session({anchor: rows})
+        assert read(session, identifier) == result_type(status)
+        tx.run.assert_called_once_with(anchor, id=identifier)
+        assert session.execute_read.call_args.args[0].timeout == 5.0
+        session.close.assert_not_called()
+
+    session, tx = _session({})
+    node = {**_project()[0]["node"], "description": None, "priority": None, "start_date": None, "end_date": None}
+    tx.run.side_effect = [iter([{"node": node}]), ServiceUnavailable("private server value")]
+    with pytest.raises(retrieval.RetrievalError, match=r"retrieval failed \(database\)$") as raised:
+        read(session, identifier)
+    assert raised.value.__context__ is None
+    assert "private" not in str(raised.value)
+
+
+@pytest.mark.parametrize("count", [100, 101])
+def test_project_dependencies_direction_sorting_and_self_loop(count):
+    rows = [
+        _related(_organization_node("Project", f"p{i:03}", name="Project", status="cancelled"))
+        for i in reversed(range(count))
+    ]
+    loop = _related({**rows[0]["endpoint"], "id": "anchor", "token": "private"}, count=2)
+    session, tx = _session({
+        retrieval._PROJECT_ANCHOR: _project(),
+        retrieval._PREREQUISITES: [*rows, loop],
+        retrieval._DEPENDENTS: [rows[-1], loop],
+    })
+    result = retrieval.get_project_dependencies(session, "anchor")
+    assert [item.project.project_id for item in result.prerequisites] == [f"p{i:03}" for i in range(100)]
+    assert result.prerequisites_truncated == (count == 101)
+    assert not result.dependents_truncated
+    anchor, other = EntityIdentity("Project", "anchor"), EntityIdentity("Project", "p000")
+    assert result.prerequisites[0].evidence == EdgeEvidence(anchor, "DEPENDS_ON", other)
+    assert result.dependents[0].evidence == EdgeEvidence(other, "DEPENDS_ON", anchor)
+    assert result.issues == (
+        DataIssue(IssueCode.DUPLICATE_EDGE, 1), DataIssue(IssueCode.INVALID_DEPENDENCY_EDGE, 1),
+    )
+    assert tx.run.call_args_list == [
+        call(retrieval._PROJECT_ANCHOR, id="anchor"),
+        call(retrieval._PREREQUISITES, token="private"),
+        call(retrieval._DEPENDENTS, token="private"),
+    ]
+
+
+def _context_responses(**metadata):
+    node = {
+        **_project()[0]["node"], "description": "Delivery", "priority": "high",
+        "start_date": "2026-02-01", "end_date": "2026-02-01", **metadata,
+    }
+    return {
+        retrieval._PROJECT_CONTEXT_ANCHOR: [{"node": node}],
+        retrieval._OWNERS: [],
+        retrieval._PROJECT_CLIENTS: [],
+        retrieval._PROJECT_TECHNOLOGIES: [],
+        retrieval._PROJECT_REQUIREMENTS: [],
+    }
+
+
+@pytest.mark.parametrize(("metadata", "expected"), [
+    ({}, ("Delivery", "high", date(2026, 2, 1), date(2026, 2, 1), 0)),
+    ({"description": "", "priority": "urgent", "end_date": "2026-01-01"}, (None, None, None, None, 3)),
+    ({"start_date": None}, ("Delivery", "high", None, None, 1)),
+    ({"end_date": "invalid"}, ("Delivery", "high", None, None, 1)),
+])
+def test_project_context_metadata_and_absent_relationships(metadata, expected):
+    responses = _context_responses(**metadata)
+    session, tx = _session(responses)
+    result = retrieval.get_project_context(session, "anchor")
+    assert result.details == retrieval.ProjectDetails(*expected[:4])
+    assert result.clients == result.technologies == result.requirements == ()
+    missing = (
+        DataIssue(IssueCode.MISSING_OWNER, 1), DataIssue(IssueCode.MISSING_REQUIREMENTS, 1),
+        DataIssue(IssueCode.MISSING_TECHNOLOGIES_USED, 1),
+    )
+    malformed = (DataIssue(IssueCode.MALFORMED_PROPERTIES, expected[4]),) if expected[4] else ()
+    assert result.issues == malformed + missing
+    assert tx.run.call_args_list == [
+        call(retrieval._PROJECT_CONTEXT_ANCHOR, id="anchor"),
+        *(call(query, token="private") for query in tuple(responses)[1:]),
+    ]
+    assert "budget" not in repr(result) and "currency" not in repr(result)
+    assert all(field not in query for query in responses for field in ("budget", "currency"))
+
+
+@pytest.mark.parametrize("count", [100, 101])
+def test_project_context_caps_each_collection_after_validation(count):
+    responses = _context_responses()
+    responses[retrieval._OWNERS] = [
+        _related(_organization_node("Department", identifier, name="Owner")) for identifier in ("a", "b")
+    ]
+    for query, label, fields in (
+        (retrieval._PROJECT_CLIENTS, "Client", {"industry": "Industry", "country": "Country"}),
+        (retrieval._PROJECT_TECHNOLOGIES, "Technology", {"category": "Category"}),
+        (retrieval._PROJECT_REQUIREMENTS, "Skill", {}),
+    ):
+        responses[query] = [
+            {**_related(_organization_node(label, identifier, name=identifier, **fields)), "proficiency": "advanced"}
+            for identifier in (f"{i:03}" for i in reversed(range(count)))
+        ]
+        malformed = _organization_node(label, "zzz", name=None if label != "Skill" else "Skill", **fields)
+        responses[query].append({**_related(malformed), "proficiency": "invalid"})
+    session, _ = _session(responses)
+    result = retrieval.get_project_context(session, "anchor")
+    assert result.owner is None
+    assert result.issues == (
+        DataIssue(IssueCode.CONFLICTING_EDGES, 1), DataIssue(IssueCode.MALFORMED_PROPERTIES, 3),
+    )
+    expected_ids = [f"{i:03}" for i in range(100)]
+    assert [item.client_id for item in result.clients] == expected_ids
+    assert [item.technology_id for item in result.technologies] == expected_ids
+    assert [item.skill_id for item in result.requirements] == expected_ids
+    assert result.clients_truncated == result.technologies_truncated == result.requirements_truncated == (count == 101)
 
 
 _ORGANIZATION_READS = (

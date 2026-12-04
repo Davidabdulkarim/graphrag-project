@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import date
 from enum import StrEnum
 
-from graphrag.synthetic_data.schema import EntityType, Proficiency, ProjectStatus, RelationshipType
+from graphrag.synthetic_data.schema import EntityType, Proficiency, ProjectPriority, ProjectStatus, RelationshipType
 
 
 class LookupStatus(StrEnum):
@@ -19,6 +19,7 @@ class IssueCode(StrEnum):
     CONFLICTING_EDGES = "conflicting_edges"
     DUPLICATE_EDGE = "duplicate_edge"
     INVALID_REPORTING_EDGE = "invalid_reporting_edge"
+    INVALID_DEPENDENCY_EDGE = "invalid_dependency_edge"
     LEADER_MEMBERSHIP_MISMATCH = "leader_membership_mismatch"
     MALFORMED_ENDPOINT = "malformed_endpoint"
     MALFORMED_PROPERTIES = "malformed_properties"
@@ -31,6 +32,7 @@ class IssueCode(StrEnum):
     MISSING_MANAGER_ASSIGNMENT = "missing_manager_assignment"
     MISSING_OWNER = "missing_owner"
     MISSING_REQUIREMENTS = "missing_requirements"
+    MISSING_TECHNOLOGIES_USED = "missing_technologies_used"
 
 
 @dataclass(frozen=True)
@@ -331,6 +333,63 @@ class SkillRequirement:
     skill_name: str
     required_proficiency: Proficiency
     evidence: EdgeEvidence
+
+
+@dataclass(frozen=True)
+class ProjectDependency:
+    project: ProjectSummary
+    evidence: EdgeEvidence
+
+
+@dataclass(frozen=True)
+class ProjectDependenciesResult:
+    lookup: LookupStatus
+    project: ProjectSummary | None = None
+    prerequisites: tuple[ProjectDependency, ...] = ()
+    dependents: tuple[ProjectDependency, ...] = ()
+    issues: tuple[DataIssue, ...] = ()
+    prerequisites_truncated: bool = False
+    dependents_truncated: bool = False
+
+
+@dataclass(frozen=True)
+class ProjectDetails:
+    description: str | None
+    priority: ProjectPriority | None
+    start_date: date | None
+    end_date: date | None
+
+
+@dataclass(frozen=True)
+class ProjectClient:
+    client_id: str
+    name: str
+    industry: str
+    country: str
+    evidence: EdgeEvidence
+
+
+@dataclass(frozen=True)
+class ProjectTechnology:
+    technology_id: str
+    name: str
+    category: str
+    evidence: EdgeEvidence
+
+
+@dataclass(frozen=True)
+class ProjectContextResult:
+    lookup: LookupStatus
+    project: ProjectSummary | None = None
+    details: ProjectDetails | None = None
+    owner: ProjectOwnership | None = None
+    clients: tuple[ProjectClient, ...] = ()
+    technologies: tuple[ProjectTechnology, ...] = ()
+    requirements: tuple[SkillRequirement, ...] = ()
+    issues: tuple[DataIssue, ...] = ()
+    clients_truncated: bool = False
+    technologies_truncated: bool = False
+    requirements_truncated: bool = False
 
 
 @dataclass(frozen=True)

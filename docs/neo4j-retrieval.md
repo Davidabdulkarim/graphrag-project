@@ -13,6 +13,8 @@ from graphrag.graph_retriever import (
     get_employee_skills,
     get_employee_technologies,
     get_management_chain,
+    get_project_context,
+    get_project_dependencies,
     get_project_staffing,
     get_recorded_skill_coverage,
 )
@@ -22,6 +24,8 @@ projects = get_employee_projects(session, "EMP-000002")
 skills = get_employee_skills(session, "EMP-000002")
 technologies = get_employee_technologies(session, "EMP-000002")
 staffing = get_project_staffing(session, "PRJ-000001")
+dependencies = get_project_dependencies(session, "PRJ-000001")
+context = get_project_context(session, "PRJ-000001")
 chain = get_management_chain(session, "EMP-000002")
 reports = get_direct_reports(session, "EMP-000002")
 organization = get_employee_organization(session, "EMP-000002")
@@ -37,6 +41,8 @@ IDs are exact nonempty strings with a maximum length of 7,680 UTF-8 bytes. Looku
 | Employee skills | Outgoing `HAS_SKILL` evidence with skill name, category, recorded proficiency, and years of experience. Project requirements are available through recorded skill coverage. |
 | Employee technologies | Outgoing `HAS_EXPERIENCE_WITH` evidence with technology name, category, and recorded years of experience. Project usage and skill associations are separate graph facts. |
 | Project staffing | Incoming `OWNS`, `MANAGES`, and `WORKS_ON`. The manager can also have one assignment. Ownership and management are returned only when unambiguous. Invalid or ambiguous assignments are omitted and reported. Assignments from cancelled projects remain visible with the project status. |
+| Project dependencies | Outgoing `DEPENDS_ON` gives immediate prerequisites. Incoming `DEPENDS_ON` gives immediate dependents. Evidence always points from the dependent to its prerequisite. Empty directions are valid. A self-loop is omitted with one `invalid_dependency_edge` per lookup. Reciprocal links appear in both directions. |
+| Project context | Project description, priority and dates, incoming `OWNS`, and outgoing `DELIVERED_FOR`, `USES_TECHNOLOGY`, and `REQUIRES_SKILL`. Returns the recorded technologies and required proficiency for each skill. Zero or multiple distinct clients are valid. |
 | Management chain | Outgoing `REPORTS_TO` hops in traversal order. The result carries the unambiguous prefix. Its termination reason distinguishes reaching the CEO, a CEO reporting to someone, a missing or ambiguous manager, a malformed manager, an ambiguous identity, a cycle, and the depth limit. |
 | Direct reports | Incoming `REPORTS_TO` edges to an employee, one hop deep. A report must have exactly one edge to the requested manager and zero edges to a different manager. Self-reports and employees titled `CEO` are omitted with `invalid_reporting_edge`, consistent with Management Chain. An employee with zero reports can return a clean empty result. |
 | Employee organization | Outgoing `WORKS_IN` and `BASED_AT` edges. The recorded department and base office are assessed independently and returned when each has one usable endpoint and one edge. |
@@ -52,6 +58,12 @@ Direct Reports and the organization operations use the same issue summaries and 
 A valid `LEADS` edge remains available when the leader is absent from the validated roster. The department result records `leader_membership_mismatch` in that case, and the `leader` field still carries the leadership evidence. The membership check uses the full validated roster. When a leader falls outside the first 100 roster entries, the leader remains available with no membership issue.
 
 These operations take exact business IDs. For employee lookups, an employee ID from successful name resolution or explicit selection can be passed directly. Department lookup takes a known department ID. The organization results expose department names and office names, cities, and countries, together with the existing employee and project display summaries.
+
+Project Dependencies and Project Context accept a project ID from successful resolution or explicit selection. Both include projects of every recorded status. Context reports `missing_owner`, `missing_requirements`, or `missing_technologies_used` when the corresponding physical relationships are absent. Present but unusable links carry their validation diagnostics. Conflicting owners suppress the owner field.
+
+Context preserves usable fields when description, priority, or the date pair is malformed. Each invalid group adds one `malformed_properties` issue and its values are returned as `None`. Valid dates are Python `date` values, including equal start and end dates. Employee email, project budget, and project currency are excluded from retrieval projections.
+
+Each dependency direction and each context collection (clients, technologies, requirements) returns the first 100 usable items ordered by exact business ID. Each truncation flag reflects additional usable items in its own collection. Validation covers all related groups, including those beyond the response cutoff. Python retains at most 101 ranked items per collection, while the database still expands and groups all relevant relationships.
 
 ### Resolve an exact business ID or full name
 
@@ -104,7 +116,7 @@ Both operations return immutable candidates with a typed business identity, an e
 | 1,024 Unicode code points per stored name property or employee title | The name scan measures raw stored values before normalization and returns complete strings within the limit. It flags oversized strings before Bolt hydration. The limit applies independently to each employee name part. |
 | 5-second transaction timeout | The database receives a timeout for each managed transaction attempt. The caller's driver governs retries, connection acquisition, and the overall retry window. |
 
-Each operation uses `Session.execute_read()` with a callback configured by `neo4j.unit_of_work(timeout=5.0)`. It consumes records within that callback and leaves the session and driver open for the caller. A database failure raises a sanitized `RetrievalError` without returning partial results. The operations run fixed, parameterized read statements with explicit projections. Caller and database privileges govern authorization. Managed read mode, sanitized errors, and explicit projections do not control driver logging or warnings. Employee email and project budget are excluded from retrieval projections. [Neo4j managed transactions](https://neo4j.com/docs/python-manual/current/transactions/)
+Each operation uses `Session.execute_read()` with a callback configured by `neo4j.unit_of_work(timeout=5.0)`. It consumes records within that callback and leaves the session and driver open for the caller. A database failure raises a sanitized `RetrievalError` without returning partial results. The operations run fixed, parameterized read statements with explicit projections. Caller and database privileges govern authorization. Managed read mode, sanitized errors, and explicit projections do not control driver logging or warnings. [Neo4j managed transactions](https://neo4j.com/docs/python-manual/current/transactions/)
 
 The single name-scan statement counts all projected physical rows toward the limit. Python counts valid exact IDs across those rows, including rows with unreadable or oversized names. The server projects IDs through 7,680 code points and Python enforces the existing 7,680-byte UTF-8 limit. The scan projects exact-label membership as a Boolean and returns only valid enum values for project status. Across 1,001 rows, the worst-case projected UTF-8 string values total 43,051,008 bytes for employees and 34,859,825 bytes for projects. The corresponding compact PackStream record bounds are 43,143,100 and 34,911,877 bytes, excluding transport framing, protocol summaries, and Python object overhead.
 
@@ -123,6 +135,7 @@ Use the runner for serial retrieval verification against a fresh database in eac
 ```text
 python scripts/run_neo4j_integration.py --retrieval
 python scripts/run_neo4j_integration.py --mode unconstrained
+python scripts/run_neo4j_integration.py --profile -k "project_dependencies or project_context"
 ```
 
 For manual runs against a dedicated external instance, use `python -m pytest tests/integration/test_graph_retriever_neo4j.py` with the test-only settings above. Set `GRAPHRAG_TEST_RETRIEVAL_UNCONSTRAINED=1` for the unconstrained pass on a separate fresh instance. The name-search row-limit cases require an empty Project label before seeding because they assess the entire label.

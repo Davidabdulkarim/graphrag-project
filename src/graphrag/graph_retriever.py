@@ -48,17 +48,25 @@ from graphrag.retrieval_models import (
     ManagementHop,
     OfficeSummary,
     ProjectAssignment,
+    ProjectClient,
+    ProjectContextResult,
+    ProjectDependenciesResult,
+    ProjectDependency,
+    ProjectDetails,
     ProjectManagement,
     ProjectOwnership,
     ProjectStaffingResult,
     ProjectSummary,
+    ProjectTechnology,
     RecordedSkillCoverageResult,
     SkillCoverageCandidate,
     SkillCoverageEvidence,
     SkillRequirement,
 )
 from graphrag.synthetic_data.graph_mapping import ENTITY_ID_FIELDS, _MAX_GRAPH_ID_UTF8_BYTES, _validate_graph_id
-from graphrag.synthetic_data.schema import EmploymentStatus, EntityType, Proficiency, ProjectStatus, RelationshipType
+from graphrag.synthetic_data.schema import (
+    EmploymentStatus, EntityType, Proficiency, ProjectPriority, ProjectStatus, RelationshipType,
+)
 
 _RESULT_LIMIT = 100
 _MANAGEMENT_DEPTH = 16
@@ -133,11 +141,22 @@ def _node_projection(alias: str, label: EntityType, *fields: str) -> str:
 
 _EMPLOYEE_FIELDS = ("first_name", "last_name", "job_title")
 _OFFICE_FIELDS = ("name", "city", "country")
-_PROJECT_ANCHOR = (
-    f"MATCH (node:Project {{{ENTITY_ID_FIELDS['Project']}: $id}}) "
-    "RETURN {token: elementId(node), labels: labels(node), "
-    f"name: {_string_property('node.name')}, status: {_string_property('node.status')}}} AS node LIMIT 2"
-)
+def _project_anchor_query(*, context: bool = False) -> str:
+    fields = [f"{field}: {_string_property(f'node.{field}')}" for field in ("name", "status")]
+    if context:
+        fields.extend(f"{field}: {_string_property(f'node.{field}')}" for field in ("description", "priority"))
+        fields.extend(
+            f"{field}: CASE WHEN node.{field} IS :: DATE NOT NULL THEN toString(node.{field}) END"
+            for field in ("start_date", "end_date")
+        )
+    return (
+        f"MATCH (node:Project {{{ENTITY_ID_FIELDS['Project']}: $id}}) "
+        f"RETURN {{token: elementId(node), labels: labels(node), {', '.join(fields)}}} AS node LIMIT 2"
+    )
+
+
+_PROJECT_ANCHOR = _project_anchor_query()
+_PROJECT_CONTEXT_ANCHOR = _project_anchor_query(context=True)
 _EMPLOYEE_ANCHOR = (
     f"MATCH (node:Employee {{{ENTITY_ID_FIELDS['Employee']}: $id}}) "
     "RETURN {token: elementId(node), labels: labels(node), "
@@ -291,6 +310,23 @@ _DEPARTMENT_OFFICES = _organization_query("(anchor)-[relationship:LOCATED_AT]->(
 _DEPARTMENT_PROJECTS = _organization_query(
     "(anchor)-[relationship:OWNS]->(endpoint)", "Project", ("name", "status"),
     competing_pattern="(other)-[:OWNS]->(endpoint)",
+)
+_PROJECT_FIELDS = ("name", "status")
+_CLIENT_FIELDS = ("name", "industry", "country")
+_TECHNOLOGY_FIELDS = ("name", "category")
+_PREREQUISITES = _organization_query("(anchor)-[relationship:DEPENDS_ON]->(endpoint)", "Project", _PROJECT_FIELDS)
+_DEPENDENTS = _organization_query("(endpoint)-[relationship:DEPENDS_ON]->(anchor)", "Project", _PROJECT_FIELDS)
+_PROJECT_CLIENTS = _organization_query(
+    "(anchor)-[relationship:DELIVERED_FOR]->(endpoint)", "Client", _CLIENT_FIELDS,
+)
+_PROJECT_TECHNOLOGIES = _organization_query(
+    "(anchor)-[relationship:USES_TECHNOLOGY]->(endpoint)", "Technology", _TECHNOLOGY_FIELDS,
+)
+_PROJECT_REQUIREMENTS = (
+    "MATCH (anchor)-[relationship:REQUIRES_SKILL]->(endpoint) WHERE elementId(anchor) = $token "
+    "WITH endpoint, count(relationship) AS edge_count, "
+    f"min({_string_property('relationship.required_proficiency')}) AS proficiency "
+    f"RETURN {_node_projection('endpoint', 'Skill', 'name')} AS endpoint, edge_count, proficiency"
 )
 
 
@@ -666,18 +702,10 @@ def _project_staffing(tx: ManagedTransaction, project_id: str) -> ProjectStaffin
         return ProjectStaffingResult(lookup)
 
     issues: Counter[IssueCode] = Counter()
-    owner_node = _single_endpoint(
-        _grouped_edges(tx, _OWNERS, token), "Department", IssueCode.MISSING_OWNER, issues, "name",
-    )
+    owner = _project_owner(tx, project_id, token, issues)
     manager_node = _single_endpoint(
         _grouped_edges(tx, _MANAGERS, token), "Employee", IssueCode.MISSING_MANAGER, issues, *_EMPLOYEE_FIELDS,
     )
-    owner = None
-    if owner_node is not None:
-        owner = ProjectOwnership(
-            DepartmentSummary(owner_node["id"], owner_node["name"]),
-            _edge("Department", owner_node["id"], "OWNS", "Project", project_id),
-        )
     manager = None
     if manager_node is not None:
         manager = ProjectManagement(
@@ -705,10 +733,163 @@ def _project_staffing(tx: ManagedTransaction, project_id: str) -> ProjectStaffin
     )
 
 
+def _project_owner(
+    tx: ManagedTransaction, project_id: str, token: str, issues: Counter[IssueCode],
+) -> ProjectOwnership | None:
+    node = _single_endpoint(
+        _grouped_edges(tx, _OWNERS, token), "Department", IssueCode.MISSING_OWNER, issues, "name",
+    )
+    if node is None:
+        return None
+    return ProjectOwnership(
+        DepartmentSummary(node["id"], node["name"]),
+        _edge("Department", node["id"], "OWNS", "Project", project_id),
+    )
+
+
 def get_project_staffing(session: Session, project_id: str) -> ProjectStaffingResult:
     """Read project ownership, management, and recorded assignments by exact ID."""
     _validate_id(project_id, "project_id")
     return _read(session, "Project staffing retrieval", lambda tx: _project_staffing(tx, project_id))
+
+
+def _dependency_items(
+    tx: ManagedTransaction, project_id: str, token: str, issues: Counter[IssueCode], *, incoming: bool,
+) -> Iterator[ProjectDependency]:
+    query = _DEPENDENTS if incoming else _PREREQUISITES
+    for edge in _grouped_edges(tx, query, token):
+        node = edge.endpoint
+        if node["token"] == token:
+            if not incoming:
+                issues[IssueCode.INVALID_DEPENDENCY_EDGE] += 1
+                _checked_endpoint(edge, "Project", issues, *_PROJECT_FIELDS)
+            continue
+        if _checked_endpoint(edge, "Project", issues, *_PROJECT_FIELDS):
+            neighbor = ProjectSummary(node["id"], node["name"], ProjectStatus(node["status"]))
+            source, target = (neighbor.project_id, project_id) if incoming else (project_id, neighbor.project_id)
+            yield ProjectDependency(neighbor, _edge("Project", source, "DEPENDS_ON", "Project", target))
+
+
+def _project_dependencies(tx: ManagedTransaction, project_id: str) -> ProjectDependenciesResult:
+    lookup, project, token = _project_anchor(tx, project_id)
+    if project is None or token is None:
+        return ProjectDependenciesResult(lookup)
+
+    issues: Counter[IssueCode] = Counter()
+    prerequisites = nsmallest(
+        _RESULT_LIMIT + 1, _dependency_items(tx, project_id, token, issues, incoming=False),
+        key=lambda item: item.project.project_id,
+    )
+    dependents = nsmallest(
+        _RESULT_LIMIT + 1, _dependency_items(tx, project_id, token, issues, incoming=True),
+        key=lambda item: item.project.project_id,
+    )
+    return ProjectDependenciesResult(
+        lookup, project, tuple(prerequisites[:_RESULT_LIMIT]), tuple(dependents[:_RESULT_LIMIT]),
+        _summarize(issues), len(prerequisites) > _RESULT_LIMIT, len(dependents) > _RESULT_LIMIT,
+    )
+
+
+def get_project_dependencies(session: Session, project_id: str) -> ProjectDependenciesResult:
+    """Read the immediate prerequisites and dependents of an exact project ID."""
+    _validate_id(project_id, "project_id")
+    return _read(session, "Project dependencies retrieval", lambda tx: _project_dependencies(tx, project_id))
+
+
+def _project_details(node: _Fields, issues: Counter[IssueCode]) -> ProjectDetails:
+    description = node["description"]
+    if not _text(description):
+        issues[IssueCode.MALFORMED_PROPERTIES] += 1
+        description = None
+    priority = node["priority"]
+    if priority not in tuple(ProjectPriority):
+        issues[IssueCode.MALFORMED_PROPERTIES] += 1
+        priority = None
+    try:
+        start = date.fromisoformat(node["start_date"])
+        end = date.fromisoformat(node["end_date"])
+        if end < start:
+            raise ValueError("Reversed project dates")
+    except (TypeError, ValueError):
+        issues[IssueCode.MALFORMED_PROPERTIES] += 1
+        start = end = None
+    return ProjectDetails(description, ProjectPriority(priority) if priority is not None else None, start, end)
+
+
+def _project_context_endpoints(
+    tx: ManagedTransaction, query: str, token: str, issues: Counter[IssueCode],
+    label: EntityType, fields: tuple[str, ...], *, missing: IssueCode | None = None,
+) -> Iterator[_GroupedEdge]:
+    seen = False
+    for edge in _grouped_edges(tx, query, token):
+        seen = True
+        if _checked_endpoint(edge, label, issues, *fields):
+            yield edge
+    if not seen and missing is not None:
+        issues[missing] += 1
+
+
+def _context_requirements(
+    tx: ManagedTransaction, project_id: str, token: str, issues: Counter[IssueCode],
+) -> Iterator[SkillRequirement]:
+    for edge in _project_context_endpoints(
+        tx, _PROJECT_REQUIREMENTS, token, issues, "Skill", ("name",), missing=IssueCode.MISSING_REQUIREMENTS,
+    ):
+        proficiency = _proficiency(edge.properties["proficiency"])
+        if proficiency is None:
+            issues[IssueCode.MALFORMED_PROPERTIES] += 1
+            continue
+        node = edge.endpoint
+        yield SkillRequirement(
+            node["id"], node["name"], proficiency, _edge("Project", project_id, "REQUIRES_SKILL", "Skill", node["id"]),
+        )
+
+
+def _project_context(tx: ManagedTransaction, project_id: str) -> ProjectContextResult:
+    lookup, node = _anchor(tx, _PROJECT_CONTEXT_ANCHOR, project_id, "Project")
+    if node is None:
+        return ProjectContextResult(lookup)
+    project = _project_summary(node, project_id)
+    if project is None:
+        return ProjectContextResult(LookupStatus.MALFORMED_ANCHOR)
+
+    issues: Counter[IssueCode] = Counter()
+    token = node["token"]
+    details = _project_details(node, issues)
+    owner = _project_owner(tx, project_id, token, issues)
+    client_edges = _project_context_endpoints(tx, _PROJECT_CLIENTS, token, issues, "Client", _CLIENT_FIELDS)
+    clients = nsmallest(_RESULT_LIMIT + 1, (
+        ProjectClient(
+            endpoint["id"], endpoint["name"], endpoint["industry"], endpoint["country"],
+            _edge("Project", project_id, "DELIVERED_FOR", "Client", endpoint["id"]),
+        )
+        for endpoint in (edge.endpoint for edge in client_edges)
+    ), key=lambda item: item.client_id)
+    technology_edges = _project_context_endpoints(
+        tx, _PROJECT_TECHNOLOGIES, token, issues, "Technology", _TECHNOLOGY_FIELDS,
+        missing=IssueCode.MISSING_TECHNOLOGIES_USED,
+    )
+    technologies = nsmallest(_RESULT_LIMIT + 1, (
+        ProjectTechnology(
+            endpoint["id"], endpoint["name"], endpoint["category"],
+            _edge("Project", project_id, "USES_TECHNOLOGY", "Technology", endpoint["id"]),
+        )
+        for endpoint in (edge.endpoint for edge in technology_edges)
+    ), key=lambda item: item.technology_id)
+    requirements = nsmallest(
+        _RESULT_LIMIT + 1, _context_requirements(tx, project_id, token, issues), key=lambda item: item.skill_id,
+    )
+    return ProjectContextResult(
+        lookup, project, details, owner, tuple(clients[:_RESULT_LIMIT]), tuple(technologies[:_RESULT_LIMIT]),
+        tuple(requirements[:_RESULT_LIMIT]), _summarize(issues), len(clients) > _RESULT_LIMIT,
+        len(technologies) > _RESULT_LIMIT, len(requirements) > _RESULT_LIMIT,
+    )
+
+
+def get_project_context(session: Session, project_id: str) -> ProjectContextResult:
+    """Read recorded project details, ownership, clients, technologies, and requirements."""
+    _validate_id(project_id, "project_id")
+    return _read(session, "Project context retrieval", lambda tx: _project_context(tx, project_id))
 
 
 def _employee_items(
