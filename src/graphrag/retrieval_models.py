@@ -18,9 +18,15 @@ class IssueCode(StrEnum):
     AMBIGUOUS_IDENTITY = "ambiguous_identity"
     CONFLICTING_EDGES = "conflicting_edges"
     DUPLICATE_EDGE = "duplicate_edge"
+    INVALID_REPORTING_EDGE = "invalid_reporting_edge"
+    LEADER_MEMBERSHIP_MISMATCH = "leader_membership_mismatch"
     MALFORMED_ENDPOINT = "malformed_endpoint"
     MALFORMED_PROPERTIES = "malformed_properties"
     MISSING_ASSIGNMENT = "missing_assignment"
+    MISSING_BASE_OFFICE = "missing_base_office"
+    MISSING_DEPARTMENT = "missing_department"
+    MISSING_DEPARTMENT_LEADER = "missing_department_leader"
+    MISSING_DEPARTMENT_OFFICE = "missing_department_office"
     MISSING_MANAGER = "missing_manager"
     MISSING_MANAGER_ASSIGNMENT = "missing_manager_assignment"
     MISSING_OWNER = "missing_owner"
@@ -58,6 +64,14 @@ class EmployeeSummary:
 class DepartmentSummary:
     department_id: str
     name: str
+
+
+@dataclass(frozen=True)
+class OfficeSummary:
+    office_id: str
+    name: str
+    city: str
+    country: str
 
 
 @dataclass(frozen=True)
@@ -229,6 +243,80 @@ class ManagementChainResult:
     employee: EmployeeSummary | None = None
     hops: tuple[ManagementHop, ...] = ()
     termination: ChainTermination | None = None
+
+
+@dataclass(frozen=True)
+class DirectReport:
+    employee: EmployeeSummary
+    evidence: EdgeEvidence
+
+
+@dataclass(frozen=True)
+class DirectReportsResult:
+    lookup: LookupStatus
+    manager: EmployeeSummary | None = None
+    reports: tuple[DirectReport, ...] = ()
+    issues: tuple[DataIssue, ...] = ()
+    truncated: bool = False
+
+
+@dataclass(frozen=True)
+class EmployeeDepartment:
+    department: DepartmentSummary
+    evidence: EdgeEvidence
+
+
+@dataclass(frozen=True)
+class EmployeeBaseOffice:
+    office: OfficeSummary
+    evidence: EdgeEvidence
+
+
+@dataclass(frozen=True)
+class EmployeeOrganizationResult:
+    lookup: LookupStatus
+    employee: EmployeeSummary | None = None
+    department: EmployeeDepartment | None = None
+    office: EmployeeBaseOffice | None = None
+    issues: tuple[DataIssue, ...] = ()
+
+
+@dataclass(frozen=True)
+class DepartmentLeader:
+    employee: EmployeeSummary
+    evidence: EdgeEvidence
+
+
+@dataclass(frozen=True)
+class DepartmentMember:
+    employee: EmployeeSummary
+    evidence: EdgeEvidence
+
+
+@dataclass(frozen=True)
+class DepartmentOffice:
+    office: OfficeSummary
+    evidence: EdgeEvidence
+
+
+@dataclass(frozen=True)
+class DepartmentProject:
+    project: ProjectSummary
+    evidence: EdgeEvidence
+
+
+@dataclass(frozen=True)
+class DepartmentOrganizationResult:
+    lookup: LookupStatus
+    department: DepartmentSummary | None = None
+    leader: DepartmentLeader | None = None
+    members: tuple[DepartmentMember, ...] = ()
+    offices: tuple[DepartmentOffice, ...] = ()
+    projects: tuple[DepartmentProject, ...] = ()
+    issues: tuple[DataIssue, ...] = ()
+    members_truncated: bool = False
+    offices_truncated: bool = False
+    projects_truncated: bool = False
 
 
 class CoverageAssessment(StrEnum):

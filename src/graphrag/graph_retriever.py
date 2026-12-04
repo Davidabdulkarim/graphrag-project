@@ -16,8 +16,18 @@ from graphrag.retrieval_models import (
     ChainTermination,
     CoverageAssessment,
     DataIssue,
+    DepartmentLeader,
+    DepartmentMember,
+    DepartmentOffice,
+    DepartmentOrganizationResult,
+    DepartmentProject,
     DepartmentSummary,
+    DirectReport,
+    DirectReportsResult,
     EdgeEvidence,
+    EmployeeBaseOffice,
+    EmployeeDepartment,
+    EmployeeOrganizationResult,
     EmployeeProjectAssignment,
     EmployeeProjectsResult,
     EmployeeSkill,
@@ -36,6 +46,7 @@ from graphrag.retrieval_models import (
     LookupStatus,
     ManagementChainResult,
     ManagementHop,
+    OfficeSummary,
     ProjectAssignment,
     ProjectManagement,
     ProjectOwnership,
@@ -121,6 +132,7 @@ def _node_projection(alias: str, label: EntityType, *fields: str) -> str:
 
 
 _EMPLOYEE_FIELDS = ("first_name", "last_name", "job_title")
+_OFFICE_FIELDS = ("name", "city", "country")
 _PROJECT_ANCHOR = (
     f"MATCH (node:Project {{{ENTITY_ID_FIELDS['Project']}: $id}}) "
     "RETURN {token: elementId(node), labels: labels(node), "
@@ -132,6 +144,11 @@ _EMPLOYEE_ANCHOR = (
     f"id: {_string_property('node.employee_id')}, "
     + ", ".join(f"{field}: {_string_property(f'node.{field}')}" for field in _EMPLOYEE_FIELDS)
     + "} AS node LIMIT 2"
+)
+_DEPARTMENT_ANCHOR = (
+    f"MATCH (node:Department {{{ENTITY_ID_FIELDS['Department']}: $id}}) "
+    "RETURN {token: elementId(node), labels: labels(node), "
+    f"name: {_string_property('node.name')}}} AS node LIMIT 2"
 )
 
 
@@ -245,6 +262,38 @@ _EMPLOYEE_TECHNOLOGIES = _employee_relationship_query(
 )
 
 
+def _organization_query(
+    pattern: str, label: EntityType, fields: tuple[str, ...], *, competing_pattern: str | None = None,
+) -> str:
+    competing = (
+        f", EXISTS {{ MATCH {competing_pattern} WHERE other <> anchor }} AS competing"
+        if competing_pattern is not None else ""
+    )
+    return (
+        f"MATCH {pattern} WHERE elementId(anchor) = $token "
+        "WITH anchor, endpoint, count(relationship) AS edge_count "
+        f"RETURN {_node_projection('endpoint', label, *fields)} AS endpoint, edge_count{competing}"
+    )
+
+
+_DIRECT_REPORTS = _organization_query(
+    "(endpoint)-[relationship:REPORTS_TO]->(anchor)", "Employee", _EMPLOYEE_FIELDS,
+    competing_pattern="(endpoint)-[:REPORTS_TO]->(other)",
+)
+_EMPLOYEE_DEPARTMENT = _organization_query("(anchor)-[relationship:WORKS_IN]->(endpoint)", "Department", ("name",))
+_EMPLOYEE_BASE_OFFICE = _organization_query("(anchor)-[relationship:BASED_AT]->(endpoint)", "Office", _OFFICE_FIELDS)
+_DEPARTMENT_LEADER = _organization_query("(endpoint)-[relationship:LEADS]->(anchor)", "Employee", _EMPLOYEE_FIELDS)
+_DEPARTMENT_MEMBERS = _organization_query(
+    "(endpoint)-[relationship:WORKS_IN]->(anchor)", "Employee", _EMPLOYEE_FIELDS,
+    competing_pattern="(endpoint)-[:WORKS_IN]->(other)",
+)
+_DEPARTMENT_OFFICES = _organization_query("(anchor)-[relationship:LOCATED_AT]->(endpoint)", "Office", _OFFICE_FIELDS)
+_DEPARTMENT_PROJECTS = _organization_query(
+    "(anchor)-[relationship:OWNS]->(endpoint)", "Project", ("name", "status"),
+    competing_pattern="(other)-[:OWNS]->(endpoint)",
+)
+
+
 def _anchor(
     tx: ManagedTransaction, query: str, identifier: str, label: EntityType,
 ) -> tuple[LookupStatus, _Fields | None]:
@@ -292,6 +341,8 @@ def _identity_issue(node: _Fields, label: EntityType) -> IssueCode | None:
 def _endpoint_issue(node: _Fields, label: EntityType, *fields: str) -> IssueCode | None:
     issue = _identity_issue(node, label)
     if issue is None and not all(_text(node[field]) for field in fields):
+        return IssueCode.MALFORMED_PROPERTIES
+    if issue is None and label == "Project" and "status" in fields and node["status"] not in tuple(ProjectStatus):
         return IssueCode.MALFORMED_PROPERTIES
     return issue
 
@@ -555,10 +606,13 @@ def _checked_endpoint(
         issues[issue] += 1
     if edge.count != 1:
         issues[IssueCode.DUPLICATE_EDGE] += 1
-    return issue is None and edge.count == 1
+    competing = edge.properties.get("competing", False)
+    if competing:
+        issues[IssueCode.CONFLICTING_EDGES] += 1
+    return issue is None and edge.count == 1 and not competing
 
 
-def _single_staffing_endpoint(
+def _single_endpoint(
     edges: Iterable[_GroupedEdge], label: EntityType, missing: IssueCode,
     issues: Counter[IssueCode], *fields: str,
 ) -> _Fields | None:
@@ -612,10 +666,10 @@ def _project_staffing(tx: ManagedTransaction, project_id: str) -> ProjectStaffin
         return ProjectStaffingResult(lookup)
 
     issues: Counter[IssueCode] = Counter()
-    owner_node = _single_staffing_endpoint(
+    owner_node = _single_endpoint(
         _grouped_edges(tx, _OWNERS, token), "Department", IssueCode.MISSING_OWNER, issues, "name",
     )
-    manager_node = _single_staffing_endpoint(
+    manager_node = _single_endpoint(
         _grouped_edges(tx, _MANAGERS, token), "Employee", IssueCode.MISSING_MANAGER, issues, *_EMPLOYEE_FIELDS,
     )
     owner = None
@@ -749,6 +803,143 @@ def get_management_chain(session: Session, employee_id: str) -> ManagementChainR
     """Follow the unambiguous prefix of an employee's reporting chain."""
     _validate_id(employee_id, "employee_id")
     return _read(session, "Management chain retrieval", lambda tx: _management_chain(tx, employee_id))
+
+
+def _direct_reports(tx: ManagedTransaction, employee_id: str) -> DirectReportsResult:
+    lookup, manager, token = _employee_anchor(tx, employee_id)
+    if token is None:
+        return DirectReportsResult(lookup)
+
+    issues: Counter[IssueCode] = Counter()
+    reports = []
+    for edge in _grouped_edges(tx, _DIRECT_REPORTS, token):
+        node = edge.endpoint
+        usable = _checked_endpoint(edge, "Employee", issues, *_EMPLOYEE_FIELDS)
+        invalid_reporting = node["token"] == token or ("Employee" in node["labels"] and node["job_title"] == "CEO")
+        if invalid_reporting:
+            issues[IssueCode.INVALID_REPORTING_EDGE] += 1
+        if usable and not invalid_reporting:
+            reports.append(DirectReport(
+                _employee(node), _edge("Employee", node["id"], "REPORTS_TO", "Employee", employee_id),
+            ))
+    reports.sort(key=lambda item: item.employee.employee_id)
+    return DirectReportsResult(
+        lookup, manager, tuple(reports[:_RESULT_LIMIT]), _summarize(issues), len(reports) > _RESULT_LIMIT,
+    )
+
+
+def get_direct_reports(session: Session, employee_id: str) -> DirectReportsResult:
+    """Read an employee's unambiguous immediate reports by exact ID."""
+    _validate_id(employee_id, "employee_id")
+    return _read(session, "Direct reports retrieval", lambda tx: _direct_reports(tx, employee_id))
+
+
+def _office(node: _Fields) -> OfficeSummary:
+    return OfficeSummary(node["id"], node["name"], node["city"], node["country"])
+
+
+def _employee_organization(tx: ManagedTransaction, employee_id: str) -> EmployeeOrganizationResult:
+    lookup, employee, token = _employee_anchor(tx, employee_id)
+    if token is None:
+        return EmployeeOrganizationResult(lookup)
+
+    issues: Counter[IssueCode] = Counter()
+    department_node = _single_endpoint(
+        _grouped_edges(tx, _EMPLOYEE_DEPARTMENT, token), "Department", IssueCode.MISSING_DEPARTMENT, issues, "name",
+    )
+    office_node = _single_endpoint(
+        _grouped_edges(tx, _EMPLOYEE_BASE_OFFICE, token), "Office", IssueCode.MISSING_BASE_OFFICE, issues, *_OFFICE_FIELDS,
+    )
+    department = None
+    if department_node is not None:
+        department_id = department_node["id"]
+        department = EmployeeDepartment(
+            DepartmentSummary(department_id, department_node["name"]),
+            _edge("Employee", employee_id, "WORKS_IN", "Department", department_id),
+        )
+    office = None
+    if office_node is not None:
+        office = EmployeeBaseOffice(
+            _office(office_node), _edge("Employee", employee_id, "BASED_AT", "Office", office_node["id"]),
+        )
+    return EmployeeOrganizationResult(lookup, employee, department, office, _summarize(issues))
+
+
+def get_employee_organization(session: Session, employee_id: str) -> EmployeeOrganizationResult:
+    """Read an employee's recorded department and base office by exact ID."""
+    _validate_id(employee_id, "employee_id")
+    return _read(session, "Employee organization retrieval", lambda tx: _employee_organization(tx, employee_id))
+
+
+def _department_endpoints(
+    tx: ManagedTransaction, query: str, token: str, label: EntityType, issues: Counter[IssueCode], *fields: str,
+) -> tuple[list[_Fields], bool]:
+    endpoints = []
+    seen_edge = False
+    for edge in _grouped_edges(tx, query, token):
+        seen_edge = True
+        if _checked_endpoint(edge, label, issues, *fields):
+            endpoints.append(edge.endpoint)
+    endpoints.sort(key=lambda node: node["id"])
+    return endpoints, seen_edge
+
+
+def _department_organization(tx: ManagedTransaction, department_id: str) -> DepartmentOrganizationResult:
+    lookup, node = _anchor(tx, _DEPARTMENT_ANCHOR, department_id, "Department")
+    if node is None:
+        return DepartmentOrganizationResult(lookup)
+    if not _text(node["name"]):
+        return DepartmentOrganizationResult(LookupStatus.MALFORMED_ANCHOR)
+
+    department = DepartmentSummary(department_id, node["name"])
+    token = node["token"]
+    issues: Counter[IssueCode] = Counter()
+    leader_node = _single_endpoint(
+        _grouped_edges(tx, _DEPARTMENT_LEADER, token),
+        "Employee", IssueCode.MISSING_DEPARTMENT_LEADER, issues, *_EMPLOYEE_FIELDS,
+    )
+    members, _ = _department_endpoints(tx, _DEPARTMENT_MEMBERS, token, "Employee", issues, *_EMPLOYEE_FIELDS)
+    offices, seen_office = _department_endpoints(tx, _DEPARTMENT_OFFICES, token, "Office", issues, *_OFFICE_FIELDS)
+    projects, _ = _department_endpoints(tx, _DEPARTMENT_PROJECTS, token, "Project", issues, "name", "status")
+    if not seen_office:
+        issues[IssueCode.MISSING_DEPARTMENT_OFFICE] += 1
+
+    leader = None
+    if leader_node is not None:
+        leader = DepartmentLeader(
+            _employee(leader_node), _edge("Employee", leader_node["id"], "LEADS", "Department", department_id),
+        )
+        if not any(member["token"] == leader_node["token"] for member in members):
+            issues[IssueCode.LEADER_MEMBERSHIP_MISMATCH] += 1
+
+    return DepartmentOrganizationResult(
+        lookup, department, leader,
+        members=tuple(
+            DepartmentMember(_employee(member), _edge("Employee", member["id"], "WORKS_IN", "Department", department_id))
+            for member in members[:_RESULT_LIMIT]
+        ),
+        offices=tuple(
+            DepartmentOffice(_office(office), _edge("Department", department_id, "LOCATED_AT", "Office", office["id"]))
+            for office in offices[:_RESULT_LIMIT]
+        ),
+        projects=tuple(
+            DepartmentProject(
+                ProjectSummary(project["id"], project["name"], ProjectStatus(project["status"])),
+                _edge("Department", department_id, "OWNS", "Project", project["id"]),
+            )
+            for project in projects[:_RESULT_LIMIT]
+        ),
+        issues=_summarize(issues),
+        members_truncated=len(members) > _RESULT_LIMIT,
+        offices_truncated=len(offices) > _RESULT_LIMIT,
+        projects_truncated=len(projects) > _RESULT_LIMIT,
+    )
+
+
+def get_department_organization(session: Session, department_id: str) -> DepartmentOrganizationResult:
+    """Read a department's recorded leader, members, offices, and projects by exact ID."""
+    _validate_id(department_id, "department_id")
+    return _read(session, "Department organization retrieval", lambda tx: _department_organization(tx, department_id))
 
 
 def _proficiency(value: object) -> Proficiency | None:

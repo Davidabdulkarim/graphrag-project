@@ -6,6 +6,9 @@ The synchronous Python API serves the local portfolio application from a complet
 
 ```python
 from graphrag.graph_retriever import (
+    get_department_organization,
+    get_direct_reports,
+    get_employee_organization,
     get_employee_projects,
     get_employee_skills,
     get_employee_technologies,
@@ -20,6 +23,9 @@ skills = get_employee_skills(session, "EMP-000002")
 technologies = get_employee_technologies(session, "EMP-000002")
 staffing = get_project_staffing(session, "PRJ-000001")
 chain = get_management_chain(session, "EMP-000002")
+reports = get_direct_reports(session, "EMP-000002")
+organization = get_employee_organization(session, "EMP-000002")
+department = get_department_organization(session, "DEP-000001")
 coverage = get_recorded_skill_coverage(session, "PRJ-000001")
 ```
 
@@ -32,11 +38,20 @@ IDs are exact nonempty strings with a maximum length of 7,680 UTF-8 bytes. Looku
 | Employee technologies | Outgoing `HAS_EXPERIENCE_WITH` evidence with technology name, category, and recorded years of experience. Project usage and skill associations are separate graph facts. |
 | Project staffing | Incoming `OWNS`, `MANAGES`, and `WORKS_ON`. The manager can also have one assignment. Ownership and management are returned only when unambiguous. Invalid or ambiguous assignments are omitted and reported. Assignments from cancelled projects remain visible with the project status. |
 | Management chain | Outgoing `REPORTS_TO` hops in traversal order. The result carries the unambiguous prefix. Its termination reason distinguishes reaching the CEO, a CEO reporting to someone, a missing or ambiguous manager, a malformed manager, an ambiguous identity, a cycle, and the depth limit. |
+| Direct reports | Incoming `REPORTS_TO` edges to an employee, one hop deep. A report must have exactly one edge to the requested manager and zero edges to a different manager. Self-reports and employees titled `CEO` are omitted with `invalid_reporting_edge`, consistent with Management Chain. An employee with zero reports can return a clean empty result. |
+| Employee organization | Outgoing `WORKS_IN` and `BASED_AT` edges. The recorded department and base office are assessed independently and returned when each has one usable endpoint and one edge. |
+| Department organization | Incoming `LEADS` and `WORKS_IN`, and outgoing `LOCATED_AT` and `OWNS`. The result includes a leader, members, offices, and owned projects, including cancelled projects. Offices can be shared. A member must have one recorded department, and an owned project must have one recorded owner. |
 | Recorded skill coverage | Paired `REQUIRES_SKILL` and `HAS_SKILL` evidence for each required skill of a qualifying active employee. Proficiency order is beginner, intermediate, advanced, expert. The result represents recorded skill coverage. Suitability and staffing availability require other evidence. |
 
 Staffing and skill coverage return issue summaries ordered by issue code. Counts reflect detected issue occurrences in the assessed records or groups. A duplicate edge group is reported as ambiguous evidence without choosing one of its properties. Endpoints with unexpected labels, invalid IDs, or non-unique business identities cannot support a returned fact. Distinct stored nodes never contribute combined evidence under a shared business ID.
 
-The three employee operations use the same issue summaries and validate all related endpoint groups. They retain every valid item in memory and sort by target business ID before applying the 100-item response cap. At high relationship counts, retaining those items can increase memory use, and validating and sorting them can increase latency. `truncated` indicates additional valid items. A found employee with no edges of the requested type returns an empty tuple with no issues. Recorded years of experience are finite, nonnegative floats, including zero and fractional years.
+Employee projects, skills, and technologies use the same issue summaries and validate all related endpoint groups. They retain every valid item in memory and sort by target business ID before applying the 100-item response cap. At high relationship counts, retaining those items can increase memory use, and validating and sorting them can increase latency. `truncated` indicates additional valid items. A found employee with no edges of the requested type returns an empty tuple with no issues. Recorded years of experience are finite, nonnegative floats, including zero and fractional years.
+
+Direct Reports and the organization operations use the same issue summaries and validate all related endpoint groups. Competing manager, department, or owner edges count as `conflicting_edges` even if the competitor has an unexpected label. Absent required edges are reported as `missing_department`, `missing_base_office`, `missing_department_leader`, or `missing_department_office`. A department can have zero owned projects.
+
+A valid `LEADS` edge remains available when the leader is absent from the validated roster. The department result records `leader_membership_mismatch` in that case, and the `leader` field still carries the leadership evidence. The membership check uses the full validated roster. When a leader falls outside the first 100 roster entries, the leader remains available with no membership issue.
+
+These operations take exact business IDs. For employee lookups, an employee ID from successful name resolution or explicit selection can be passed directly. Department lookup takes a known department ID. The organization results expose department names and office names, cities, and countries, together with the existing employee and project display summaries.
 
 ### Resolve an exact business ID or full name
 
@@ -83,6 +98,7 @@ Both operations return immutable candidates with a typed business identity, an e
 |---|---|
 | 16 reporting hops | Check the boundary node for valid termination, an anomaly, or a valid continuation. Report `depth_limit` only for a valid continuation. At most 17 one-hop statements follow the anchor lookup. |
 | 100 assignments or qualifying employees | Assess and count relevant issues before sorting by employee business ID and limiting the output. A 101st valid result sets `truncated`. Skill evidence is ordered by skill business ID. |
+| 100 direct reports or 100 items per department collection | Assess all endpoint groups, then sort valid entries by exact business ID. A 101st valid entry sets `truncated` for direct reports or the relevant `members_truncated`, `offices_truncated`, or `projects_truncated` flag. The cap bounds response size. Validation still reads all relevant groups and retains valid items in memory before sorting and truncation. High relationship counts can increase memory use and latency. |
 | 50 physical requirement edges | Missing or invalid requirements make coverage `indeterminate`. Observing a 51st edge yields `requirement_limit`. That outcome carries no requirements or candidates because the project was not fully assessed. An `assessed` result can have an empty shortlist. |
 | 1,000 physical rows per name search and 10 usable candidates per result | Name operations read at most 1,001 rows of one label. The extra row signals `search_limit` before matching or diagnostics. If the scan completes within the limit, assess all matches before returning the first 10 usable candidates. |
 | 1,024 Unicode code points per stored name property or employee title | The name scan measures raw stored values before normalization and returns complete strings within the limit. It flags oversized strings before Bolt hydration. The limit applies independently to each employee name part. |

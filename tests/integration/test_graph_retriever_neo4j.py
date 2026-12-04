@@ -234,6 +234,14 @@ def profile_retrieval(request, monkeypatch):
         retrieval._EMPLOYEE_SKILLS: "employee_skills",
         retrieval._EMPLOYEE_TECHNOLOGIES: "employee_technologies",
         retrieval._REPORTS_TO: "reports",
+        retrieval._DIRECT_REPORTS: "direct_reports",
+        retrieval._DEPARTMENT_ANCHOR: "department",
+        retrieval._EMPLOYEE_DEPARTMENT: "employee_department",
+        retrieval._EMPLOYEE_BASE_OFFICE: "employee_base_office",
+        retrieval._DEPARTMENT_LEADER: "department_leader",
+        retrieval._DEPARTMENT_MEMBERS: "department_members",
+        retrieval._DEPARTMENT_OFFICES: "department_offices",
+        retrieval._DEPARTMENT_PROJECTS: "department_projects",
         retrieval._REQUIREMENTS: "requirements",
         retrieval._SKILL_CANDIDATES: "candidates",
     }
@@ -790,6 +798,212 @@ def test_retrieval_against_completed_dataset(completed_dataset):
 
     coverage = get_recorded_skill_coverage(session, project.project_id)
     _assert_dataset_skill_coverage(coverage, dataset, project.project_id, assigned_ids)
+
+
+@pytest.mark.neo4j_live
+def test_organization_retrieval_against_completed_dataset(completed_dataset):
+    session, _, dataset = completed_dataset
+    for entity in dataset.entities:
+        if entity.entity_type == "Employee":
+            reports = retrieval.get_direct_reports(session, entity.employee_id)
+            assert reports.lookup == LookupStatus.FOUND and not reports.issues
+            assert reports.manager.employee_id == entity.employee_id
+            expected_reports = sorted(
+                _recorded_edge(edge) for edge in dataset.relationships
+                if edge.target_id == entity.employee_id and edge.relationship_type == "REPORTS_TO"
+            )
+            assert [_retrieved_edge(item.evidence) for item in reports.reports] == expected_reports[:100]
+            assert reports.truncated == (len(expected_reports) > 100)
+            result = retrieval.get_employee_organization(session, entity.employee_id)
+            assert result.lookup == LookupStatus.FOUND and not result.issues
+            assert result.employee == reports.manager
+            assert {_retrieved_edge(result.department.evidence), _retrieved_edge(result.office.evidence)} == {
+                _recorded_edge(edge) for edge in dataset.relationships
+                if edge.source_id == entity.employee_id and edge.relationship_type in {"WORKS_IN", "BASED_AT"}
+            }
+        elif entity.entity_type == "Department":
+            result = retrieval.get_department_organization(session, entity.department_id)
+            assert result.lookup == LookupStatus.FOUND and not result.issues
+            assert result.department == retrieval.DepartmentSummary(entity.department_id, entity.name)
+            assert _retrieved_edge(result.leader.evidence) == next(
+                _recorded_edge(edge) for edge in dataset.relationships
+                if edge.target_id == entity.department_id and edge.relationship_type == "LEADS"
+            )
+            for kind, collection, anchor_field, truncated in (
+                ("WORKS_IN", result.members, "target_id", result.members_truncated),
+                ("LOCATED_AT", result.offices, "source_id", result.offices_truncated),
+                ("OWNS", result.projects, "source_id", result.projects_truncated),
+            ):
+                expected = sorted(
+                    _recorded_edge(edge) for edge in dataset.relationships
+                    if edge.relationship_type == kind and getattr(edge, anchor_field) == entity.department_id
+                )
+                assert [_retrieved_edge(item.evidence) for item in collection] == expected[:100]
+                assert truncated == (len(expected) > 100)
+
+
+@pytest.mark.neo4j_live
+def test_direct_reports_rejects_competing_and_malformed_evidence(constrained_graph):
+    _run(constrained_graph, """
+        UNWIND ['anchor', 'valid', 'grandchild', 'reverse', 'conflict', 'duplicate', 'ceo', 'bad'] AS id
+        CREATE (:Employee {employee_id: $prefix + id, first_name: 'Ada', last_name: 'Ng',
+                           job_title: 'Engineer', retrieval_fixture: $prefix})
+    """)
+    _run(constrained_graph, """
+        MATCH (a:Employee {employee_id: $prefix + 'anchor'}),
+              (v:Employee {employee_id: $prefix + 'valid'}),
+              (g:Employee {employee_id: $prefix + 'grandchild'}),
+              (r:Employee {employee_id: $prefix + 'reverse'}),
+              (c:Employee {employee_id: $prefix + 'conflict'}),
+              (d:Employee {employee_id: $prefix + 'duplicate'}),
+              (ceo:Employee {employee_id: $prefix + 'ceo'}),
+              (b:Employee {employee_id: $prefix + 'bad'})
+        CREATE (v)-[:REPORTS_TO]->(a), (g)-[:REPORTS_TO]->(v), (a)-[:REPORTS_TO]->(r),
+               (c)-[:REPORTS_TO]->(a),
+               (c)-[:REPORTS_TO]->(:Unexpected {retrieval_fixture: $prefix}),
+               (d)-[:REPORTS_TO]->(a), (d)-[:REPORTS_TO]->(a),
+               (ceo)-[:REPORTS_TO]->(a), (a)-[:REPORTS_TO]->(a), (b)-[:REPORTS_TO]->(a),
+               (v)-[:WORKS_IN]->(:Department {department_id: $prefix + 'engineering', retrieval_fixture: $prefix}),
+               (a)-[:WORKS_IN]->(:Department {department_id: $prefix + 'sales', retrieval_fixture: $prefix})
+        SET ceo.job_title = 'CEO', b.first_name = date({year: 10000, month: 1, day: 1})
+    """)
+    session, prefix = constrained_graph
+    result = retrieval.get_direct_reports(session, prefix + "anchor")
+    assert [item.employee.employee_id for item in result.reports] == [prefix + "valid"]
+    # The self-report also has a different manager via the reverse-direction edge.
+    assert result.issues == (
+        DataIssue(IssueCode.CONFLICTING_EDGES, 2), DataIssue(IssueCode.DUPLICATE_EDGE, 1),
+        DataIssue(IssueCode.INVALID_REPORTING_EDGE, 2), DataIssue(IssueCode.MALFORMED_PROPERTIES, 1),
+    )
+    assert get_management_chain(session, prefix + "ceo").termination == ChainTermination.CEO_HAS_MANAGER
+
+
+@pytest.mark.neo4j_live
+@pytest.mark.parametrize(("membership", "leadership", "expected_issue"), [
+    ("missing", "single", IssueCode.LEADER_MEMBERSHIP_MISMATCH),
+    ("duplicate", "single", IssueCode.DUPLICATE_EDGE),
+    ("conflicting", "single", IssueCode.CONFLICTING_EDGES),
+    ("valid", "duplicate", IssueCode.DUPLICATE_EDGE),
+    ("valid", "conflicting", IssueCode.CONFLICTING_EDGES),
+    ("past_cap", "single", None),
+])
+def test_department_leadership_is_independent_of_roster(
+    constrained_graph, membership, leadership, expected_issue,
+):
+    _run(constrained_graph, """
+        CREATE (d:Department {department_id: $prefix + 'd', name: 'Engineering', retrieval_fixture: $prefix}),
+               (e:Employee {employee_id: $prefix + 'z-leader', first_name: 'Ada', last_name: 'Ng',
+                            job_title: 'Lead', retrieval_fixture: $prefix}),
+               (d)-[:LOCATED_AT]->(:Office {office_id: $prefix + 'o', name: 'HQ', city: 'Oslo',
+                                            country: 'Norway', retrieval_fixture: $prefix}),
+               (e)-[:LEADS]->(d)
+        FOREACH (_ IN CASE WHEN $membership <> 'missing' THEN [1] ELSE [] END | CREATE (e)-[:WORKS_IN]->(d))
+        FOREACH (_ IN CASE WHEN $membership = 'duplicate' THEN [1] ELSE [] END | CREATE (e)-[:WORKS_IN]->(d))
+        FOREACH (_ IN CASE WHEN $membership = 'conflicting' THEN [1] ELSE [] END |
+            CREATE (e)-[:WORKS_IN]->(:Unexpected {retrieval_fixture: $prefix}))
+        FOREACH (_ IN CASE WHEN $leadership = 'duplicate' THEN [1] ELSE [] END | CREATE (e)-[:LEADS]->(d))
+        FOREACH (_ IN CASE WHEN $leadership = 'conflicting' THEN [1] ELSE [] END |
+            CREATE (:Employee {employee_id: $prefix + 'other', first_name: 'Grace', last_name: 'Hopper',
+                               job_title: 'Lead', retrieval_fixture: $prefix})-[:LEADS]->(d))
+        FOREACH (i IN CASE WHEN $membership = 'past_cap' THEN range(1, 100) ELSE [] END |
+            CREATE (:Employee {employee_id: $prefix + 'member-' + toString(i), first_name: 'Pat',
+                               last_name: 'Lee', job_title: 'Engineer', retrieval_fixture: $prefix})-[:WORKS_IN]->(d))
+    """, membership=membership, leadership=leadership)
+    session, prefix = constrained_graph
+    result = retrieval.get_department_organization(session, prefix + "d")
+    assert result.projects == ()
+    assert result.members_truncated == (membership == "past_cap")
+    assert len(result.members) == {"valid": 1, "past_cap": 100}.get(membership, 0)
+    issues = {expected_issue} if expected_issue else set()
+    if leadership == "single":
+        assert result.leader.employee.employee_id == prefix + "z-leader"
+        assert _retrieved_edge(result.leader.evidence) == (
+            ("Employee", prefix + "z-leader"), "LEADS", ("Department", prefix + "d"),
+        )
+        if membership in {"missing", "duplicate", "conflicting"}:
+            issues.add(IssueCode.LEADER_MEMBERSHIP_MISMATCH)
+    else:
+        assert result.leader is None
+    assert result.issues == tuple(DataIssue(code, 1) for code in sorted(issues))
+
+
+@pytest.mark.neo4j_live
+def test_organization_keeps_independent_locations_and_valid_owned_projects(constrained_graph):
+    _run(constrained_graph, """
+        CREATE (d:Department {department_id: $prefix + 'd', name: 'Engineering', retrieval_fixture: $prefix}),
+               (shared:Office {office_id: $prefix + 'shared', name: 'HQ', city: 'Oslo',
+                               country: 'Norway', retrieval_fixture: $prefix}),
+               (e:Employee {employee_id: $prefix + 'e', first_name: 'Ada', last_name: 'Ng',
+                            job_title: 'Engineer', retrieval_fixture: $prefix}),
+               (other:Department {department_id: $prefix + 'other', name: 'Other', retrieval_fixture: $prefix}),
+               (e)-[:WORKS_IN]->(d), (e)-[:WORKS_IN]->(other), (e)-[:BASED_AT]->(shared),
+               (d)-[:LOCATED_AT]->(shared), (other)-[:LOCATED_AT]->(shared)
+        WITH d
+        UNWIND ['valid', 'conflict', 'bad'] AS id
+        CREATE (d)-[:OWNS]->(p:Project {project_id: $prefix + id, name: id, status: 'cancelled',
+                                        retrieval_fixture: $prefix})
+        FOREACH (_ IN CASE WHEN id = 'conflict' THEN [1] ELSE [] END |
+            CREATE (:Unexpected {retrieval_fixture: $prefix})-[:OWNS]->(p))
+        FOREACH (_ IN CASE WHEN id = 'bad' THEN [1] ELSE [] END |
+            SET p.status = date({year: 10000, month: 1, day: 1}))
+    """)
+    session, prefix = constrained_graph
+    employee = retrieval.get_employee_organization(session, prefix + "e")
+    assert employee.department is None
+    assert employee.office.office.office_id == prefix + "shared"
+    assert employee.issues == (DataIssue(IssueCode.CONFLICTING_EDGES, 1),)
+    department = retrieval.get_department_organization(session, prefix + "d")
+    assert department.leader is None and department.members == ()
+    assert [item.office for item in department.offices] == [employee.office.office]
+    assert [(item.project.project_id, item.project.status) for item in department.projects] == [
+        (prefix + "valid", "cancelled"),
+    ]
+    assert department.issues == (
+        DataIssue(IssueCode.CONFLICTING_EDGES, 2), DataIssue(IssueCode.MALFORMED_PROPERTIES, 1),
+        DataIssue(IssueCode.MISSING_DEPARTMENT_LEADER, 1),
+    )
+    other = retrieval.get_department_organization(session, prefix + "other")
+    assert [item.office for item in other.offices] == [employee.office.office]
+    assert other.projects == ()
+
+
+@pytest.mark.neo4j_live
+@pytest.mark.neo4j_unconstrained
+def test_organization_rejects_duplicate_anchors_and_disconnected_endpoint_peers(unconstrained_graph):
+    _run(unconstrained_graph, """
+        CREATE (m:Employee {employee_id: $prefix + 'manager', first_name: 'Ada', last_name: 'Ng',
+                            job_title: 'Lead', retrieval_fixture: $prefix}),
+               (e:Employee {employee_id: $prefix + 'employee', first_name: 'Pat', last_name: 'Lee',
+                            job_title: 'CEO', retrieval_fixture: $prefix}),
+               (:Employee:Extra {employee_id: $prefix + 'employee', retrieval_fixture: $prefix}),
+               (d:Department {department_id: $prefix + 'd', name: 'Engineering', retrieval_fixture: $prefix}),
+               (duplicate:Department {department_id: $prefix + 'duplicate', name: 'Other',
+                                      retrieval_fixture: $prefix}),
+               (:Department:Extra {department_id: $prefix + 'duplicate', retrieval_fixture: $prefix}),
+               (o:Office {office_id: $prefix + 'o', name: 'HQ', city: 'Oslo', country: 'Norway',
+                          retrieval_fixture: $prefix}),
+               (:Office:Extra {office_id: $prefix + 'o', retrieval_fixture: $prefix}),
+               (p:Project {project_id: $prefix + 'p', name: 'Project', status: 'active', retrieval_fixture: $prefix}),
+               (:Project:Extra {project_id: $prefix + 'p', retrieval_fixture: $prefix}),
+               (e)-[:REPORTS_TO]->(m), (e)-[:WORKS_IN]->(d), (e)-[:LEADS]->(d),
+               (m)-[:WORKS_IN]->(duplicate), (m)-[:BASED_AT]->(o), (d)-[:LOCATED_AT]->(o), (d)-[:OWNS]->(p)
+    """)
+    session, prefix = unconstrained_graph
+    assert retrieval.get_direct_reports(session, prefix + "employee").lookup == LookupStatus.AMBIGUOUS_ANCHOR
+    assert retrieval.get_employee_organization(session, prefix + "employee").lookup == LookupStatus.AMBIGUOUS_ANCHOR
+    assert retrieval.get_department_organization(session, prefix + "duplicate").lookup == LookupStatus.AMBIGUOUS_ANCHOR
+    reports = retrieval.get_direct_reports(session, prefix + "manager")
+    assert reports.reports == ()
+    assert reports.issues == (
+        DataIssue(IssueCode.AMBIGUOUS_IDENTITY, 1),
+        DataIssue(IssueCode.INVALID_REPORTING_EDGE, 1),
+    )
+    employee = retrieval.get_employee_organization(session, prefix + "manager")
+    assert employee.office is None and employee.department is None
+    assert employee.issues == (DataIssue(IssueCode.AMBIGUOUS_IDENTITY, 2),)
+    department = retrieval.get_department_organization(session, prefix + "d")
+    assert department.leader is None and department.members == department.offices == department.projects == ()
+    assert department.issues == (DataIssue(IssueCode.AMBIGUOUS_IDENTITY, 4),)
 
 
 @pytest.mark.neo4j_live

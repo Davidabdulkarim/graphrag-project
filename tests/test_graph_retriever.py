@@ -1,11 +1,13 @@
 from dataclasses import FrozenInstanceError
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 from neo4j.exceptions import ServiceUnavailable
 
 from graphrag import graph_retriever as retrieval
-from graphrag.retrieval_models import ChainTermination, CoverageAssessment, IssueCode, LookupStatus
+from graphrag.retrieval_models import (
+    ChainTermination, CoverageAssessment, DataIssue, EdgeEvidence, EntityIdentity, IssueCode, LookupStatus,
+)
 
 
 def _session(responses):
@@ -32,6 +34,224 @@ def _assignment(identifier, **kwargs):
         "endpoint": _employee(identifier, **kwargs), "edge_count": 1, "role": "Engineer",
         "allocation": 25.0, "start_date": "2026-01-01", "end_date": "2026-02-01",
     }
+
+
+def _organization_node(label, identifier, **fields):
+    return {
+        "id": identifier, "token": f"token-{identifier}", "labels": [label], "matches": 1, **fields,
+    }
+
+
+def _related(node, *, count=1, competing=False):
+    return {"endpoint": node, "edge_count": count, "competing": competing}
+
+
+_ORGANIZATION_READS = (
+    (retrieval.get_direct_reports, retrieval._EMPLOYEE_ANCHOR, _employee("a"), retrieval.DirectReportsResult),
+    (retrieval.get_employee_organization, retrieval._EMPLOYEE_ANCHOR, _employee("a"),
+     retrieval.EmployeeOrganizationResult),
+    (retrieval.get_department_organization, retrieval._DEPARTMENT_ANCHOR,
+     _organization_node("Department", "a", name="Operations"), retrieval.DepartmentOrganizationResult),
+)
+
+
+@pytest.mark.parametrize(("read", "anchor", "node", "result_type"), _ORGANIZATION_READS)
+@pytest.mark.parametrize("identifier", [None, 42, "", "\ud800", "\u00e9" * 3841])
+def test_organization_invalid_id_stops_before_database(read, anchor, node, result_type, identifier):
+    session = Mock()
+    with pytest.raises(ValueError):
+        read(session, identifier)
+    session.execute_read.assert_not_called()
+
+
+@pytest.mark.parametrize(("read", "anchor", "node", "result_type"), _ORGANIZATION_READS)
+@pytest.mark.parametrize("status", [LookupStatus.NOT_FOUND, LookupStatus.AMBIGUOUS_ANCHOR, LookupStatus.MALFORMED_ANCHOR])
+def test_organization_anchor_failures_short_circuit(read, anchor, node, result_type, status):
+    rows = {
+        LookupStatus.NOT_FOUND: [],
+        LookupStatus.AMBIGUOUS_ANCHOR: [{"node": node}] * 2,
+        LookupStatus.MALFORMED_ANCHOR: [{"node": {**node, "name": None, "job_title": None}}],
+    }[status]
+    session, tx = _session({anchor: rows})
+    identifier = " e\u0301 ' "
+    assert read(session, identifier) == result_type(status)
+    assert session.execute_read.call_args.args[0].timeout == 5.0
+    tx.run.assert_called_once_with(anchor, id=identifier)
+    session.close.assert_not_called()
+
+
+@pytest.mark.parametrize(("read", "anchor", "node", "result_type"), _ORGANIZATION_READS)
+def test_organization_database_error_after_anchor_is_sanitized(read, anchor, node, result_type):
+    session, tx = _session({})
+    prior_reads = {
+        retrieval.get_direct_reports: [],
+        retrieval.get_employee_organization: [[_related(_organization_node("Department", "d", name="Engineering"))]],
+        retrieval.get_department_organization: [[_related(_employee("leader"))], [], []],
+    }[read]
+    tx.run.side_effect = [
+        iter([{"node": node}]), *map(iter, prior_reads), ServiceUnavailable("private server value"),
+    ]
+    with pytest.raises(retrieval.RetrievalError, match=r"retrieval failed \(database\)$") as raised:
+        read(session, "private id")
+    assert raised.value.__context__ is None
+    assert "private" not in str(raised.value)
+    assert tx.run.call_count == 2 + len(prior_reads)
+    session.close.assert_not_called()
+
+
+@pytest.mark.parametrize("valid_count", [0, 100, 101])
+def test_direct_reports_validates_before_sorting_and_capping(valid_count):
+    identifier = "manager"
+    manager = _employee(identifier)
+    rows = [_related(_employee(f"report-{i:03}")) for i in reversed(range(valid_count))]
+    if valid_count:
+        rows += [
+            _related(_employee("z-ambiguous", matches=2)),
+            _related(_employee("z-conflict"), competing=True),
+            _related(_employee("z-duplicate"), count=2),
+            _related({**_employee("z-ceo"), "job_title": "CEO"}, competing=True),
+            _related(manager, count=2),
+        ]
+    session, tx = _session({retrieval._EMPLOYEE_ANCHOR: [{"node": manager}], retrieval._DIRECT_REPORTS: rows})
+    result = retrieval.get_direct_reports(session, identifier)
+    assert result.lookup == LookupStatus.FOUND
+    assert result.manager.employee_id == identifier
+    assert [item.employee.employee_id for item in result.reports] == [
+        f"report-{i:03}" for i in range(min(valid_count, 100))
+    ]
+    assert result.truncated == (valid_count == 101)
+    assert tx.run.call_args_list == [
+        call(retrieval._EMPLOYEE_ANCHOR, id=identifier), call(retrieval._DIRECT_REPORTS, token=manager["token"]),
+    ]
+    assert session.execute_read.call_args.args[0](tx) == result
+    if not valid_count:
+        assert result.issues == ()
+        return
+    assert result.issues == (
+        DataIssue(IssueCode.AMBIGUOUS_IDENTITY, 1), DataIssue(IssueCode.CONFLICTING_EDGES, 2),
+        DataIssue(IssueCode.DUPLICATE_EDGE, 2), DataIssue(IssueCode.INVALID_REPORTING_EDGE, 2),
+    )
+    assert result.reports[0].evidence == EdgeEvidence(
+        EntityIdentity("Employee", "report-000"), "REPORTS_TO", EntityIdentity("Employee", identifier),
+    )
+    with pytest.raises(FrozenInstanceError):
+        result.reports[0].employee = result.manager
+
+
+@pytest.mark.parametrize(("fields", "endpoint_issue", "invalid_reporting"), [
+    ({"first_name": None}, IssueCode.MALFORMED_PROPERTIES, True),
+    ({"matches": 2}, IssueCode.AMBIGUOUS_IDENTITY, True),
+    ({"id": None, "matches": 0}, IssueCode.MALFORMED_ENDPOINT, True),
+    ({"labels": ["Employee", "Extra"]}, IssueCode.MALFORMED_ENDPOINT, True),
+    ({"labels": ["Unexpected"]}, IssueCode.MALFORMED_ENDPOINT, False),
+    ({"job_title": None}, IssueCode.MALFORMED_PROPERTIES, False),
+])
+def test_direct_reports_validates_reporting_evidence_independently(fields, endpoint_issue, invalid_reporting):
+    manager = _employee("manager")
+    endpoint = {**_employee("candidate"), "job_title": "CEO", **fields}
+    session, _ = _session({
+        retrieval._EMPLOYEE_ANCHOR: [{"node": manager}],
+        retrieval._DIRECT_REPORTS: [_related(endpoint), _related(_employee("valid"))],
+    })
+
+    result = retrieval.get_direct_reports(session, "manager")
+
+    assert [item.employee.employee_id for item in result.reports] == ["valid"]
+    expected_issues = [endpoint_issue]
+    if invalid_reporting:
+        expected_issues.append(IssueCode.INVALID_REPORTING_EDGE)
+    assert result.issues == tuple(DataIssue(code, 1) for code in sorted(expected_issues))
+
+
+def test_direct_reports_counts_reporting_and_edge_issues_per_ambiguous_group():
+    manager = _employee("manager")
+    ceo = {**_employee("ceo", matches=2), "job_title": "CEO"}
+    session, _ = _session({
+        retrieval._EMPLOYEE_ANCHOR: [{"node": manager}],
+        retrieval._DIRECT_REPORTS: [_related(ceo, count=2, competing=True)],
+    })
+
+    result = retrieval.get_direct_reports(session, "manager")
+
+    assert result.reports == ()
+    assert result.issues == (
+        DataIssue(IssueCode.AMBIGUOUS_IDENTITY, 1),
+        DataIssue(IssueCode.CONFLICTING_EDGES, 1),
+        DataIssue(IssueCode.DUPLICATE_EDGE, 1),
+        DataIssue(IssueCode.INVALID_REPORTING_EDGE, 1),
+    )
+
+
+def test_employee_organization_preserves_independent_office_and_counts_missing_links():
+    office = _organization_node("Office", "o", name="Headquarters", city="Stockholm", country="Sweden")
+    responses = {
+        retrieval._EMPLOYEE_ANCHOR: [{"node": _employee("e")}],
+        retrieval._EMPLOYEE_DEPARTMENT: [
+            _related(_organization_node("Department", "d", name="Engineering")),
+            _related(_organization_node("Department", "extra", name="Operations"), count=2),
+        ],
+        retrieval._EMPLOYEE_BASE_OFFICE: [_related(office)],
+    }
+    session, tx = _session(responses)
+    result = retrieval.get_employee_organization(session, "e")
+    assert result.employee.employee_id == "e"
+    assert result.department is None
+    assert result.office.office == retrieval.OfficeSummary("o", "Headquarters", "Stockholm", "Sweden")
+    assert result.office.evidence == EdgeEvidence(EntityIdentity("Employee", "e"), "BASED_AT", EntityIdentity("Office", "o"))
+    assert result.issues == (DataIssue(IssueCode.CONFLICTING_EDGES, 1), DataIssue(IssueCode.DUPLICATE_EDGE, 1))
+    assert tx.run.call_count == 3
+    responses[retrieval._EMPLOYEE_DEPARTMENT] = []
+    responses[retrieval._EMPLOYEE_BASE_OFFICE] = []
+    assert retrieval.get_employee_organization(session, "e").issues == (
+        DataIssue(IssueCode.MISSING_BASE_OFFICE, 1), DataIssue(IssueCode.MISSING_DEPARTMENT, 1),
+    )
+
+
+@pytest.mark.parametrize("overflow", ["members", "offices", "projects"])
+def test_department_organization_caps_collections_independently(overflow):
+    leader = _employee("member-100" if overflow == "members" else "member-099")
+    responses = {
+        retrieval._DEPARTMENT_ANCHOR: [{"node": _organization_node("Department", "d", name="Operations")}],
+        retrieval._DEPARTMENT_LEADER: [_related(leader)],
+        retrieval._DEPARTMENT_MEMBERS: [
+            _related(_employee(f"member-{i:03}")) for i in reversed(range(100 + (overflow == "members")))
+        ],
+        retrieval._DEPARTMENT_OFFICES: [
+            _related(_organization_node("Office", f"office-{i:03}", name="HQ", city="Oslo", country="Norway"))
+            for i in reversed(range(100 + (overflow == "offices")))
+        ],
+        retrieval._DEPARTMENT_PROJECTS: [
+            _related(_organization_node("Project", f"project-{i:03}", name="Payroll", status="cancelled"))
+            for i in reversed(range(100 + (overflow == "projects")))
+        ] + [_related(_organization_node("Project", "z-invalid", name="Bad", status="unknown"), competing=True)],
+    }
+    session, tx = _session(responses)
+    result = retrieval.get_department_organization(session, "d")
+    assert result.leader.employee.employee_id == leader["id"]
+    assert result.issues == (DataIssue(IssueCode.CONFLICTING_EDGES, 1), DataIssue(IssueCode.MALFORMED_PROPERTIES, 1))
+    assert [item.employee.employee_id for item in result.members] == [f"member-{i:03}" for i in range(100)]
+    assert [item.office.office_id for item in result.offices] == [f"office-{i:03}" for i in range(100)]
+    assert [item.project.project_id for item in result.projects] == [f"project-{i:03}" for i in range(100)]
+    for collection in ("members", "offices", "projects"):
+        assert getattr(result, f"{collection}_truncated") == (collection == overflow)
+    assert tx.run.call_args_list == [
+        call(retrieval._DEPARTMENT_ANCHOR, id="d"),
+        *(call(query, token="token-d") for query in tuple(responses)[1:]),
+    ]
+
+
+def test_department_organization_reports_absent_required_edges():
+    session, _ = _session({
+        retrieval._DEPARTMENT_ANCHOR: [{"node": _organization_node("Department", "d", name="Engineering")}],
+        retrieval._DEPARTMENT_LEADER: [],
+        retrieval._DEPARTMENT_MEMBERS: [],
+        retrieval._DEPARTMENT_OFFICES: [],
+        retrieval._DEPARTMENT_PROJECTS: [],
+    })
+    assert retrieval.get_department_organization(session, "d") == retrieval.DepartmentOrganizationResult(
+        LookupStatus.FOUND, retrieval.DepartmentSummary("d", "Engineering"),
+        issues=(DataIssue(IssueCode.MISSING_DEPARTMENT_LEADER, 1), DataIssue(IssueCode.MISSING_DEPARTMENT_OFFICE, 1)),
+    )
 
 
 @pytest.mark.parametrize("identifier", [None, 42, "", "\ud800", "é" * 3841])
