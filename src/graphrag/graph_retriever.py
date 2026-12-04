@@ -18,7 +18,13 @@ from graphrag.retrieval_models import (
     DataIssue,
     DepartmentSummary,
     EdgeEvidence,
+    EmployeeProjectAssignment,
+    EmployeeProjectsResult,
+    EmployeeSkill,
+    EmployeeSkillsResult,
     EmployeeSummary,
+    EmployeeTechnologiesResult,
+    EmployeeTechnology,
     EntityCandidate,
     EntityIdentity,
     EntityMatchBasis,
@@ -94,6 +100,13 @@ def _text(value: object) -> bool:
 def _string_property(expression: str) -> str:
     """Project a stored string or null from a module-defined property reference."""
     return f"CASE WHEN {expression} IS :: STRING NOT NULL THEN {expression} END"
+
+
+def _number_property(expression: str) -> str:
+    return (
+        f"CASE WHEN {expression} IS :: INTEGER NOT NULL "
+        f"OR {expression} IS :: FLOAT NOT NULL THEN {expression} END"
+    )
 
 
 def _node_projection(alias: str, label: EntityType, *fields: str) -> str:
@@ -180,19 +193,19 @@ _SKILL_CANDIDATES = (
 )
 
 
+_ASSIGNMENT_PROPERTIES = (
+    f"{_string_property('edge.role')} AS role, "
+    f"{_number_property('edge.allocation_percentage')} AS allocation, "
+    "CASE WHEN edge.start_date IS :: DATE NOT NULL THEN toString(edge.start_date) END AS start_date, "
+    "CASE WHEN edge.end_date IS :: DATE NOT NULL THEN toString(edge.end_date) END AS end_date"
+)
+
+
 def _staffing_query(
     kind: RelationshipType, label: EntityType, fields: tuple[str, ...], *, assignment: bool = False
 ) -> str:
     endpoint = _node_projection("endpoint", label, *fields)
-    properties = (
-        f", {_string_property('edge.role')} AS role, "
-        "CASE WHEN edge.allocation_percentage IS :: INTEGER NOT NULL "
-        "OR edge.allocation_percentage IS :: FLOAT NOT NULL THEN edge.allocation_percentage END AS allocation, "
-        "CASE WHEN edge.start_date IS :: DATE NOT NULL THEN toString(edge.start_date) END AS start_date, "
-        "CASE WHEN edge.end_date IS :: DATE NOT NULL THEN toString(edge.end_date) END AS end_date"
-        if assignment
-        else ""
-    )
+    properties = f", {_ASSIGNMENT_PROPERTIES}" if assignment else ""
     selected_edge = ", head(collect(relationship)) AS edge" if assignment else ""
     return (
         f"MATCH (endpoint)-[relationship:{kind}]->(project) WHERE elementId(project) = $token "
@@ -204,6 +217,32 @@ def _staffing_query(
 _OWNERS = _staffing_query("OWNS", "Department", ("name",))
 _MANAGERS = _staffing_query("MANAGES", "Employee", _EMPLOYEE_FIELDS)
 _ASSIGNMENTS = _staffing_query("WORKS_ON", "Employee", _EMPLOYEE_FIELDS, assignment=True)
+
+
+def _employee_relationship_query(
+    kind: RelationshipType, label: EntityType, fields: tuple[str, ...], properties: str,
+) -> str:
+    endpoint = _node_projection("endpoint", label, *fields)
+    return (
+        f"MATCH (employee)-[relationship:{kind}]->(endpoint) WHERE elementId(employee) = $token "
+        "WITH endpoint, count(relationship) AS edge_count, head(collect(relationship)) AS selected "
+        "WITH endpoint, edge_count, CASE WHEN edge_count = 1 THEN selected END AS edge "
+        f"RETURN {endpoint} AS endpoint, edge_count, {properties}"
+    )
+
+
+_EMPLOYEE_PROJECTS = _employee_relationship_query(
+    "WORKS_ON", "Project", ("name", "status"), _ASSIGNMENT_PROPERTIES,
+)
+_CATALOG_FIELDS = ("name", "category")
+_EXPERIENCE_PROPERTY = f"{_number_property('edge.years_experience')} AS years_experience"
+_EMPLOYEE_SKILLS = _employee_relationship_query(
+    "HAS_SKILL", "Skill", _CATALOG_FIELDS,
+    f"{_string_property('edge.proficiency')} AS proficiency, {_EXPERIENCE_PROPERTY}",
+)
+_EMPLOYEE_TECHNOLOGIES = _employee_relationship_query(
+    "HAS_EXPERIENCE_WITH", "Technology", _CATALOG_FIELDS, _EXPERIENCE_PROPERTY,
+)
 
 
 def _anchor(
@@ -259,6 +298,17 @@ def _endpoint_issue(node: _Fields, label: EntityType, *fields: str) -> IssueCode
 
 def _employee(node: _Fields) -> EmployeeSummary:
     return EmployeeSummary(node["id"], node["first_name"], node["last_name"], node["job_title"])
+
+
+def _employee_anchor(
+    tx: ManagedTransaction, employee_id: str,
+) -> tuple[LookupStatus, EmployeeSummary | None, str | None]:
+    lookup, node = _anchor(tx, _EMPLOYEE_ANCHOR, employee_id, "Employee")
+    if node is None:
+        return lookup, None, None
+    if not all(_text(node[field]) for field in _EMPLOYEE_FIELDS):
+        return LookupStatus.MALFORMED_ANCHOR, None, None
+    return lookup, _employee(node), node["token"]
 
 
 def _edge(
@@ -486,19 +536,19 @@ def suggest_entities(session: Session, entity_type: _ResolutionEntityType, text:
 
 
 @dataclass(frozen=True)
-class _StaffingEdge:
+class _GroupedEdge:
     endpoint: _Fields
     properties: _Fields
     count: int
 
 
-def _staffing_edges(tx: ManagedTransaction, query: str, token: str) -> Iterator[_StaffingEdge]:
+def _grouped_edges(tx: ManagedTransaction, query: str, token: str) -> Iterator[_GroupedEdge]:
     for record in tx.run(query, token=token):
-        yield _StaffingEdge(record["endpoint"], record, record["edge_count"])
+        yield _GroupedEdge(record["endpoint"], record, record["edge_count"])
 
 
 def _checked_endpoint(
-    edge: _StaffingEdge, label: EntityType, issues: Counter[IssueCode], *fields: str,
+    edge: _GroupedEdge, label: EntityType, issues: Counter[IssueCode], *fields: str,
 ) -> bool:
     issue = _endpoint_issue(edge.endpoint, label, *fields)
     if issue is not None:
@@ -509,7 +559,7 @@ def _checked_endpoint(
 
 
 def _single_staffing_endpoint(
-    edges: Iterable[_StaffingEdge], label: EntityType, missing: IssueCode,
+    edges: Iterable[_GroupedEdge], label: EntityType, missing: IssueCode,
     issues: Counter[IssueCode], *fields: str,
 ) -> _Fields | None:
     selected = None
@@ -525,9 +575,9 @@ def _single_staffing_endpoint(
     return selected if endpoint_count == 1 else None
 
 
-def _assignment(edge: _StaffingEdge, project_id: str) -> ProjectAssignment | None:
-    role = edge.properties["role"]
-    allocation = edge.properties["allocation"]
+def _assignment_properties(properties: _Fields) -> tuple[str, float, date, date] | None:
+    role = properties["role"]
+    allocation = properties["allocation"]
     if not (
         _text(role)
         and type(allocation) in (int, float)
@@ -536,15 +586,22 @@ def _assignment(edge: _StaffingEdge, project_id: str) -> ProjectAssignment | Non
     ):
         return None
     try:
-        start = date.fromisoformat(edge.properties["start_date"])
-        end = date.fromisoformat(edge.properties["end_date"])
+        start = date.fromisoformat(properties["start_date"])
+        end = date.fromisoformat(properties["end_date"])
     except (TypeError, ValueError):
         return None
     if start > end:
         return None
+    return role, float(allocation), start, end
+
+
+def _assignment(edge: _GroupedEdge, project_id: str) -> ProjectAssignment | None:
+    properties = _assignment_properties(edge.properties)
+    if properties is None:
+        return None
     employee = _employee(edge.endpoint)
     return ProjectAssignment(
-        employee, role, float(allocation), start, end,
+        employee, *properties,
         _edge("Employee", employee.employee_id, "WORKS_ON", "Project", project_id),
     )
 
@@ -556,10 +613,10 @@ def _project_staffing(tx: ManagedTransaction, project_id: str) -> ProjectStaffin
 
     issues: Counter[IssueCode] = Counter()
     owner_node = _single_staffing_endpoint(
-        _staffing_edges(tx, _OWNERS, token), "Department", IssueCode.MISSING_OWNER, issues, "name",
+        _grouped_edges(tx, _OWNERS, token), "Department", IssueCode.MISSING_OWNER, issues, "name",
     )
     manager_node = _single_staffing_endpoint(
-        _staffing_edges(tx, _MANAGERS, token), "Employee", IssueCode.MISSING_MANAGER, issues, *_EMPLOYEE_FIELDS,
+        _grouped_edges(tx, _MANAGERS, token), "Employee", IssueCode.MISSING_MANAGER, issues, *_EMPLOYEE_FIELDS,
     )
     owner = None
     if owner_node is not None:
@@ -575,7 +632,7 @@ def _project_staffing(tx: ManagedTransaction, project_id: str) -> ProjectStaffin
 
     assignments = []
     seen_assignment = False
-    for edge in _staffing_edges(tx, _ASSIGNMENTS, token):
+    for edge in _grouped_edges(tx, _ASSIGNMENTS, token):
         seen_assignment = True
         if _checked_endpoint(edge, "Employee", issues, *_EMPLOYEE_FIELDS):
             assignment = _assignment(edge, project_id)
@@ -600,15 +657,58 @@ def get_project_staffing(session: Session, project_id: str) -> ProjectStaffingRe
     return _read(session, "Project staffing retrieval", lambda tx: _project_staffing(tx, project_id))
 
 
-def _management_chain(tx: ManagedTransaction, employee_id: str) -> ManagementChainResult:
-    lookup, node = _anchor(tx, _EMPLOYEE_ANCHOR, employee_id, "Employee")
-    if node is None:
-        return ManagementChainResult(lookup)
-    if not all(_text(node[field]) for field in _EMPLOYEE_FIELDS):
-        return ManagementChainResult(LookupStatus.MALFORMED_ANCHOR)
+def _employee_items(
+    tx: ManagedTransaction, employee_id: str, query: str, label: EntityType,
+    parse: Callable[[_GroupedEdge, str], _T | None], *fields: str,
+) -> tuple[LookupStatus, EmployeeSummary | None, tuple[_T, ...], tuple[DataIssue, ...], bool]:
+    lookup, employee, token = _employee_anchor(tx, employee_id)
+    if token is None:
+        return lookup, employee, (), (), False
 
-    start = current = _employee(node)
-    token = node["token"]
+    issues: Counter[IssueCode] = Counter()
+    items = []
+    for edge in _grouped_edges(tx, query, token):
+        if _checked_endpoint(edge, label, issues, *fields):
+            item = parse(edge, employee_id)
+            if item is None:
+                issues[IssueCode.MALFORMED_PROPERTIES] += 1
+            else:
+                items.append((edge.endpoint["id"], item))
+    items.sort(key=lambda pair: pair[0])
+    return (
+        lookup, employee, tuple(item for _, item in items[:_RESULT_LIMIT]),
+        _summarize(issues), len(items) > _RESULT_LIMIT,
+    )
+
+
+def _employee_project_assignment(edge: _GroupedEdge, employee_id: str) -> EmployeeProjectAssignment | None:
+    project_id = edge.endpoint["id"]
+    project = _project_summary(edge.endpoint, project_id)
+    properties = _assignment_properties(edge.properties)
+    if project is None or properties is None:
+        return None
+    return EmployeeProjectAssignment(
+        project, *properties, _edge("Employee", employee_id, "WORKS_ON", "Project", project_id),
+    )
+
+
+def _employee_projects(tx: ManagedTransaction, employee_id: str) -> EmployeeProjectsResult:
+    return EmployeeProjectsResult(*_employee_items(
+        tx, employee_id, _EMPLOYEE_PROJECTS, "Project", _employee_project_assignment, "name",
+    ))
+
+
+def get_employee_projects(session: Session, employee_id: str) -> EmployeeProjectsResult:
+    """Read an employee's recorded project assignments by exact ID."""
+    _validate_id(employee_id, "employee_id")
+    return _read(session, "Employee projects retrieval", lambda tx: _employee_projects(tx, employee_id))
+
+
+def _management_chain(tx: ManagedTransaction, employee_id: str) -> ManagementChainResult:
+    lookup, start, token = _employee_anchor(tx, employee_id)
+    if start is None or token is None:
+        return ManagementChainResult(lookup)
+    current = start
     visited = {token}
     hops: list[ManagementHop] = []
     while True:
@@ -655,6 +755,59 @@ def _proficiency(value: object) -> Proficiency | None:
     if isinstance(value, str) and value in _PROFICIENCY_RANK:
         return Proficiency(value)
     return None
+
+
+def _years_experience(value: object) -> float | None:
+    if type(value) in (int, float) and isfinite(value) and value >= 0:
+        return float(value)
+    return None
+
+
+def _employee_skill(edge: _GroupedEdge, employee_id: str) -> EmployeeSkill | None:
+    proficiency = _proficiency(edge.properties["proficiency"])
+    years = _years_experience(edge.properties["years_experience"])
+    if proficiency is None or years is None:
+        return None
+    skill = edge.endpoint
+    return EmployeeSkill(
+        skill["id"], skill["name"], skill["category"], proficiency, years,
+        _edge("Employee", employee_id, "HAS_SKILL", "Skill", skill["id"]),
+    )
+
+
+def _employee_skills(tx: ManagedTransaction, employee_id: str) -> EmployeeSkillsResult:
+    return EmployeeSkillsResult(*_employee_items(
+        tx, employee_id, _EMPLOYEE_SKILLS, "Skill", _employee_skill, *_CATALOG_FIELDS,
+    ))
+
+
+def get_employee_skills(session: Session, employee_id: str) -> EmployeeSkillsResult:
+    """Read an employee's recorded skills and proficiency by exact ID."""
+    _validate_id(employee_id, "employee_id")
+    return _read(session, "Employee skills retrieval", lambda tx: _employee_skills(tx, employee_id))
+
+
+def _employee_technology(edge: _GroupedEdge, employee_id: str) -> EmployeeTechnology | None:
+    years = _years_experience(edge.properties["years_experience"])
+    if years is None:
+        return None
+    technology = edge.endpoint
+    return EmployeeTechnology(
+        technology["id"], technology["name"], technology["category"], years,
+        _edge("Employee", employee_id, "HAS_EXPERIENCE_WITH", "Technology", technology["id"]),
+    )
+
+
+def _employee_technologies(tx: ManagedTransaction, employee_id: str) -> EmployeeTechnologiesResult:
+    return EmployeeTechnologiesResult(*_employee_items(
+        tx, employee_id, _EMPLOYEE_TECHNOLOGIES, "Technology", _employee_technology, *_CATALOG_FIELDS,
+    ))
+
+
+def get_employee_technologies(session: Session, employee_id: str) -> EmployeeTechnologiesResult:
+    """Read an employee's recorded technology experience by exact ID."""
+    _validate_id(employee_id, "employee_id")
+    return _read(session, "Employee technologies retrieval", lambda tx: _employee_technologies(tx, employee_id))
 
 
 def _skill_requirements(

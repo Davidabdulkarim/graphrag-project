@@ -230,6 +230,9 @@ def profile_retrieval(request, monkeypatch):
         retrieval._OWNERS: "owners",
         retrieval._MANAGERS: "managers",
         retrieval._ASSIGNMENTS: "assignments",
+        retrieval._EMPLOYEE_PROJECTS: "employee_projects",
+        retrieval._EMPLOYEE_SKILLS: "employee_skills",
+        retrieval._EMPLOYEE_TECHNOLOGIES: "employee_technologies",
         retrieval._REPORTS_TO: "reports",
         retrieval._REQUIREMENTS: "requirements",
         retrieval._SKILL_CANDIDATES: "candidates",
@@ -787,6 +790,169 @@ def test_retrieval_against_completed_dataset(completed_dataset):
 
     coverage = get_recorded_skill_coverage(session, project.project_id)
     _assert_dataset_skill_coverage(coverage, dataset, project.project_id, assigned_ids)
+
+
+@pytest.mark.neo4j_live
+def test_employee_projects_against_completed_dataset(completed_dataset):
+    session, prefix, dataset = completed_dataset
+    employee_id = prefix + "EMP-000002"
+    expected = sorted(
+        (edge for edge in dataset.relationships if edge.source_id == employee_id and edge.relationship_type == "WORKS_ON"),
+        key=lambda edge: edge.target_id,
+    )
+    assert expected
+    resolved = retrieval.resolve_entity(session, "Employee", employee_id, match_by="id")
+    assert resolved.status == EntityResolutionStatus.FOUND
+    result = retrieval.get_employee_projects(session, resolved.candidates[0].identity.business_id)
+    assert result.lookup == LookupStatus.FOUND and result.employee == resolved.candidates[0].summary
+    assert not result.issues and not result.truncated
+    assert [_retrieved_edge(item.evidence) for item in result.assignments] == [_recorded_edge(edge) for edge in expected]
+    projects = {entity.project_id: entity for entity in dataset.entities if entity.entity_type == "Project"}
+    for item, edge in zip(result.assignments, expected, strict=True):
+        project = projects[edge.target_id]
+        assert item.project == retrieval.ProjectSummary(project.project_id, project.name, project.status)
+        assert item.role == edge.properties["role"]
+        assert item.allocation_percentage == edge.properties["allocation_percentage"]
+        assert item.start_date.isoformat() == edge.properties["start_date"]
+        assert item.end_date.isoformat() == edge.properties["end_date"]
+
+
+@pytest.mark.neo4j_live
+def test_employee_projects_uses_outgoing_assignments_and_guards_properties(constrained_graph):
+    session, prefix = constrained_graph
+    _run(constrained_graph, """
+        CREATE (:Employee {employee_id: $prefix + 'e', first_name: 'Ada', last_name: 'Ng',
+                           job_title: 'Engineer', retrieval_fixture: $prefix})
+        WITH 1 AS ignored
+        UNWIND ['valid', 'managed', 'reversed', 'bad-date', 'bad-allocation', 'duplicate', 'bad-status'] AS suffix
+        CREATE (:Project {project_id: $prefix + suffix, name: suffix, status: 'cancelled',
+                          retrieval_fixture: $prefix})
+    """)
+    empty = retrieval.get_employee_projects(session, prefix + "e")
+    assert empty.lookup == LookupStatus.FOUND and empty.assignments == empty.issues == ()
+    _run(constrained_graph, f"""
+        MATCH (e:Employee {{employee_id: $prefix + 'e'}}),
+              (p:Project {{project_id: $prefix + 'valid'}}),
+              (m:Project {{project_id: $prefix + 'managed'}}),
+              (r:Project {{project_id: $prefix + 'reversed'}}),
+              (d:Project {{project_id: $prefix + 'bad-date'}}),
+              (a:Project {{project_id: $prefix + 'bad-allocation'}}),
+              (x:Project {{project_id: $prefix + 'duplicate'}}),
+              (s:Project {{project_id: $prefix + 'bad-status'}})
+        CREATE (e)-[:WORKS_ON {_ASSIGNMENT}]->(p), (e)-[:MANAGES]->(m), (r)-[:WORKS_ON]->(e),
+               (e)-[bad_date:WORKS_ON {_ASSIGNMENT}]->(d), (e)-[bad_allocation:WORKS_ON {_ASSIGNMENT}]->(a),
+               (e)-[:WORKS_ON]->(x), (e)-[:WORKS_ON]->(x), (e)-[:WORKS_ON {_ASSIGNMENT}]->(s)
+        SET bad_date.end_date = date({{year: 10000, month: 1, day: 1}}),
+            bad_allocation.allocation_percentage = date({{year: 10000, month: 1, day: 1}}),
+            s.status = 'unknown'
+    """)
+    result = retrieval.get_employee_projects(session, prefix + "e")
+    assert [item.project.project_id for item in result.assignments] == [prefix + "valid"]
+    assert result.assignments[0].project.status == "cancelled"
+    assert result.issues == (DataIssue(IssueCode.DUPLICATE_EDGE, 1), DataIssue(IssueCode.MALFORMED_PROPERTIES, 3))
+
+
+@pytest.mark.neo4j_live
+@pytest.mark.neo4j_unconstrained
+def test_employee_projects_rejects_disconnected_duplicate_identity(unconstrained_graph):
+    session, prefix = unconstrained_graph
+    _run(unconstrained_graph, f"""
+        CREATE (e:Employee {{employee_id: $prefix + 'e', first_name: 'Ada', last_name: 'Ng',
+                             job_title: 'Engineer', retrieval_fixture: $prefix}}),
+               (p:Project {{project_id: $prefix + 'p', name: 'Payroll', status: 'active', retrieval_fixture: $prefix}}),
+               (:Project:Extra {{project_id: $prefix + 'p', retrieval_fixture: $prefix}}),
+               (e)-[:WORKS_ON {_ASSIGNMENT}]->(p)
+    """)
+    result = retrieval.get_employee_projects(session, prefix + "e")
+    assert result.lookup == LookupStatus.FOUND and result.assignments == ()
+    assert result.issues == (DataIssue(IssueCode.AMBIGUOUS_IDENTITY, 1),)
+
+
+@pytest.fixture(params=[
+    ("Skill", "HAS_SKILL", retrieval.get_employee_skills, "skills"),
+    ("Technology", "HAS_EXPERIENCE_WITH", retrieval.get_employee_technologies, "technologies"),
+], ids=["employee_skills", "employee_technologies"])
+def employee_experience(request):
+    return request.param
+
+
+@pytest.mark.neo4j_live
+def test_employee_experience_against_completed_dataset(completed_dataset, employee_experience):
+    session, prefix, dataset = completed_dataset
+    label, relationship, read, collection = employee_experience
+    employee_id = prefix + "EMP-000002"
+    expected = sorted(
+        (edge for edge in dataset.relationships if edge.source_id == employee_id and edge.relationship_type == relationship),
+        key=lambda edge: edge.target_id,
+    )
+    assert expected
+    resolved = retrieval.resolve_entity(session, "Employee", employee_id, match_by="id")
+    assert resolved.status == EntityResolutionStatus.FOUND
+    result = read(session, resolved.candidates[0].identity.business_id)
+    assert result.lookup == LookupStatus.FOUND and result.employee == resolved.candidates[0].summary
+    assert not result.issues and not result.truncated
+    items = getattr(result, collection)
+    assert [_retrieved_edge(item.evidence) for item in items] == [_recorded_edge(edge) for edge in expected]
+    catalog = {getattr(entity, ENTITY_ID_FIELDS[label]): entity for entity in dataset.entities if entity.entity_type == label}
+    for item, edge in zip(items, expected, strict=True):
+        entity = catalog[edge.target_id]
+        assert (getattr(item, ENTITY_ID_FIELDS[label]), item.name, item.category) == (edge.target_id, entity.name, entity.category)
+        assert item.years_experience == edge.properties["years_experience"]
+        if label == "Skill":
+            assert item.proficiency is retrieval.Proficiency(edge.properties["proficiency"])
+
+
+@pytest.mark.neo4j_live
+def test_employee_experience_uses_direct_edges_and_guards_properties(constrained_graph, employee_experience):
+    session, prefix = constrained_graph
+    label, relationship, read, collection = employee_experience
+    id_field = ENTITY_ID_FIELDS[label]
+    _run(constrained_graph, f"""
+        CREATE (e:Employee {{employee_id: $prefix + 'e', first_name: 'Ada', last_name: 'Ng',
+                            job_title: 'Engineer', retrieval_fixture: $prefix}}),
+               (p:Project {{project_id: $prefix + 'p', retrieval_fixture: $prefix}}),
+               (related:Skill {{skill_id: $prefix + 'related', name: 'Related', category: 'Catalog',
+                                retrieval_fixture: $prefix}}),
+               (skill:Skill {{skill_id: $prefix + 'project-skill', retrieval_fixture: $prefix}}),
+               (tech:Technology {{technology_id: $prefix + 'project-tech', retrieval_fixture: $prefix}}),
+               (associated:Technology {{technology_id: $prefix + 'skill-tech', retrieval_fixture: $prefix}}),
+               (e)-[:WORKS_ON]->(p), (p)-[:REQUIRES_SKILL]->(skill), (p)-[:USES_TECHNOLOGY]->(tech),
+               (e)-[:HAS_SKILL {{proficiency: 'expert', years_experience: 3}}]->(related),
+               (related)-[:RELATED_TO]->(associated)
+        WITH e
+        UNWIND [{{suffix: 'valid', years: 0.5, category: 'Catalog'}},
+                {{suffix: 'bad-years', years: date({{year: 10000, month: 1, day: 1}}), category: 'Catalog'}},
+                {{suffix: 'bad-category', years: 1, category: date({{year: 10000, month: 1, day: 1}})}}] AS sample
+        CREATE (item:{label} {{{id_field}: $prefix + sample.suffix, name: sample.suffix,
+                              category: sample.category, retrieval_fixture: $prefix}}),
+               (e)-[:{relationship} {{years_experience: sample.years, proficiency: 'advanced'}}]->(item)
+    """)
+    result = read(session, prefix + "e")
+    assert result.lookup == LookupStatus.FOUND
+    expected = ["related", "valid"] if label == "Skill" else ["valid"]
+    items = getattr(result, collection)
+    assert [getattr(item, id_field) for item in items] == [prefix + suffix for suffix in expected]
+    assert items[-1].years_experience == 0.5
+    assert result.issues == (DataIssue(IssueCode.MALFORMED_PROPERTIES, 2),)
+
+
+@pytest.mark.neo4j_live
+@pytest.mark.neo4j_unconstrained
+def test_employee_experience_rejects_disconnected_duplicate_identity(unconstrained_graph, employee_experience):
+    session, prefix = unconstrained_graph
+    label, relationship, read, collection = employee_experience
+    id_field = ENTITY_ID_FIELDS[label]
+    _run(unconstrained_graph, f"""
+        CREATE (e:Employee {{employee_id: $prefix + 'e', first_name: 'Ada', last_name: 'Ng',
+                             job_title: 'Engineer', retrieval_fixture: $prefix}}),
+               (item:{label} {{{id_field}: $prefix + 'duplicate', name: 'Recorded', category: 'Catalog',
+                              retrieval_fixture: $prefix}}),
+               (:{label}:Extra {{{id_field}: $prefix + 'duplicate', retrieval_fixture: $prefix}}),
+               (e)-[:{relationship} {{proficiency: 'advanced', years_experience: 1}}]->(item)
+    """)
+    result = read(session, prefix + "e")
+    assert result.lookup == LookupStatus.FOUND and getattr(result, collection) == ()
+    assert result.issues == (DataIssue(IssueCode.AMBIGUOUS_IDENTITY, 1),)
 
 
 @pytest.mark.neo4j_live

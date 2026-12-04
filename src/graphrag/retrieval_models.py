@@ -150,6 +150,62 @@ class ProjectStaffingResult:
     truncated: bool = False
 
 
+@dataclass(frozen=True)
+class EmployeeProjectAssignment:
+    project: ProjectSummary
+    role: str
+    allocation_percentage: float
+    start_date: date
+    end_date: date
+    evidence: EdgeEvidence
+
+
+@dataclass(frozen=True)
+class EmployeeProjectsResult:
+    lookup: LookupStatus
+    employee: EmployeeSummary | None = None
+    assignments: tuple[EmployeeProjectAssignment, ...] = ()
+    issues: tuple[DataIssue, ...] = ()
+    truncated: bool = False
+
+
+@dataclass(frozen=True)
+class EmployeeSkill:
+    skill_id: str
+    name: str
+    category: str
+    proficiency: Proficiency
+    years_experience: float
+    evidence: EdgeEvidence
+
+
+@dataclass(frozen=True)
+class EmployeeSkillsResult:
+    lookup: LookupStatus
+    employee: EmployeeSummary | None = None
+    skills: tuple[EmployeeSkill, ...] = ()
+    issues: tuple[DataIssue, ...] = ()
+    truncated: bool = False
+
+
+@dataclass(frozen=True)
+class EmployeeTechnology:
+    technology_id: str
+    name: str
+    category: str
+    years_experience: float
+    evidence: EdgeEvidence
+
+
+@dataclass(frozen=True)
+class EmployeeTechnologiesResult:
+    lookup: LookupStatus
+    employee: EmployeeSummary | None = None
+    technologies: tuple[EmployeeTechnology, ...] = ()
+    issues: tuple[DataIssue, ...] = ()
+    truncated: bool = False
+
+
 class ChainTermination(StrEnum):
     REACHED_CEO = "reached_ceo"
     CEO_HAS_MANAGER = "ceo_has_manager"

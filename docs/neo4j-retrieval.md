@@ -6,12 +6,18 @@ The synchronous Python API serves the local portfolio application from a complet
 
 ```python
 from graphrag.graph_retriever import (
+    get_employee_projects,
+    get_employee_skills,
+    get_employee_technologies,
     get_management_chain,
     get_project_staffing,
     get_recorded_skill_coverage,
 )
 
 # Open the driver and its database-specific session in the calling application.
+projects = get_employee_projects(session, "EMP-000002")
+skills = get_employee_skills(session, "EMP-000002")
+technologies = get_employee_technologies(session, "EMP-000002")
 staffing = get_project_staffing(session, "PRJ-000001")
 chain = get_management_chain(session, "EMP-000002")
 coverage = get_recorded_skill_coverage(session, "PRJ-000001")
@@ -21,11 +27,16 @@ IDs are exact nonempty strings with a maximum length of 7,680 UTF-8 bytes. Looku
 
 | Operation | Evidence and result semantics |
 |---|---|
+| Employee projects | Outgoing `WORKS_ON` assignments with project name and status, role, allocation, and dates. Cancelled projects remain visible. Use project staffing for separately recorded management evidence. |
+| Employee skills | Outgoing `HAS_SKILL` evidence with skill name, category, recorded proficiency, and years of experience. Project requirements are available through recorded skill coverage. |
+| Employee technologies | Outgoing `HAS_EXPERIENCE_WITH` evidence with technology name, category, and recorded years of experience. Project usage and skill associations are separate graph facts. |
 | Project staffing | Incoming `OWNS`, `MANAGES`, and `WORKS_ON`. The manager can also have one assignment. Ownership and management are returned only when unambiguous. Invalid or ambiguous assignments are omitted and reported. Assignments from cancelled projects remain visible with the project status. |
 | Management chain | Outgoing `REPORTS_TO` hops in traversal order. The result carries the unambiguous prefix. Its termination reason distinguishes reaching the CEO, a CEO reporting to someone, a missing or ambiguous manager, a malformed manager, an ambiguous identity, a cycle, and the depth limit. |
 | Recorded skill coverage | Paired `REQUIRES_SKILL` and `HAS_SKILL` evidence for each required skill of a qualifying active employee. Proficiency order is beginner, intermediate, advanced, expert. The result represents recorded skill coverage. Suitability and staffing availability require other evidence. |
 
 Staffing and skill coverage return issue summaries ordered by issue code. Counts reflect detected issue occurrences in the assessed records or groups. A duplicate edge group is reported as ambiguous evidence without choosing one of its properties. Endpoints with unexpected labels, invalid IDs, or non-unique business identities cannot support a returned fact. Distinct stored nodes never contribute combined evidence under a shared business ID.
+
+The three employee operations use the same issue summaries and validate all related endpoint groups. They retain every valid item in memory and sort by target business ID before applying the 100-item response cap. At high relationship counts, retaining those items can increase memory use, and validating and sorting them can increase latency. `truncated` indicates additional valid items. A found employee with no edges of the requested type returns an empty tuple with no issues. Recorded years of experience are finite, nonnegative floats, including zero and fractional years.
 
 ### Resolve an exact business ID or full name
 

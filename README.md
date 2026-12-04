@@ -4,7 +4,7 @@ This project builds a Neo4j-backed knowledge graph as the foundation for graph-b
 
 ## Project status
 
-**Implemented features** include application configuration, local Neo4j connectivity, seeded generation of the initial synthetic dataset (Dataset 1), graph validation, identity constraints, batched ingestion, and Python graph retrieval for project staffing, management chains, and recorded skill coverage. The retrieval API also resolves employees and projects by exact ID or normalized full name and provides partial-name suggestions for explicit user selection.
+**Implemented features** include application configuration, local Neo4j connectivity, seeded generation of the initial synthetic dataset (Dataset 1), graph validation, identity constraints, and batched ingestion. Python graph retrieval covers project staffing, management chains, recorded skill coverage, employee project assignments, employee skills, and employee technology experience. The retrieval API also resolves employees and projects by exact ID or normalized full name and provides partial-name suggestions for explicit user selection.
 
 **Planned work** includes document ingestion with stable source references, OpenAI-based entity and relationship extraction, question answering, source-grounded answers, graph-path visualization, evaluation, and an incremental synthetic dataset.
 

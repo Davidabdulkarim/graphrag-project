@@ -78,6 +78,118 @@ def test_database_failure_omits_raw_driver_exception():
     session.close.assert_not_called()
 
 
+@pytest.mark.parametrize("identifier", [None, 42, "", "\ud800", "\u00e9" * 3841])
+def test_employee_projects_rejects_invalid_id_before_read(identifier):
+    session = Mock()
+    with pytest.raises(ValueError):
+        retrieval.get_employee_projects(session, identifier)
+    session.execute_read.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("records", "status"),
+    [
+        ([], LookupStatus.NOT_FOUND),
+        ([{"node": _employee("e")}] * 2, LookupStatus.AMBIGUOUS_ANCHOR),
+        ([{"node": _employee("e", labels=["Employee", "Extra"])}], LookupStatus.MALFORMED_ANCHOR),
+        ([{"node": {**_employee("e"), "job_title": None}}], LookupStatus.MALFORMED_ANCHOR),
+    ],
+)
+def test_employee_projects_short_circuits_anchor_failures(records, status):
+    identifier = " \u00e9 ' "
+    session, tx = _session({retrieval._EMPLOYEE_ANCHOR: records})
+    assert retrieval.get_employee_projects(session, identifier) == retrieval.EmployeeProjectsResult(status)
+    assert session.execute_read.call_args.args[0].timeout == 5.0
+    tx.run.assert_called_once_with(retrieval._EMPLOYEE_ANCHOR, id=identifier)
+    session.close.assert_not_called()
+
+
+def test_employee_projects_sanitizes_failure_after_anchor():
+    session, tx = _session({})
+    tx.run.side_effect = [iter([{"node": _employee("e")}]), ServiceUnavailable("private server value")]
+    with pytest.raises(retrieval.RetrievalError, match=r"^Employee projects retrieval failed \(database\)$") as raised:
+        retrieval.get_employee_projects(session, "e")
+    assert raised.value.__context__ is None
+    assert tx.run.call_count == 2
+    session.close.assert_not_called()
+
+
+@pytest.mark.parametrize("valid_count", [100, 101])
+def test_employee_projects_assesses_groups_before_capping(valid_count):
+    def row(identifier, **properties):
+        return {
+            **_assignment("unused"),
+            "endpoint": {
+                "id": identifier, "labels": ["Project"], "matches": 1,
+                "name": "Payroll", "status": "cancelled",
+            },
+            **properties,
+        }
+
+    session, tx = _session({
+        retrieval._EMPLOYEE_ANCHOR: [{"node": _employee("e")}],
+        retrieval._EMPLOYEE_PROJECTS: [
+            row(f"p{index:03}") for index in reversed(range(valid_count))
+        ] + [
+            row("zz-duplicate", edge_count=2, allocation=None),
+            row("zz-allocation", allocation=float("nan")),
+            row("zz-date", start_date="2027-01-01"),
+        ],
+    })
+    result = retrieval.get_employee_projects(session, "e")
+    tx.run.assert_called_with(retrieval._EMPLOYEE_PROJECTS, token="token-e")
+    assert session.execute_read.call_args.args[0](tx) == result
+    assert result.lookup == LookupStatus.FOUND
+    assert [item.project.project_id for item in result.assignments] == [f"p{i:03}" for i in range(100)]
+    assert result.assignments[0].project.status == "cancelled"
+    assert result.assignments[0].evidence == retrieval._edge("Employee", "e", "WORKS_ON", "Project", "p000")
+    assert result.truncated == (valid_count == 101)
+    assert [(issue.code, issue.count) for issue in result.issues] == [
+        (IssueCode.DUPLICATE_EDGE, 1), (IssueCode.MALFORMED_PROPERTIES, 2),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("read", "query", "label", "collection", "id_field", "kind"),
+    [
+        (retrieval.get_employee_skills, retrieval._EMPLOYEE_SKILLS,
+         "Skill", "skills", "skill_id", "HAS_SKILL"),
+        (retrieval.get_employee_technologies, retrieval._EMPLOYEE_TECHNOLOGIES,
+         "Technology", "technologies", "technology_id", "HAS_EXPERIENCE_WITH"),
+    ],
+    ids=["employee_skills", "employee_technologies"],
+)
+@pytest.mark.parametrize("valid_count", [100, 101])
+def test_employee_experience_validates_and_caps(read, query, label, collection, id_field, kind, valid_count):
+    def row(identifier, years, *, category="Engineering", edge_count=1):
+        return {
+            "endpoint": {"id": identifier, "labels": [label], "matches": 1, "name": "Example", "category": category},
+            "edge_count": edge_count, "years_experience": years, "proficiency": "advanced",
+        }
+
+    invalid_years = [None, -1, "2", True, float("inf"), float("nan")]
+    invalid = [row(f"zz-bad-years-{i}", years) for i, years in enumerate(invalid_years)]
+    invalid.extend([row("zz-missing-category", 2, category=None), row("zz-duplicate", None, edge_count=2)])
+    if label == "Skill":
+        invalid.append({**row("zz-bad-proficiency", 3), "proficiency": "unknown"})
+    session, _ = _session({
+        retrieval._EMPLOYEE_ANCHOR: [{"node": _employee("e")}],
+        query: [row(f"{i:03}", i / 2 if i else 0) for i in reversed(range(valid_count))] + invalid,
+    })
+    result = read(session, "e")
+    items = getattr(result, collection)
+    assert result.lookup == LookupStatus.FOUND
+    assert [getattr(item, id_field) for item in items] == [f"{i:03}" for i in range(100)]
+    assert [(type(item.years_experience), item.years_experience) for item in items[:2]] == [(float, 0.0), (float, 0.5)]
+    if label == "Skill":
+        assert items[0].proficiency is retrieval.Proficiency.ADVANCED
+    assert items[0].evidence == retrieval._edge("Employee", "e", kind, label, "000")
+    assert result.truncated == (valid_count == 101)
+    assert [(issue.code, issue.count) for issue in result.issues] == [
+        (IssueCode.DUPLICATE_EDGE, 1), (IssueCode.MALFORMED_PROPERTIES, len(invalid) - 1),
+    ]
+
+
 def test_staffing_assesses_before_truncating_and_is_safe_to_retry():
     manager = _employee("z-manager")
     bad = _assignment("zz-invalid", matches=2)
