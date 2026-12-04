@@ -1,0 +1,6 @@
+**
+!pyproject.toml
+!synthetic_data.yml
+!src/graphrag/**/*.py
+!tests/integration/**/*.py
+!scripts/run_neo4j_integration.py

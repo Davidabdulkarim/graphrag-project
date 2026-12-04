@@ -73,7 +73,7 @@ python -m pip install -e ".[dev]"
 python -m pytest
 ```
 
-See [integration testing in the ingestion guide](docs/neo4j-ingestion.md#testing) for the opt-in Neo4j tests.
+With a local Docker daemon and Docker Compose v2, run `python scripts/run_neo4j_integration.py` for constrained live tests and repeat with `--mode unconstrained` for the unconstrained retrieval cases. See the [integration testing guide](docs/neo4j-ingestion.md#testing) for focused runs, profiling, and manual setup.
 
 ## Documentation
 

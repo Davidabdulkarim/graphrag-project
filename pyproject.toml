@@ -25,3 +25,10 @@ dev = ["pytest>=8.0,<9"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+markers = [
+    "neo4j_live: requires a live isolated Neo4j instance",
+    "neo4j_offline: exercises the integration harness without a live Neo4j instance",
+    "neo4j_unconstrained: requires a fresh Neo4j instance with no constraints",
+]

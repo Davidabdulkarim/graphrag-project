@@ -138,6 +138,7 @@ def cleanup_dataset():
     )
 
 
+@pytest.mark.neo4j_offline
 def test_imported_fixture_collision_does_not_arm_cleanup(cleanup_dataset):
     calls = []
 
@@ -152,6 +153,7 @@ def test_imported_fixture_collision_does_not_arm_cleanup(cleanup_dataset):
     assert calls == [["d"], ["s"]]
 
 
+@pytest.mark.neo4j_offline
 def test_imported_fixture_cleans_partially_imported_nodes(cleanup_dataset):
     stored = {"unrelated"}
 
@@ -171,6 +173,7 @@ def test_imported_fixture_cleans_partially_imported_nodes(cleanup_dataset):
 
 
 @pytest.mark.parametrize("body_fails", [False, True])
+@pytest.mark.neo4j_offline
 def test_imported_fixture_continues_after_cleanup_errors(cleanup_dataset, body_fails):
     calls = []
 
@@ -257,6 +260,7 @@ def profile_retrieval(request, monkeypatch):
 
 
 @pytest.mark.parametrize("valid_count", [100, 101])
+@pytest.mark.neo4j_live
 def test_staffing_returns_evidence_and_checks_edges_beyond_the_cutoff(constrained_graph, valid_count):
     _run(constrained_graph, """
         CREATE (p:Project {project_id: $prefix + 'p', name: 'Payroll', status: 'cancelled',
@@ -288,6 +292,7 @@ def test_staffing_returns_evidence_and_checks_edges_beyond_the_cutoff(constraine
     assert "private@example.invalid" not in repr(result)
 
 
+@pytest.mark.neo4j_live
 def test_staffing_reports_out_of_range_dates_and_rejects_strings(constrained_graph):
     _run(constrained_graph, """
         CREATE (p:Project {project_id: $prefix + 'p', name: 'Payroll', status: 'active', retrieval_fixture: $prefix})
@@ -304,6 +309,7 @@ def test_staffing_reports_out_of_range_dates_and_rejects_strings(constrained_gra
     assert next(issue.count for issue in result.issues if issue.code == IssueCode.MALFORMED_PROPERTIES) == 2
 
 
+@pytest.mark.neo4j_live
 def test_staffing_preserves_valid_assignments_with_unhydratable_properties(constrained_graph):
     _run(constrained_graph, """
         CREATE (p:Project {project_id: $prefix + 'p', name: 'Payroll', status: 'active', retrieval_fixture: $prefix})
@@ -339,6 +345,7 @@ def test_staffing_preserves_valid_assignments_with_unhydratable_properties(const
 
 
 @pytest.mark.parametrize("field", ["name", "status"])
+@pytest.mark.neo4j_live
 def test_project_anchor_rejects_unhydratable_properties(constrained_graph, field):
     _run(constrained_graph, f"""
         CREATE (p:Project {{project_id: $prefix + 'p', name: 'Payroll', status: 'active', retrieval_fixture: $prefix}})
@@ -349,6 +356,8 @@ def test_project_anchor_rejects_unhydratable_properties(constrained_graph, field
     assert get_recorded_skill_coverage(session, prefix + "p").lookup == LookupStatus.MALFORMED_ANCHOR
 
 
+@pytest.mark.neo4j_live
+@pytest.mark.neo4j_unconstrained
 def test_staffing_rejects_ambiguous_stored_identifiers(unconstrained_graph):
     _run(unconstrained_graph, """
         CREATE (:Project {project_id: $prefix + 'ambiguous', retrieval_fixture: $prefix}),
@@ -368,6 +377,7 @@ def test_staffing_rejects_ambiguous_stored_identifiers(unconstrained_graph):
 
 
 @pytest.mark.parametrize("depth", [0, 2, 16, 17])
+@pytest.mark.neo4j_live
 def test_reporting_chain_preserves_direction_and_checks_depth(constrained_graph, depth):
     _run(constrained_graph, """
         UNWIND range(0, $depth) AS i
@@ -405,6 +415,7 @@ def test_reporting_chain_preserves_direction_and_checks_depth(constrained_graph,
         ("Employee", "SET a.job_title = 'CEO' CREATE (a)-[:REPORTS_TO]->(b)", ChainTermination.CEO_HAS_MANAGER),
     ],
 )
+@pytest.mark.neo4j_live
 def test_reporting_chain_rejects_corruption(constrained_graph, extra_label, edge_setup, expected):
     _run(constrained_graph, f"""
         CREATE (a:Employee {{employee_id: $prefix + 'a', first_name: 'Ada', last_name: 'Ng',
@@ -420,6 +431,7 @@ def test_reporting_chain_rejects_corruption(constrained_graph, extra_label, edge
     assert result.termination == expected and not result.hops
 
 
+@pytest.mark.neo4j_live
 def test_reporting_chain_preserves_prefix_with_unhydratable_properties(constrained_graph):
     _run(constrained_graph, """
         WITH date({year: 10000, month: 1, day: 1}) AS bad
@@ -455,6 +467,8 @@ def test_reporting_chain_preserves_prefix_with_unhydratable_properties(constrain
     assert result.termination == ChainTermination.AMBIGUOUS_MANAGER and not result.hops
 
 
+@pytest.mark.neo4j_live
+@pytest.mark.neo4j_unconstrained
 def test_reporting_chain_rejects_manager_with_disconnected_identity_duplicate(unconstrained_graph):
     _run(unconstrained_graph, """
         CREATE (e:Employee {employee_id: $prefix + 'e', first_name: 'Ada', last_name: 'Ng',
@@ -470,6 +484,7 @@ def test_reporting_chain_rejects_manager_with_disconnected_identity_duplicate(un
 
 
 @pytest.mark.parametrize("valid_count", [100, 101, 1000])
+@pytest.mark.neo4j_live
 def test_coverage_assesses_full_scope_before_sorting_and_capping(constrained_graph, valid_count):
     _run(constrained_graph, """
         CREATE (p:Project {project_id: $prefix + 'p', name: 'Payroll', status: 'planned',
@@ -521,6 +536,7 @@ def test_coverage_assesses_full_scope_before_sorting_and_capping(constrained_gra
 
 
 @pytest.mark.parametrize("count", [0, 50, 51])
+@pytest.mark.neo4j_live
 def test_skill_requirement_edge_boundaries(constrained_graph, count):
     _run(constrained_graph, """
         CREATE (p:Project {project_id: $prefix + 'p', name: 'Payroll', status: 'planned',
@@ -542,6 +558,7 @@ def test_skill_requirement_edge_boundaries(constrained_graph, count):
     assert not result.candidates and not result.truncated
 
 
+@pytest.mark.neo4j_live
 def test_coverage_inspects_requirements_before_endpoint_or_level_filtering(constrained_graph):
     _run(constrained_graph, """
         CREATE (p:Project {project_id: $prefix + 'p', name: 'Payroll', status: 'planned',
@@ -562,6 +579,7 @@ def test_coverage_inspects_requirements_before_endpoint_or_level_filtering(const
 
 
 @pytest.mark.parametrize("target", ["skill", "relationship"])
+@pytest.mark.neo4j_live
 def test_coverage_reports_unhydratable_requirements(constrained_graph, target):
     _run(constrained_graph, """
         WITH date({year: 10000, month: 1, day: 1}) AS bad
@@ -578,6 +596,7 @@ def test_coverage_reports_unhydratable_requirements(constrained_graph, target):
     assert {issue.code: issue.count for issue in result.issues} == {IssueCode.MALFORMED_PROPERTIES: 1}
 
 
+@pytest.mark.neo4j_live
 def test_coverage_preserves_valid_candidates_with_unhydratable_properties(constrained_graph):
     _run(constrained_graph, """
         CREATE (p:Project {project_id: $prefix + 'p', name: 'Payroll', status: 'active', retrieval_fixture: $prefix}),
@@ -615,6 +634,8 @@ def test_coverage_preserves_valid_candidates_with_unhydratable_properties(constr
     assert proficiencies[prefix + "duplicate"] is None
 
 
+@pytest.mark.neo4j_live
+@pytest.mark.neo4j_unconstrained
 def test_coverage_never_combines_distinct_employees_with_the_same_id(unconstrained_graph):
     _run(unconstrained_graph, """
         CREATE (p:Project {project_id: $prefix + 'p', name: 'Payroll', status: 'planned',
@@ -641,6 +662,8 @@ def test_coverage_never_combines_distinct_employees_with_the_same_id(unconstrain
     assert {issue.code for issue in result.issues} == {IssueCode.AMBIGUOUS_IDENTITY}
 
 
+@pytest.mark.neo4j_live
+@pytest.mark.neo4j_unconstrained
 def test_coverage_never_uses_evidence_at_a_duplicate_skill_node(unconstrained_graph):
     _run(unconstrained_graph, """
         CREATE (p:Project {project_id: $prefix + 'p', name: 'Payroll', status: 'planned',
@@ -742,6 +765,7 @@ def completed_dataset(constrained_graph):
         yield session, prefix, dataset
 
 
+@pytest.mark.neo4j_live
 def test_retrieval_against_completed_dataset(completed_dataset):
     session, prefix, dataset = completed_dataset
     project = next(entity for entity in dataset.entities if entity.entity_type == "Project")
@@ -765,6 +789,7 @@ def test_retrieval_against_completed_dataset(completed_dataset):
     _assert_dataset_skill_coverage(coverage, dataset, project.project_id, assigned_ids)
 
 
+@pytest.mark.neo4j_live
 def test_entity_resolution_exact_id_preserves_spelling_and_label_scope(constrained_graph):
     session, prefix = constrained_graph
     suffix = " \u00c9-1  "
@@ -793,6 +818,7 @@ def test_entity_resolution_exact_id_preserves_spelling_and_label_scope(constrain
         assert result.candidates == result.issues == ()
 
 
+@pytest.mark.neo4j_live
 def test_entity_resolution_exact_id_rejects_malformed_anchors(constrained_graph):
     session, prefix = constrained_graph
     _run(constrained_graph, """
@@ -814,6 +840,8 @@ def test_entity_resolution_exact_id_rejects_malformed_anchors(constrained_graph)
         assert result.issues == (DataIssue(issue, 1),)
 
 
+@pytest.mark.neo4j_live
+@pytest.mark.neo4j_unconstrained
 def test_entity_resolution_exact_id_rejects_duplicate_even_with_extra_label(unconstrained_graph):
     session, prefix = unconstrained_graph
     _run(unconstrained_graph, """
@@ -829,6 +857,7 @@ def test_entity_resolution_exact_id_rejects_duplicate_even_with_extra_label(unco
     assert result.issues == (DataIssue(IssueCode.AMBIGUOUS_IDENTITY, 1),)
 
 
+@pytest.mark.neo4j_live
 def test_entity_resolution_exact_id_handoff_against_completed_dataset(completed_dataset):
     session, prefix, dataset = completed_dataset
     project = next(entity for entity in dataset.entities if entity.entity_type == "Project")
@@ -846,6 +875,7 @@ def test_entity_resolution_exact_id_handoff_against_completed_dataset(completed_
     assert chain.employee == resolved_employee.candidates[0].summary
 
 
+@pytest.mark.neo4j_live
 def test_entity_resolution_names_normalize_unicode_and_keep_label_scope(constrained_graph):
     session, prefix = constrained_graph
     name = prefix + " Jos\u00e9 Ng"
@@ -870,6 +900,7 @@ def test_entity_resolution_names_normalize_unicode_and_keep_label_scope(constrai
         assert not hasattr(resolved.candidates[0].summary, "budget")
 
 
+@pytest.mark.neo4j_live
 def test_entity_resolution_names_handle_ambiguity_order_and_malformed_matches(constrained_graph):
     session, prefix = constrained_graph
     name = prefix + " Horizon"
@@ -903,6 +934,7 @@ def test_entity_resolution_names_handle_ambiguity_order_and_malformed_matches(co
     assert all(item.match_basis == EntityMatchBasis.TOKEN_PREFIX for item in partial_token.candidates)
 
 
+@pytest.mark.neo4j_live
 def test_entity_resolution_employee_scan_bounds_each_property_before_hydration(constrained_graph):
     session, prefix = constrained_graph
     boundary = "\U0001f600" * 1024
@@ -938,6 +970,7 @@ def test_entity_resolution_employee_scan_bounds_each_property_before_hydration(c
 
 
 @pytest.mark.parametrize("name_kind", ["padded", "late-token"])
+@pytest.mark.neo4j_live
 def test_entity_resolution_project_scan_bounds_names_and_status_before_hydration(constrained_graph, name_kind):
     session, prefix = constrained_graph
     boundary = "\U0001f600" * 1024
@@ -974,6 +1007,8 @@ def test_entity_resolution_project_scan_bounds_names_and_status_before_hydration
     assert exact.candidates[0].display_name == oversized
 
 
+@pytest.mark.neo4j_live
+@pytest.mark.neo4j_unconstrained
 def test_entity_resolution_name_scan_preserves_valid_utf8_ids(unconstrained_graph):
     session, prefix = unconstrained_graph
     boundary = prefix + "\u00e9" * ((7680 - len(prefix)) // 2) + "x" * ((7680 - len(prefix)) % 2)
@@ -997,6 +1032,7 @@ def test_entity_resolution_name_scan_preserves_valid_utf8_ids(unconstrained_grap
 
 
 @pytest.mark.parametrize("count", [10, 11])
+@pytest.mark.neo4j_live
 def test_entity_resolution_names_cap_only_usable_candidates(constrained_graph, count):
     session, prefix = constrained_graph
     name = prefix + " Horizon"
@@ -1021,6 +1057,7 @@ def test_entity_resolution_names_cap_only_usable_candidates(constrained_graph, c
 
 
 @pytest.mark.parametrize("count", [1000, 1001])
+@pytest.mark.neo4j_live
 def test_entity_resolution_names_bound_entire_label_and_leave_exact_id_available(constrained_graph, count):
     session, prefix = constrained_graph
     if session.run("MATCH (node:Project) RETURN count(node) AS count").single()["count"] != 0:
@@ -1052,6 +1089,8 @@ def test_entity_resolution_names_bound_entire_label_and_leave_exact_id_available
     assert not resolved.truncated and not suggested.truncated
 
 
+@pytest.mark.neo4j_live
+@pytest.mark.neo4j_unconstrained
 def test_entity_resolution_names_reject_duplicates_outside_the_name_match(unconstrained_graph):
     session, prefix = unconstrained_graph
     _run(unconstrained_graph, """
@@ -1081,6 +1120,7 @@ def test_entity_resolution_names_reject_duplicates_outside_the_name_match(uncons
     assert resolved.issues == suggested.issues == (DataIssue(IssueCode.AMBIGUOUS_IDENTITY, 4),)
 
 
+@pytest.mark.neo4j_live
 def test_entity_resolution_full_name_handoff_against_completed_dataset(completed_dataset):
     session, prefix, dataset = completed_dataset
     project = next(entity for entity in dataset.entities if entity.entity_type == "Project")
@@ -1104,6 +1144,7 @@ def test_entity_resolution_full_name_handoff_against_completed_dataset(completed
     assert chain.employee == resolved_employee.candidates[0].summary
 
 
+@pytest.mark.neo4j_live
 def test_managed_read_timeout_reaches_server(constrained_graph, monkeypatch):
     uri, user, password, database = (os.environ[f"GRAPHRAG_TEST_NEO4J_{name}"] for name in _TEST_SETTINGS)
     monkeypatch.setattr(retrieval, "_TRANSACTION_TIMEOUT", 0.1)

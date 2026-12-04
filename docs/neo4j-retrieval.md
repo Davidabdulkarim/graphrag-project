@@ -91,13 +91,27 @@ Cypher projects stored properties as their expected type or `null` before Bolt h
 
 Run the repository test suite with `python -m pytest`. Offline harness tests can run without opt-in. Live Neo4j tests require explicit opt-in and the [ingestion guide's test-only connection settings](neo4j-ingestion.md#testing). Use the pinned `neo4j:5.26.34-community` image for reproducible verification.
 
-Run `python -m pytest tests/integration/test_graph_retriever_neo4j.py` against the constrained fixture. For the duplicate-node regressions, repeat against a separate fresh disposable instance with `GRAPHRAG_TEST_RETRIEVAL_UNCONSTRAINED=1`. The unconstrained run verifies that no constraints exist and never drops a constraint. Run the tests serially on each database. The name-search row-limit cases require an empty Project label before seeding because they assess the entire label. Use `-k entity_resolution` to focus the live run on exact-ID and name retrieval.
+Use the runner for serial retrieval verification against a fresh database in each mode. The unconstrained fixture verifies that no constraints exist. Add `-k entity_resolution` to focus the run on exact-ID and name retrieval.
+
+```text
+python scripts/run_neo4j_integration.py --retrieval
+python scripts/run_neo4j_integration.py --mode unconstrained
+```
+
+For manual runs against a dedicated external instance, use `python -m pytest tests/integration/test_graph_retriever_neo4j.py` with the test-only settings above. Set `GRAPHRAG_TEST_RETRIEVAL_UNCONSTRAINED=1` for the unconstrained pass on a separate fresh instance. The name-search row-limit cases require an empty Project label before seeding because they assess the entire label.
 
 Before entity resolution was added, Python drivers 5.26.0 and 6.4.1 each reported 35 passed and 4 mode-specific skips in the constrained run on Neo4j Community 5.26.34, and 8 passed and 31 mode-specific skips in the unconstrained run. The matrix covered the completed Dataset 1 import, server-side timeout, duplicate identities, and malformed scalar and nested properties.
 
 With the original queries, malformed scalar assignment and requirement properties raised `RetrievalError`. The 6.4.1 driver used for the comparison left failed hydration markers inside the manager and candidate projections, where the existing Python validators could reject them. The updated queries return `null` in those positions, which the live tests also verify directly.
 
-Set `GRAPHRAG_TEST_RETRIEVAL_PROFILE=1` and run pytest with `-s` to print statement counts, rows, elapsed time, and Neo4j plan operators. Profile only against disposable fixtures. Use `python -m pytest -s tests/integration/test_graph_retriever_neo4j.py -k entity_resolution` in both fixture modes to inspect exact-ID and bounded name-scan queries. The live projection tests inspect returned values and flags before Python matching. Profile output measures rows and query shape. The byte bounds above are calculated from the projection.
+Use `--profile` to print statement counts, rows, elapsed time, and Neo4j plan operators. For manual profiling against a disposable instance, set `GRAPHRAG_TEST_RETRIEVAL_PROFILE=1` and run pytest with `-s`.
+
+```text
+python scripts/run_neo4j_integration.py --profile -k entity_resolution
+python scripts/run_neo4j_integration.py --mode unconstrained --profile -k entity_resolution
+```
+
+The live projection tests inspect returned values and flags before Python matching. Profile output measures rows and query shape. The byte bounds above are calculated from the projection.
 
 With the bounded name projections on Neo4j Community 5.26.34 and Python driver 6.4.1, the full live retrieval suite reported 48 passed and 7 skipped in constrained mode and 11 passed and 44 skipped in unconstrained mode. Profiling showed one statement per name operation, a label scan with a limit for both name queries, and unique index seeks for constrained exact-ID lookups. The 1,000-row and 1,001-row fixtures returned their respective row counts on each name operation.
 
