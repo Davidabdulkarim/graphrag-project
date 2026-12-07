@@ -6,11 +6,11 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "graphrag-project"
 version = "0.1.0"
-description = "A graph-first GraphRAG application using Neo4j and OpenAI"
+description = "A graph-first GraphRAG application using Neo4j, Gemini, and OpenAI"
 requires-python = ">=3.11"
 dependencies = [
     "neo4j>=5.26,<7",
-    "openai>=1.60,<3",
+    "pydantic>=2.12.5,<3",
     "pydantic-settings>=2.7,<3",
     "python-dotenv>=1.0,<2",
     "PyYAML>=6.0,<7",
@@ -22,6 +22,8 @@ graphrag = "graphrag.cli:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0,<9"]
+gemini = ["google-genai[httpx]==3.7.0"]
+openai = ["openai==2.30.0"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

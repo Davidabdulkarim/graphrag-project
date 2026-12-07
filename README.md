@@ -8,7 +8,7 @@ This project builds a Neo4j-backed knowledge graph as the foundation for graph-b
 
 **Planned work** includes document ingestion with stable source references, OpenAI-based entity and relationship extraction, question answering, source-grounded answers, graph-path visualization, evaluation, and an incremental synthetic dataset.
 
-The ingestion stack uses Python 3.11+, Pydantic, PyYAML, Faker, Neo4j Community 5.26 LTS, the Neo4j Python driver, and Cypher. Docker Compose provides the local database. The OpenAI SDK is declared as a dependency for planned work. The synthetic import requires no OpenAI API key.
+The ingestion stack uses Python 3.11+, Pydantic, PyYAML, Faker, Neo4j Community 5.26 LTS, the Neo4j Python driver, and Cypher. Docker Compose provides the local database. The Gemini and OpenAI SDKs are optional extras. Synthetic import requires only the base installation.
 
 ## Quickstart
 
@@ -69,9 +69,36 @@ Import creates and verifies the identity constraints automatically. To run that 
 ## Testing
 
 ```text
-python -m pip install -e ".[dev]"
-python -m pytest
+python -m pip install -e ".[dev,gemini,openai]"
+python -m pytest -m "not neo4j_live"
 ```
+
+The provider extras install both pinned SDKs so the offline suite can exercise their HTTP transports with fake keys and mocked responses.
+
+For code review, use the workspace virtual environment for installation and verification. On Windows with PowerShell, run these commands from the repository root. On macOS or Linux, use `./.venv/bin/python` in place of the Windows path.
+
+```powershell
+& .\.venv\Scripts\python.exe -m pip install -e ".[dev,gemini,openai]"
+& .\.venv\Scripts\python.exe -c "from importlib.metadata import version; import sys; sys.exit(None if version('google-genai') == '3.7.0' and version('openai') == '2.30.0' else 'Provider SDK versions do not match the pins')"
+if ($LASTEXITCODE -ne 0) { throw "Install the pinned provider extras before running adapter tests." }
+& .\.venv\Scripts\python.exe -m pip check
+& .\.venv\Scripts\python.exe -m pytest -q -rs tests/test_llm_adapters.py
+& .\.venv\Scripts\python.exe -m pytest -q -m "not neo4j_live"
+```
+
+Provider verification requires a passing version check and zero skips in the adapter test module.
+
+Use `graphrag.llm.open_provider()` to construct either model provider. Adapter constructors are internal.
+
+Live Gemini use requires `live=True` and `confirm_gemini_free_tier=True` when opening the provider. Before confirming, match the effective API key to its project in Google AI Studio and verify that the project has no linked Cloud Billing account. A process environment key takes precedence over a dotenv key. Confirmation records your assertion for this invocation. The application cannot verify the project's billing status, and a billed project can incur charges. OpenAI requires `live=True` and `allow_paid=True`.
+
+If the OpenAI SDK has yet to be imported, clear `OPENAI_LOG=debug` or `OPENAI_LOG=info` before opening the provider. These SDK settings configure logging for the whole application on first import. Configure application logging directly.
+
+`Exchange.step(timeout=...)` takes seconds and caps each HTTP timeout at 15 seconds. Gemini converts the value to whole milliseconds, with a 1 ms minimum. The limit applies separately to connection setup, pool acquisition, and waits for each read or write. The full request can take longer while the connection makes progress.
+
+Use the shared schema subset when declaring provider tools. Tool names have at most 64 characters, start with an ASCII letter or underscore, and may also contain ASCII digits and dashes after the first character. Start each schema with an inline object. Each object, including objects inside arrays, needs a `properties` mapping, a `required` list containing every property name, and `additionalProperties: false`. Arrays use a single item schema. The root object counts as the first of at most ten object or array levels. Scalar fields use string, boolean, integer, or number types and may declare an enum. Schema nodes may include descriptions. A parameterless tool uses empty `properties` and `required`. The exchange checks these declarations before sending a model request.
+
+Each tool schema may contain up to 1,000 enum values in total. A string enum with more than 250 values may contain up to 15,000 characters across its values. Tool declarations must be valid UTF-8 JSON.
 
 With a local Docker daemon and Docker Compose v2, run `python scripts/run_neo4j_integration.py` for constrained live tests and repeat with `--mode unconstrained` for the unconstrained retrieval cases. See the [integration testing guide](docs/neo4j-ingestion.md#testing) for focused runs, profiling, and manual setup.
 
