@@ -155,8 +155,17 @@ class ProjectAssignment:
     evidence: EdgeEvidence
 
 
+class _RejectedCollectionSnapshot:
+    """Own the collection metadata even when a caller supplies a mutable set."""
+
+    rejected_collections: frozenset[str]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "rejected_collections", frozenset(self.rejected_collections))
+
+
 @dataclass(frozen=True)
-class ProjectStaffingResult:
+class ProjectStaffingResult(_RejectedCollectionSnapshot):
     lookup: LookupStatus
     project: ProjectSummary | None = None
     owner: ProjectOwnership | None = None
@@ -164,6 +173,7 @@ class ProjectStaffingResult:
     assignments: tuple[ProjectAssignment, ...] = ()
     issues: tuple[DataIssue, ...] = ()
     truncated: bool = False
+    rejected_collections: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -177,12 +187,13 @@ class EmployeeProjectAssignment:
 
 
 @dataclass(frozen=True)
-class EmployeeProjectsResult:
+class EmployeeProjectsResult(_RejectedCollectionSnapshot):
     lookup: LookupStatus
     employee: EmployeeSummary | None = None
     assignments: tuple[EmployeeProjectAssignment, ...] = ()
     issues: tuple[DataIssue, ...] = ()
     truncated: bool = False
+    rejected_collections: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -196,12 +207,13 @@ class EmployeeSkill:
 
 
 @dataclass(frozen=True)
-class EmployeeSkillsResult:
+class EmployeeSkillsResult(_RejectedCollectionSnapshot):
     lookup: LookupStatus
     employee: EmployeeSummary | None = None
     skills: tuple[EmployeeSkill, ...] = ()
     issues: tuple[DataIssue, ...] = ()
     truncated: bool = False
+    rejected_collections: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -214,12 +226,13 @@ class EmployeeTechnology:
 
 
 @dataclass(frozen=True)
-class EmployeeTechnologiesResult:
+class EmployeeTechnologiesResult(_RejectedCollectionSnapshot):
     lookup: LookupStatus
     employee: EmployeeSummary | None = None
     technologies: tuple[EmployeeTechnology, ...] = ()
     issues: tuple[DataIssue, ...] = ()
     truncated: bool = False
+    rejected_collections: frozenset[str] = frozenset()
 
 
 class ChainTermination(StrEnum):
@@ -240,11 +253,12 @@ class ManagementHop:
 
 
 @dataclass(frozen=True)
-class ManagementChainResult:
+class ManagementChainResult(_RejectedCollectionSnapshot):
     lookup: LookupStatus
     employee: EmployeeSummary | None = None
     hops: tuple[ManagementHop, ...] = ()
     termination: ChainTermination | None = None
+    rejected_collections: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -254,12 +268,13 @@ class DirectReport:
 
 
 @dataclass(frozen=True)
-class DirectReportsResult:
+class DirectReportsResult(_RejectedCollectionSnapshot):
     lookup: LookupStatus
     manager: EmployeeSummary | None = None
     reports: tuple[DirectReport, ...] = ()
     issues: tuple[DataIssue, ...] = ()
     truncated: bool = False
+    rejected_collections: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -275,12 +290,13 @@ class EmployeeBaseOffice:
 
 
 @dataclass(frozen=True)
-class EmployeeOrganizationResult:
+class EmployeeOrganizationResult(_RejectedCollectionSnapshot):
     lookup: LookupStatus
     employee: EmployeeSummary | None = None
     department: EmployeeDepartment | None = None
     office: EmployeeBaseOffice | None = None
     issues: tuple[DataIssue, ...] = ()
+    rejected_collections: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -308,7 +324,7 @@ class DepartmentProject:
 
 
 @dataclass(frozen=True)
-class DepartmentOrganizationResult:
+class DepartmentOrganizationResult(_RejectedCollectionSnapshot):
     lookup: LookupStatus
     department: DepartmentSummary | None = None
     leader: DepartmentLeader | None = None
@@ -319,6 +335,7 @@ class DepartmentOrganizationResult:
     members_truncated: bool = False
     offices_truncated: bool = False
     projects_truncated: bool = False
+    rejected_collections: frozenset[str] = frozenset()
 
 
 class CoverageAssessment(StrEnum):
@@ -342,7 +359,7 @@ class ProjectDependency:
 
 
 @dataclass(frozen=True)
-class ProjectDependenciesResult:
+class ProjectDependenciesResult(_RejectedCollectionSnapshot):
     lookup: LookupStatus
     project: ProjectSummary | None = None
     prerequisites: tuple[ProjectDependency, ...] = ()
@@ -350,6 +367,7 @@ class ProjectDependenciesResult:
     issues: tuple[DataIssue, ...] = ()
     prerequisites_truncated: bool = False
     dependents_truncated: bool = False
+    rejected_collections: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -378,7 +396,7 @@ class ProjectTechnology:
 
 
 @dataclass(frozen=True)
-class ProjectContextResult:
+class ProjectContextResult(_RejectedCollectionSnapshot):
     lookup: LookupStatus
     project: ProjectSummary | None = None
     details: ProjectDetails | None = None
@@ -390,6 +408,7 @@ class ProjectContextResult:
     clients_truncated: bool = False
     technologies_truncated: bool = False
     requirements_truncated: bool = False
+    rejected_collections: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -406,7 +425,7 @@ class SkillCoverageCandidate:
 
 
 @dataclass(frozen=True)
-class RecordedSkillCoverageResult:
+class RecordedSkillCoverageResult(_RejectedCollectionSnapshot):
     lookup: LookupStatus
     project: ProjectSummary | None = None
     assessment: CoverageAssessment | None = None
@@ -414,3 +433,4 @@ class RecordedSkillCoverageResult:
     candidates: tuple[SkillCoverageCandidate, ...] = ()
     issues: tuple[DataIssue, ...] = ()
     truncated: bool = False
+    rejected_collections: frozenset[str] = frozenset()

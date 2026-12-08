@@ -1,4 +1,4 @@
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from datetime import date
 from unittest.mock import Mock, call
 
@@ -6,6 +6,8 @@ import pytest
 from neo4j.exceptions import ServiceUnavailable
 
 from graphrag import graph_retriever as retrieval
+from graphrag.llm.contracts import ToolCall
+from graphrag.qa_evidence import EvidenceLedger, prepare_evidence
 from graphrag.retrieval_models import (
     ChainTermination, CoverageAssessment, DataIssue, EdgeEvidence, EntityIdentity, IssueCode, LookupStatus,
 )
@@ -104,6 +106,7 @@ def test_project_dependencies_direction_sorting_and_self_loop(count):
     assert result.issues == (
         DataIssue(IssueCode.DUPLICATE_EDGE, 1), DataIssue(IssueCode.INVALID_DEPENDENCY_EDGE, 1),
     )
+    assert result.rejected_collections == {"prerequisites", "dependents"}
     assert tx.run.call_args_list == [
         call(retrieval._PROJECT_ANCHOR, id="anchor"),
         call(retrieval._PREREQUISITES, token="private"),
@@ -143,6 +146,7 @@ def test_project_context_metadata_and_absent_relationships(metadata, expected):
     )
     malformed = (DataIssue(IssueCode.MALFORMED_PROPERTIES, expected[4]),) if expected[4] else ()
     assert result.issues == malformed + missing
+    assert result.rejected_collections == ({"details"} if expected[4] else set())
     assert tx.run.call_args_list == [
         call(retrieval._PROJECT_CONTEXT_ANCHOR, id="anchor"),
         *(call(query, token="private") for query in tuple(responses)[1:]),
@@ -261,7 +265,9 @@ def test_direct_reports_validates_before_sorting_and_capping(valid_count):
     assert session.execute_read.call_args.args[0](tx) == result
     if not valid_count:
         assert result.issues == ()
+        assert not result.rejected_collections
         return
+    assert result.rejected_collections == {"reports"}
     assert result.issues == (
         DataIssue(IssueCode.AMBIGUOUS_IDENTITY, 1), DataIssue(IssueCode.CONFLICTING_EDGES, 2),
         DataIssue(IssueCode.DUPLICATE_EDGE, 2), DataIssue(IssueCode.INVALID_REPORTING_EDGE, 2),
@@ -334,6 +340,7 @@ def test_employee_organization_preserves_independent_office_and_counts_missing_l
     assert result.office.office == retrieval.OfficeSummary("o", "Headquarters", "Stockholm", "Sweden")
     assert result.office.evidence == EdgeEvidence(EntityIdentity("Employee", "e"), "BASED_AT", EntityIdentity("Office", "o"))
     assert result.issues == (DataIssue(IssueCode.CONFLICTING_EDGES, 1), DataIssue(IssueCode.DUPLICATE_EDGE, 1))
+    assert result.rejected_collections == {"department"}
     assert tx.run.call_count == 3
     responses[retrieval._EMPLOYEE_DEPARTMENT] = []
     responses[retrieval._EMPLOYEE_BASE_OFFICE] = []
@@ -364,6 +371,7 @@ def test_department_organization_caps_collections_independently(overflow):
     result = retrieval.get_department_organization(session, "d")
     assert result.leader.employee.employee_id == leader["id"]
     assert result.issues == (DataIssue(IssueCode.CONFLICTING_EDGES, 1), DataIssue(IssueCode.MALFORMED_PROPERTIES, 1))
+    assert result.rejected_collections == {"projects"}
     assert [item.employee.employee_id for item in result.members] == [f"member-{i:03}" for i in range(100)]
     assert [item.office.office_id for item in result.offices] == [f"office-{i:03}" for i in range(100)]
     assert [item.project.project_id for item in result.projects] == [f"project-{i:03}" for i in range(100)]
@@ -498,6 +506,7 @@ def test_employee_projects_assesses_groups_before_capping(valid_count):
     assert [item.project.project_id for item in result.assignments] == [f"p{i:03}" for i in range(100)]
     assert result.assignments[0].project.status == "cancelled"
     assert result.assignments[0].evidence == retrieval._edge("Employee", "e", "WORKS_ON", "Project", "p000")
+    assert result.rejected_collections == {"assignments"}
     assert result.truncated == (valid_count == 101)
     assert [(issue.code, issue.count) for issue in result.issues] == [
         (IssueCode.DUPLICATE_EDGE, 1), (IssueCode.MALFORMED_PROPERTIES, 2),
@@ -543,6 +552,7 @@ def test_employee_experience_validates_and_caps(read, query, label, collection, 
     assert [(issue.code, issue.count) for issue in result.issues] == [
         (IssueCode.DUPLICATE_EDGE, 1), (IssueCode.MALFORMED_PROPERTIES, len(invalid) - 1),
     ]
+    assert result.rejected_collections == {collection}
 
 
 def test_staffing_assesses_before_truncating_and_is_safe_to_retry():
@@ -565,6 +575,7 @@ def test_staffing_assesses_before_truncating_and_is_safe_to_retry():
     assert result.assignments[0].evidence.relationship_type == "WORKS_ON"
     assert result.truncated
     assert {issue.code for issue in result.issues} == {IssueCode.AMBIGUOUS_IDENTITY, IssueCode.MISSING_OWNER}
+    assert result.rejected_collections == {"assignments"}
 
 
 def test_staffing_rejects_conflicting_manager_and_malformed_or_duplicate_assignments():
@@ -582,6 +593,7 @@ def test_staffing_rejects_conflicting_manager_and_malformed_or_duplicate_assignm
     })
     result = retrieval.get_project_staffing(session, "p")
     assert result.manager is None and not result.assignments and not result.truncated
+    assert result.rejected_collections == {"manager", "assignments"}
     assert {issue.code: issue.count for issue in result.issues} == {
         IssueCode.CONFLICTING_EDGES: 1,
         IssueCode.DUPLICATE_EDGE: 1,
@@ -589,6 +601,37 @@ def test_staffing_rejects_conflicting_manager_and_malformed_or_duplicate_assignm
         IssueCode.MALFORMED_PROPERTIES: 1,
         IssueCode.MISSING_OWNER: 1,
     }
+
+
+def test_staffing_separates_rejected_collections_with_identical_mixed_diagnostics():
+    bad_owner = _related(_organization_node("Department", "d", name=None))
+    responses = {
+        retrieval._PROJECT_ANCHOR: _project(),
+        retrieval._MANAGERS: [_related(_employee("m"))],
+        retrieval._ASSIGNMENTS: [_assignment("m")],
+    }
+    owner_session, _ = _session({**responses, retrieval._OWNERS: [{**bad_owner, "edge_count": 2}]})
+    mixed_session, _ = _session({
+        **responses,
+        retrieval._OWNERS: [bad_owner],
+        retrieval._ASSIGNMENTS: [*responses[retrieval._ASSIGNMENTS], {**_assignment("a"), "edge_count": 2}],
+    })
+    owner_only = retrieval.get_project_staffing(owner_session, "p")
+    mixed = retrieval.get_project_staffing(mixed_session, "p")
+    assert owner_only.issues == (
+        DataIssue(IssueCode.DUPLICATE_EDGE, 1), DataIssue(IssueCode.MALFORMED_PROPERTIES, 1),
+    )
+    assert owner_only.owner is None
+    assert owner_only.manager.employee.employee_id == "m"
+    assert [item.employee.employee_id for item in owner_only.assignments] == ["m"]
+    assert not owner_only.truncated
+    assert owner_only.rejected_collections == {"owner"}
+    assert mixed.rejected_collections == {"owner", "assignments"}
+    assert replace(owner_only, rejected_collections=mixed.rejected_collections) == mixed
+    for result in (owner_only, mixed):
+        call = ToolCall("staffing", "get_project_staffing", {})
+        staged = EvidenceLedger().stage_result(call, prepare_evidence(result))
+        assert staged.omitted_collections == result.rejected_collections
 
 
 @pytest.mark.parametrize(
@@ -617,6 +660,10 @@ def test_chain_checks_boundary_without_expanding_it(boundary, termination):
     tx.run.side_effect = run
     result = retrieval.get_management_chain(session, "00")
     assert result.termination == termination
+    if termination in (ChainTermination.MISSING_MANAGER, ChainTermination.DEPTH_LIMIT):
+        assert not result.rejected_collections
+    else:
+        assert result.rejected_collections == {"hops"}
     assert [hop.manager.employee_id for hop in result.hops] == [f"{i:02}" for i in range(1, 17)]
     assert result.hops[-1].evidence.source.business_id == "15"
     assert result.hops[-1].evidence.target.business_id == "16"
@@ -651,6 +698,7 @@ def test_unassessable_requirements_do_not_query_candidates(requirements, assessm
     assert result.assessment == assessment
     assert not result.requirements and not result.candidates and not result.truncated
     assert {issue.code for issue in result.issues} == issues
+    assert result.rejected_collections == ({"requirements"} if requirements and issues else set())
     assert tx.run.call_count == 2
     assert tx.run.call_args.kwargs["edge_limit"] == 51
 
@@ -679,4 +727,174 @@ def test_coverage_qualifies_all_requirements_before_applying_the_limit():
     assert {issue.code for issue in result.issues} == {
         IssueCode.AMBIGUOUS_IDENTITY, IssueCode.DUPLICATE_EDGE, IssueCode.MALFORMED_PROPERTIES,
     }
+    assert result.rejected_collections == {"candidates"}
     assert tx.run.call_args.kwargs["skill_tokens"] == ["skill-api", "skill-sql"]
+
+
+@pytest.mark.parametrize(("candidate", "issues", "omitted"), [
+    pytest.param(
+        _candidate("other", ("sql", "expert", 1), ("api", "expert", 1), labels=["Project"]),
+        (DataIssue(IssueCode.MALFORMED_ENDPOINT, 1),), False, id="wrong-label",
+    ),
+    pytest.param(
+        _candidate("other", ("sql", "expert", 1), ("api", "expert", 1), labels=[]),
+        (DataIssue(IssueCode.MALFORMED_ENDPOINT, 1),), False, id="unlabeled",
+    ),
+    pytest.param(
+        _candidate("other", ("sql", "beginner", 2), ("api", None, 1), status=None, labels=["Project"]),
+        (DataIssue(IssueCode.DUPLICATE_EDGE, 1), DataIssue(IssueCode.MALFORMED_ENDPOINT, 1),
+         DataIssue(IssueCode.MALFORMED_PROPERTIES, 2)),
+        False, id="wrong-label-with-multiple-issues",
+    ),
+    pytest.param(
+        _candidate("other", ("sql", "expert", 1), ("api", "expert", 1), labels=["Employee", "Extra"]),
+        (DataIssue(IssueCode.MALFORMED_ENDPOINT, 1),), True, id="multi-label-employee",
+    ),
+    pytest.param(
+        _candidate("other", ("sql", None, 1), ("api", "expert", 1), status="inactive", labels=["Extra", "Employee"]),
+        (DataIssue(IssueCode.MALFORMED_ENDPOINT, 1), DataIssue(IssueCode.MALFORMED_PROPERTIES, 1)),
+        False, id="multi-label-employee-independently-ineligible",
+    ),
+    pytest.param(
+        _candidate("other", ("sql", "invalid", 1), ("api", "expert", 1), status="inactive"),
+        (DataIssue(IssueCode.MALFORMED_PROPERTIES, 1),), False, id="inactive-with-malformed-proficiency",
+    ),
+    pytest.param(
+        _candidate("other", ("sql", "invalid", 2), ("api", "expert", 1), status="on_leave"),
+        (DataIssue(IssueCode.DUPLICATE_EDGE, 1),), False, id="on-leave-with-duplicate",
+    ),
+    pytest.param(
+        _candidate("other", ("sql", "beginner", 1), ("api", "invalid", 1), matches=2),
+        (DataIssue(IssueCode.AMBIGUOUS_IDENTITY, 1), DataIssue(IssueCode.MALFORMED_PROPERTIES, 1)),
+        False, id="below-threshold-with-two-issues",
+    ),
+    pytest.param(
+        _candidate("other", ("api", "invalid", 1)),
+        (DataIssue(IssueCode.MALFORMED_PROPERTIES, 1),), False, id="missing-edge-with-malformed-edge",
+    ),
+    pytest.param(
+        _candidate("other", ("sql", "invalid", 1), ("api", "expert", 1)),
+        (DataIssue(IssueCode.MALFORMED_PROPERTIES, 1),), True, id="malformed-edge-is-present",
+    ),
+    pytest.param(
+        _candidate("other", ("sql", "expert", 1), ("api", "expert", 1), status=None),
+        (DataIssue(IssueCode.MALFORMED_PROPERTIES, 1),), True, id="unknown-status-is-not-disqualifying",
+    ),
+    pytest.param(
+        _candidate("other", ("sql", "beginner", 2), ("api", "expert", 1)),
+        (DataIssue(IssueCode.DUPLICATE_EDGE, 1),), True, id="duplicate-proficiency-is-not-disqualifying",
+    ),
+])
+def test_coverage_reports_omissions_only_when_unusable_evidence_could_change_qualification(candidate, issues, omitted):
+    session, _ = _session({
+        retrieval._PROJECT_ANCHOR: _project(),
+        retrieval._REQUIREMENTS: [_requirement("sql"), _requirement("api")],
+        retrieval._SKILL_CANDIDATES: [candidate, _candidate("eligible", ("sql", "expert", 1), ("api", "expert", 1))],
+    })
+    result = retrieval.get_recorded_skill_coverage(session, "p")
+    assert result.assessment == CoverageAssessment.ASSESSED
+    assert result.issues == issues
+    assert not result.truncated
+    assert [item.employee.employee_id for item in result.candidates] == ["eligible"]
+    assert [item.recorded_proficiency for item in result.candidates[0].skills] == ["expert", "expert"]
+    expected = {"candidates"} if omitted else set()
+    assert result.rejected_collections == expected
+
+    staged = EvidenceLedger().stage_result(
+        ToolCall("coverage", "get_recorded_skill_coverage", {}), prepare_evidence(result),
+    )
+    assert staged.omitted_collections == expected
+    assert staged.result.payload["issues"] == [{"code": issue.code.value, "count": issue.count} for issue in issues]
+
+
+def test_context_separates_rejected_collections_with_identical_issue_counts():
+    department = _organization_node("Department", "dep", name="Operations")
+    owner = _related(department)
+    responses = _context_responses()
+    responses.update({
+        retrieval._OWNERS: [owner],
+        retrieval._PROJECT_CLIENTS: [_related(_organization_node("Client", "c", name="Client", industry="IT", country="SE"))],
+        retrieval._PROJECT_TECHNOLOGIES: [_related(_organization_node("Technology", "t", name="Python", category="IT"))],
+        retrieval._PROJECT_REQUIREMENTS: [
+            {**_related(_organization_node("Skill", "s", name="SQL")), "proficiency": "intermediate"},
+        ],
+    })
+    bad_client = _related(_organization_node("Client", "bad", name="Client", industry=None, country="SE"))
+    bad_technology = _related(_organization_node("Technology", "bad", name="Python", category=None))
+    bad_requirement = {**_related(_organization_node("Skill", "bad", name="SQL")), "proficiency": "invalid"}
+    results = []
+    for query, invalid, collection in (
+        (retrieval._PROJECT_CLIENTS, bad_client, "clients"),
+        (retrieval._PROJECT_TECHNOLOGIES, bad_technology, "technologies"),
+        (retrieval._PROJECT_REQUIREMENTS, bad_requirement, "requirements"),
+    ):
+        session, _ = _session({**responses, query: [*responses[query], invalid]})
+        result = retrieval.get_project_context(session, "p")
+        assert result.rejected_collections == {collection}
+        assert result.issues == (DataIssue(IssueCode.MALFORMED_PROPERTIES, 1),)
+        assert result.clients and result.technologies and result.requirements
+        assert not any((result.clients_truncated, result.technologies_truncated, result.requirements_truncated))
+        results.append(replace(result, rejected_collections=frozenset()))
+    assert results[0] == results[1] == results[2]
+
+    session, _ = _session({
+        **responses,
+        retrieval._OWNERS: [owner, _related({**department, "id": "other", "token": "other"})],
+        retrieval._PROJECT_REQUIREMENTS: [*responses[retrieval._PROJECT_REQUIREMENTS], bad_requirement],
+    })
+    result = retrieval.get_project_context(session, "p")
+    assert result.rejected_collections == {"owner", "requirements"}
+    assert result.issues == (
+        DataIssue(IssueCode.CONFLICTING_EDGES, 1), DataIssue(IssueCode.MALFORMED_PROPERTIES, 1),
+    )
+
+
+def test_department_separates_rejected_collections_with_identical_issue_counts():
+    leader = _related(_employee("leader"))
+    responses = {
+        retrieval._DEPARTMENT_ANCHOR: [{"node": _organization_node("Department", "d", name="Operations")}],
+        retrieval._DEPARTMENT_LEADER: [leader],
+        retrieval._DEPARTMENT_MEMBERS: [leader],
+        retrieval._DEPARTMENT_OFFICES: [_related(_organization_node("Office", "o", name="Office", city="Oslo", country="NO"))],
+        retrieval._DEPARTMENT_PROJECTS: [_related(_organization_node("Project", "p", name="Project", status="active"))],
+    }
+    results = []
+    for query, invalid, collection in (
+        (retrieval._DEPARTMENT_MEMBERS, _related({**_employee("bad"), "job_title": None}), "members"),
+        (retrieval._DEPARTMENT_OFFICES, _related(_organization_node("Office", "bad", name="Office", city=None, country="NO")), "offices"),
+        (retrieval._DEPARTMENT_PROJECTS, _related(_organization_node("Project", "bad", name="Project", status="bad")), "projects"),
+    ):
+        session, _ = _session({**responses, query: [*responses[query], invalid]})
+        result = retrieval.get_department_organization(session, "d")
+        assert result.rejected_collections == {collection}
+        assert result.issues == (DataIssue(IssueCode.MALFORMED_PROPERTIES, 1),)
+        assert result.leader and result.members and result.offices and result.projects
+        results.append(replace(result, rejected_collections=frozenset()))
+    assert results[0] == results[1] == results[2]
+
+
+def test_dependency_retry_discards_rejections_from_failed_attempt():
+    bad = _related(_organization_node("Project", "bad", name="Bad", status="invalid"))
+    good = _related(_organization_node("Project", "good", name="Good", status="active"))
+    first_tx = Mock()
+    first_tx.run.side_effect = [iter(_project()), iter([bad]), ServiceUnavailable("private server value")]
+    _, second_tx = _session({
+        retrieval._PROJECT_ANCHOR: _project(),
+        retrieval._PREREQUISITES: [good],
+        retrieval._DEPENDENTS: [bad],
+    })
+    session = Mock()
+
+    def retry(callback):
+        with pytest.raises(ServiceUnavailable):
+            callback(first_tx)
+        return callback(second_tx)
+
+    session.execute_read.side_effect = retry
+    result = retrieval.get_project_dependencies(session, "p")
+    assert first_tx.run.call_count == 3
+    assert result.prerequisites[0].project.project_id == "good"
+    assert not result.dependents
+    assert result.rejected_collections == frozenset({"dependents"})
+    assert isinstance(result.rejected_collections, frozenset)
+    assert result.issues == (DataIssue(IssueCode.MALFORMED_PROPERTIES, 1),)
