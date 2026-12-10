@@ -10,9 +10,12 @@ from threading import Lock
 
 from neo4j import GraphDatabase, Session
 
+from graphrag.chatbot import MAX_PROCESS_REQUESTS, Chat, ChatError, provider_diagnostic
 from graphrag.config import Settings, get_settings
 from graphrag.constraints import initialize_constraints
 from graphrag.ingestion import DatasetIngestionError, IngestionSummary, ingest_dataset
+from graphrag.llm import open_provider
+from graphrag.llm.contracts import ProviderError
 from graphrag.synthetic_data.config import load_synthetic_data_config
 from graphrag.synthetic_data.generator import generate_initial_dataset, initial_counts
 
@@ -235,12 +238,105 @@ def _import_synthetic(synthetic_config: str | None, batch_size: int) -> int:
 
 
 _BATCH_SIZE_ERROR = "Batch size must be a positive integer."
+_REQUEST_COUNT_ERROR = f"Maximum requests must be an integer from 1 through {MAX_PROCESS_REQUESTS}."
+
+
+class _ChatCommand(Exception):
+    pass
+
+
+def _chat_display(text: str, stream) -> str:
+    encoding = getattr(stream, "encoding", None)
+    if encoding is None:
+        return text
+    return text.encode(encoding, errors="backslashreplace").decode(encoding)
+
+
+def _chat_input(prompt: str) -> str:
+    try:
+        text = input(_chat_display(prompt, sys.stdout))
+    except EOFError:
+        raise _ChatCommand("/quit") from None
+    command = text.strip()
+    if command in {"/cancel", "/reset", "/quit"}:
+        raise _ChatCommand(command)
+    return text
+
+
+def _chat(*, live: bool, allow_paid: bool, confirm_gemini_free_tier: bool, max_requests: int) -> int:
+    if not live:
+        return _fail("Live model requests require --live.")
+    failure = None
+    stage = "Provider configuration failed. Check the model settings and authorization flags."
+    interrupted = False
+    try:
+        with ExitStack() as resources:
+            try:
+                provider = resources.enter_context(open_provider(
+                    live=live, allow_paid=allow_paid, confirm_gemini_free_tier=confirm_gemini_free_tier,
+                ))
+                stage = "Chat database setup failed. Check the application settings and database availability."
+                settings = get_settings()
+                resources.enter_context(_database_logging())
+                driver = resources.enter_context(GraphDatabase.driver(
+                    settings.neo4j_uri,
+                    auth=(settings.neo4j_username, settings.neo4j_password.get_secret_value()),
+                    connection_timeout=2.0, connection_acquisition_timeout=3.0, max_transaction_retry_time=0.0,
+                ))
+
+                @contextmanager
+                def session():
+                    primary = None
+                    try:
+                        with driver.session(database=settings.neo4j_database) as opened:
+                            try:
+                                yield opened
+                            except BaseException as error:
+                                primary = error
+                                raise
+                    except Exception:
+                        if primary is not None:
+                            raise primary from None
+                        raise ChatError("The graph session could not be opened or closed.") from None
+
+                stage = "Chat failed."
+                chat = Chat(provider, session, max_requests=max_requests)
+                while chat.remaining_requests >= 2:
+                    try:
+                        question = _chat_input("Question (/cancel, /reset, /quit): ")
+                        if question.strip():
+                            print(_chat_display(chat.ask(question, _chat_input), sys.stdout))
+                    except _ChatCommand as command:
+                        if command.args[0] == "/quit":
+                            break
+                        if command.args[0] == "/reset":
+                            chat.reset()
+                    except ChatError as error:
+                        print(_chat_display(str(error), sys.stderr), file=sys.stderr)
+                else:
+                    print("There is insufficient request budget for another question.", file=sys.stderr)
+            except KeyboardInterrupt:
+                interrupted = True
+            except ProviderError as error:
+                failure = provider_diagnostic(error)
+            except Exception:
+                failure = stage
+    except KeyboardInterrupt:
+        interrupted = True
+    except Exception:
+        if failure is None and not interrupted:
+            failure = "Chat resource cleanup failed."
+    if failure is not None:
+        return _fail(failure)
+    return 130 if interrupted else 0
 
 
 class _SafeArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> None:
         if message == f"argument --batch-size: {_BATCH_SIZE_ERROR}":
             diagnostic = _BATCH_SIZE_ERROR
+        elif message == f"argument --max-requests: {_REQUEST_COUNT_ERROR}":
+            diagnostic = _REQUEST_COUNT_ERROR
         else:
             diagnostic = "Invalid command or arguments. Use --help for usage."
         self.print_usage(sys.stderr)
@@ -259,6 +355,18 @@ def _positive_batch_size(value: str) -> int:
     return size
 
 
+def _request_count(value: str) -> int:
+    if not value.isascii() or not value.isdecimal():
+        raise argparse.ArgumentTypeError(_REQUEST_COUNT_ERROR)
+    try:
+        count = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(_REQUEST_COUNT_ERROR) from None
+    if not 1 <= count <= MAX_PROCESS_REQUESTS:
+        raise argparse.ArgumentTypeError(_REQUEST_COUNT_ERROR)
+    return count
+
+
 def main() -> None:
     parser = _SafeArgumentParser(
         prog="graphrag", description="Graph-first GraphRAG CLI", allow_abbrev=False,
@@ -268,6 +376,13 @@ def main() -> None:
     commands.add_parser(
         "init-constraints", help="Initialize Neo4j identity constraints", allow_abbrev=False,
     )
+    chat = commands.add_parser("chat", help="Ask natural-language graph questions", allow_abbrev=False)
+    chat.add_argument("--live", action="store_true", help="Authorize live model requests")
+    billing = chat.add_mutually_exclusive_group()
+    billing.add_argument("--allow-paid", action="store_true", help="Authorize OpenAI charges")
+    billing.add_argument("--confirm-gemini-free-tier", action="store_true", help="Confirm the Gemini key's Free Tier project")
+    chat.add_argument("--max-requests", type=_request_count, default=MAX_PROCESS_REQUESTS, metavar="N",
+                      help="Limit attempted model requests for this chat (default: 20)")
     importer = commands.add_parser(
         "import-synthetic", help="Generate and import Dataset 1", allow_abbrev=False,
     )
@@ -284,6 +399,10 @@ def main() -> None:
         raise SystemExit(check_database())
     if args.command == "init-constraints":
         raise SystemExit(init_constraints())
+    if args.command == "chat":
+        raise SystemExit(_chat(live=args.live, allow_paid=args.allow_paid,
+                               confirm_gemini_free_tier=args.confirm_gemini_free_tier,
+                               max_requests=args.max_requests))
     raise SystemExit(_import_synthetic(args.synthetic_config, args.batch_size))
 
 

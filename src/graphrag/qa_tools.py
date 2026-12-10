@@ -1,6 +1,7 @@
 """Specialized QA tool declarations, trusted targeting, and terminal validation."""
 
 from copy import deepcopy
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Literal
@@ -63,6 +64,11 @@ _RETRIEVAL_SPECS = {
     for name, (label, _, description) in _RETRIEVAL.items()
 }
 RETRIEVAL_TOOLS = deepcopy(tuple(_RETRIEVAL_SPECS.values()))
+
+
+def retrieval_operations(label: AnchorLabel) -> tuple[str, ...]:
+    """Return the specialized operations compatible with an anchor label."""
+    return tuple(name for name, (anchor, _, _) in _RETRIEVAL.items() if anchor == label)
 
 
 class TerminalStatus(StrEnum):
@@ -136,7 +142,11 @@ def confirm_choice(
     """Bind the user's explicit selection to an exact ID for the requested tool."""
     if (
         tool not in _RETRIEVAL
-        or result.status not in (rm.EntitySuggestionsStatus.SUGGESTIONS, rm.EntityResolutionStatus.AMBIGUOUS)
+        or result.status not in (
+            rm.EntitySuggestionsStatus.SUGGESTIONS, rm.EntityResolutionStatus.AMBIGUOUS,
+            rm.EntityResolutionStatus.FOUND,
+        )
+        or (result.status == rm.EntityResolutionStatus.FOUND and len(result.candidates) != 1)
         or _RETRIEVAL[tool][0] != selection.label
         or not any(candidate.identity == selection for candidate in result.candidates)
     ):
@@ -144,19 +154,25 @@ def confirm_choice(
     return TargetIntent(tool, selection.label, "id", selection.business_id)
 
 
-def dispatch_retrieval(
-    session: Session, call: ToolCall, *, intent: TargetIntent | None, evidence: EvidenceLedger,
-) -> RetrievalResult | rm.EntityResolutionResult:
-    """Dispatch an authorized target or return its unresolved identity result."""
+def retrieval_target(call: ToolCall) -> TargetIntent:
+    """Parse a requested target without authorizing it."""
     if type(call.name) is not str or call.name not in _RETRIEVAL:
         raise ToolValidationError("Unknown retrieval tool.")
     args = _arguments(call, _RETRIEVAL_SPECS[call.name])
-    label, operation, _ = _RETRIEVAL[call.name]
-    kind, reference = args["reference_kind"], args["reference"]
-    if intent is None or (
-        (call.name, label, kind, reference) != (intent.tool, intent.label, intent.reference_kind, intent.reference)
-    ):
+    return TargetIntent(call.name, _RETRIEVAL[call.name][0], args["reference_kind"], args["reference"])
+
+
+def dispatch_retrieval(
+    session: Session, call: ToolCall, *, intent: TargetIntent | None, evidence: EvidenceLedger,
+    resolve: Callable[..., rm.EntityResolutionResult] | None = None,
+    before_read: Callable[[rm.EntityIdentity], None] | None = None,
+) -> RetrievalResult | rm.EntityResolutionResult:
+    """Dispatch an authorized target or return its unresolved identity result."""
+    target = retrieval_target(call)
+    if target != intent:
         raise ToolValidationError("The retrieval target is not authorized.")
+    _, operation, _ = _RETRIEVAL[call.name]
+    label, kind, reference = target.label, target.reference_kind, target.reference
     if kind == "entity_ref":
         identity = evidence.resolve_entity_ref(reference)
         if identity is None or identity.label != label:
@@ -169,14 +185,18 @@ def dispatch_retrieval(
             raise ToolValidationError("Invalid retrieval reference.") from None
     else:
         try:
-            resolved = retrieval.resolve_entity(session, label, reference, match_by=kind)
+            resolved = (resolve or retrieval.resolve_entity)(session, label, reference, match_by=kind)
         except ValueError:
             raise ToolValidationError("Invalid retrieval reference.") from None
         if resolved.status != rm.EntityResolutionStatus.FOUND:
             return resolved
         if len(resolved.candidates) != 1 or resolved.candidates[0].identity.label != label:
             raise ToolValidationError("Invalid resolved identity.")
+        if kind == "id" and resolved.candidates[0].identity.business_id != reference:
+            raise ToolValidationError("Invalid resolved identity.")
         reference = resolved.candidates[0].identity.business_id
+    if before_read is not None:
+        before_read(rm.EntityIdentity(label, reference))
     return operation(session, reference)
 
 
@@ -204,6 +224,7 @@ class ValidatedSubmission:
     mode: TerminalMode
     statements: tuple[AnswerStatement, ...] = ()
     excerpts: tuple[str, ...] = ()
+    excerpt_refs: tuple[str, ...] = ()
 
 
 def _citations(references: list[str], evidence: EvidenceLedger) -> tuple[str, ...]:
@@ -232,8 +253,8 @@ def validate_submission(
         ):
             raise ToolValidationError("Invalid excerpt submission.")
         if status == TerminalStatus.ANSWERED:
-            excerpts = evidence.excerpts(_citations(excerpt_refs, evidence))
-            return ValidatedSubmission(status, mode, excerpts=excerpts)
+            references = _citations(excerpt_refs, evidence)
+            return ValidatedSubmission(status, mode, excerpts=evidence.excerpts(references), excerpt_refs=references)
     elif status == TerminalStatus.ANSWERED:
         if (
             not statements or excerpt_refs or context.clarification_required or context.outside_capabilities

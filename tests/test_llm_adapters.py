@@ -15,6 +15,7 @@ from pydantic import SecretStr
 import pytest
 
 from graphrag.config import LLMSettings
+from graphrag import chatbot, retrieval_models as rm
 from graphrag.llm import open_provider
 from graphrag.llm.contracts import MAX_REQUEST_BYTES, ProviderError, ToolResult, ToolSpec
 
@@ -122,6 +123,60 @@ def _openai_reply(*output, status="completed", incomplete_details=None):
                   "input_tokens_details": {"cached_tokens": 0},
                   "output_tokens_details": {"reasoning_tokens": 0}},
     }
+
+
+@pytest.mark.parametrize(("provider", "native_id"), [("openai", "read"), ("gemini", "read"), ("gemini", None)])
+def test_chat_delivers_first_rows_during_native_terminal_request(adapter, monkeypatch, provider, native_id):
+    httpx, create = adapter
+    name = "get_employee_skills"
+    identity = rm.EntityIdentity("Employee", "EMP-000001")
+    employee = rm.EmployeeSummary(identity.business_id, "Ada", "Ng", "Engineer")
+    candidate = rm.EntityCandidate(identity, employee, rm.EntityMatchBasis.EXACT_ID)
+    monkeypatch.setattr(chatbot.graph, "resolve_entity", lambda *a, **k: rm.EntityResolutionResult(
+        rm.EntityResolutionStatus.FOUND, (candidate,),
+    ))
+    label, _, description = chatbot.tools._RETRIEVAL[name]
+    monkeypatch.setitem(chatbot.tools._RETRIEVAL, name, (label, lambda *a: rm.EmployeeSkillsResult(
+        rm.LookupStatus.FOUND, employee,
+    ), description))
+    reasoning = {"type": "reasoning", "id": "rs_mock", "summary": [], "encrypted_content": "opaque"}
+    arguments = {"reference_kind": "id", "reference": identity.business_id}
+    first_part = (_openai_call(name, native_id, json.dumps(arguments)) if provider == "openai"
+                  else _gemini_part(name, native_id, arguments))
+    requests = []
+    references = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        if len(requests) == 1:
+            envelope = (_openai_reply(reasoning, first_part) if provider == "openai" else _gemini_reply(first_part))
+            return httpx.Response(200, json=envelope)
+        if provider == "openai":
+            assert body["input"][1:3] == [reasoning, first_part]
+            output = body["input"][3]
+            assert output["call_id"] == native_id
+            assert body["tool_choice"] == {"type": "function", "name": "submit_answer"}
+            payload = json.loads(output["output"])
+        else:
+            assert body["contents"][1]["parts"] == [first_part]
+            output = body["contents"][2]["parts"][0]["functionResponse"]
+            assert output.get("id") == native_id and output["name"] == name
+            assert body["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"] == ["submit_answer"]
+            payload = output["response"]["output"]
+        references.append(payload["records"][0]["evidence_ref"])
+        terminal = {"status": "answered", "excerpt_refs": [], "statements": [{
+            "text": "Ada is recorded as an Engineer.", "evidence_refs": references,
+        }]}
+        envelope = (_openai_reply(_openai_call("submit_answer", "last", json.dumps(terminal)))
+                    if provider == "openai" else _gemini_reply(_gemini_part("submit_answer", "last", terminal)))
+        return httpx.Response(200, json=envelope)
+
+    with create(provider, handler) as client:
+        chat = chatbot.Chat(client, nullcontext, max_requests=2)
+        output = chat.ask("What skills are recorded for EMP-000001?", lambda _: pytest.fail("Unexpected prompt"))
+        assert output == f"- Ada is recorded as an Engineer. [{references[0]}]"
+    assert chat.focus == (identity,) and len(requests) == 2
 
 
 @pytest.mark.parametrize(("provider", "sdk", "class_name", "model"), [

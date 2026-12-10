@@ -7,7 +7,7 @@ from datetime import date
 from itertools import repeat, zip_longest
 import json
 from secrets import token_urlsafe
-from typing import Any
+from typing import Any, Literal
 
 from graphrag.llm.contracts import ToolCall, ToolResult
 from graphrag import retrieval_models as rm
@@ -306,6 +306,14 @@ class StagedEvidence:
         return len(self._encoded)
 
     @property
+    def entity_references(self) -> frozenset[str]:
+        return frozenset(
+            fields["entity_ref"]
+            for row in self.result.payload.get("records", ())
+            for fields in _identities(row["fact"])
+        )
+
+    @property
     def omitted_collections(self) -> frozenset[str]:
         """Expose omission signals for the caller's question-specific relevance decision."""
         payload = self.result.payload
@@ -342,7 +350,9 @@ def _identities(value: _JSON) -> Iterator[_JSON]:
 class EvidenceLedger:
     """Track one question's immutable staged payloads and confirmed delivery."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, spent_bytes: int = 0) -> None:
+        if not 0 <= spent_bytes <= MAX_QUESTION_BYTES:
+            raise EvidenceProjectionError("Invalid evidence budget.")
         self._question = token_urlsafe(16)
         self._submitted: dict[str, StagedEvidence] = {}
         self._delivered: set[str] = set()
@@ -351,7 +361,11 @@ class EvidenceLedger:
         self._entity_refs: dict[rm.EntityIdentity, str] = {}
         self._staged: StagedEvidence | None = None
         self._pending: StagedEvidence | None = None
-        self._used_bytes = 0
+        self._used_bytes = spent_bytes
+
+    @property
+    def spent_bytes(self) -> int:
+        return self._used_bytes
 
     @property
     def remaining_bytes(self) -> int:
@@ -361,18 +375,31 @@ class EvidenceLedger:
     def has_delivered_evidence(self) -> bool:
         return bool(self._citations)
 
-    def stage_result(self, call: ToolCall, prepared: PreparedEvidence) -> StagedEvidence | EvidenceLimit:
+    def _check_stage(self, call: ToolCall) -> None:
         if self._staged is not None or self._pending is not None or call.id in self._submitted:
             raise EvidenceProjectionError("An evidence result is already outstanding or submitted.")
+
+    def stage_status(
+        self, call: ToolCall, status: Literal["evidence_budget_exhausted", "work_limit", "duplicate_retrieval"],
+    ) -> StagedEvidence | None:
+        self._check_stage(call)
+        encoded = _encode({"status": status})
+        if len(encoded) <= min(MAX_TOOL_BYTES, self.remaining_bytes):
+            self._staged = StagedEvidence(call.id, call.name, encoded)
+        return self._staged
+
+    def stage_result(
+        self, call: ToolCall, prepared: PreparedEvidence, *, target_corrected: bool = False,
+    ) -> StagedEvidence | EvidenceLimit:
+        self._check_stage(call)
         metadata = json.loads(prepared._candidate_pool)
         records = metadata.pop("records")
+        if target_corrected:
+            metadata["target_corrected"] = True
         limit = min(MAX_TOOL_BYTES, self.remaining_bytes)
         payload = _select(metadata, records, limit)
         if payload is None:
-            status_bytes = _encode({"status": BUDGET_EXHAUSTED})
-            if len(status_bytes) <= limit:
-                self._staged = StagedEvidence(call.id, call.name, status_bytes)
-            return EvidenceLimit(prepared, self._staged)
+            return EvidenceLimit(prepared, self.stage_status(call, BUDGET_EXHAUSTED))
 
         entity_refs = dict(self._entity_refs)
         for ordinal, row in enumerate(payload["records"], len(self._citations) + 1):
@@ -418,6 +445,20 @@ class EvidenceLedger:
 
     def has_citation(self, reference: str) -> bool:
         return reference in self._citations
+
+    def cited_identities(
+        self, references: Iterable[str], *, related_to: rm.EntityIdentity | None = None,
+    ) -> frozenset[rm.EntityIdentity]:
+        identities: set[rm.EntityIdentity] = set()
+        for ref in references:
+            row = self._citations[ref][0]
+            row_identities = {
+                rm.EntityIdentity(fields["label"], fields["business_id"])
+                for fields in _identities(row["fact"])
+            }
+            if related_to is None or related_to in row_identities:
+                identities.update(row_identities)
+        return frozenset(identities)
 
     def excerpts(self, references: tuple[str, ...]) -> tuple[str, ...]:
         if any(ref not in self._citations for ref in references):

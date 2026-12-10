@@ -2,8 +2,10 @@
 
 import ast
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from datetime import date
 import logging
+from io import BytesIO, TextIOWrapper
 from pathlib import Path
 import sys
 from threading import Event
@@ -14,8 +16,204 @@ import neo4j
 import pytest
 from pydantic import SecretStr
 
-from graphrag import cli
-from graphrag import ingestion
+from graphrag import cli, chatbot, ingestion, qa_evidence, qa_tools, retrieval_models as rm
+from graphrag.llm.contracts import Exchange, ModelStep, ToolCall
+
+
+@pytest.mark.parametrize("args, status", [([], 1), (["--max-requests", "21"], 2),
+                                          (["--allow-paid", "--confirm-gemini-free-tier"], 2)])
+def test_chat_rejects_bad_usage_before_resources(monkeypatch, capsys, args, status):
+    monkeypatch.setattr(sys, "argv", ["graphrag", "chat", *args])
+    monkeypatch.setattr(cli, "open_provider", lambda **kw: pytest.fail("Unexpected provider"))
+    monkeypatch.setattr(cli, "get_settings", lambda: pytest.fail("Unexpected settings access"))
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+    assert error.value.code == status
+    assert capsys.readouterr().err
+
+
+def test_chat_provider_rejection_never_loads_database_settings(monkeypatch, capsys):
+    @contextmanager
+    def reject(**kwargs):
+        assert kwargs["live"] and kwargs["allow_paid"] and not kwargs["confirm_gemini_free_tier"]
+        raise ValueError("secret-configuration")
+        yield
+
+    monkeypatch.setattr(cli, "open_provider", reject)
+    monkeypatch.setattr(cli, "get_settings", lambda: pytest.fail("Unexpected settings access"))
+    assert cli._chat(live=True, allow_paid=True, confirm_gemini_free_tier=False, max_requests=20) == 1
+    assert "secret-configuration" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("stop, code", [
+    ("eof", 0), ("interrupt", 130), ("interrupt_cleanup", 130), ("quit", 0), ("budget", 0),
+])
+def test_chat_closes_resources_and_reset_preserves_requests(monkeypatch, capsys, stop, code):
+    events = []
+    identifier = "EMP-000001"
+    employee = rm.EmployeeSummary(identifier, "Ada", "Ng", "Engineer")
+    identity = rm.EntityIdentity("Employee", identifier)
+    candidate = rm.EntityCandidate(identity, employee, rm.EntityMatchBasis.EXACT_ID)
+    tool = "get_employee_skills"
+
+    class ScriptedChat(Exchange):
+        def _request(self, tools, result, timeout):
+            events.append("request")
+            if result is None:
+                return ModelStep(ToolCall("read", tool, {"reference_kind": "id", "reference": identifier}))
+            reference = result.payload["records"][0]["evidence_ref"]
+            return ModelStep(ToolCall("done", "submit_answer", {
+                "status": "answered", "statements": [{"text": "Ada is recorded.", "evidence_refs": [reference]}],
+                "excerpt_refs": [],
+            }))
+
+    @contextmanager
+    def session(**kwargs):
+        assert stop == "budget" and kwargs == {"database": "test-db"}
+        events.append("session")
+        yield object()
+
+    def skills(_, business_id):
+        events.append("read")
+        assert business_id == identifier
+        return rm.EmployeeSkillsResult(rm.LookupStatus.FOUND, employee)
+
+    label, _, description = chatbot.tools._RETRIEVAL[tool]
+    monkeypatch.setitem(chatbot.tools._RETRIEVAL, tool, (label, skills, description))
+    monkeypatch.setattr(chatbot.graph, "resolve_entity", lambda *a, **k: rm.EntityResolutionResult(
+        rm.EntityResolutionStatus.FOUND, (candidate,),
+    ))
+
+    @contextmanager
+    def provider(**kwargs):
+        events.append("provider")
+        try:
+            yield SimpleNamespace(open_exchange=lambda *args: ScriptedChat())
+        finally:
+            events.append("provider closed")
+
+    @contextmanager
+    def driver(*args, **kwargs):
+        assert kwargs == {"auth": ("neo4j", "fake"), "connection_timeout": 2.0,
+                          "connection_acquisition_timeout": 3.0, "max_transaction_retry_time": 0.0}
+        events.append("driver")
+        try:
+            yield SimpleNamespace(session=session)
+        finally:
+            events.append("driver closed")
+            if stop == "interrupt_cleanup":
+                raise RuntimeError("credential in cleanup failure")
+
+    replies = iter({"eof": [EOFError()], "interrupt": [KeyboardInterrupt()],
+                    "interrupt_cleanup": [KeyboardInterrupt()], "quit": ["/quit"],
+                    "budget": ["Skills of EMP-000001?", "/reset", "For the same employee, which skills?"]}[stop])
+
+    def input_reply(prompt):
+        reply = next(replies)
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(cli, "open_provider", provider)
+    monkeypatch.setattr(cli, "get_settings", lambda: SimpleNamespace(
+        neo4j_uri="bolt://unused", neo4j_username="neo4j", neo4j_password=SecretStr("fake"),
+        neo4j_database="test-db",
+    ))
+    monkeypatch.setattr(cli.GraphDatabase, "driver", driver)
+    monkeypatch.setattr("builtins.input", input_reply)
+    assert cli._chat(live=True, allow_paid=True, confirm_gemini_free_tier=False, max_requests=4) == code
+    assert events[:2] == ["provider", "driver"] and events[-2:] == ["driver closed", "provider closed"]
+    assert events.count("request") == (3 if stop == "budget" else 0)
+    if stop == "budget":
+        output = capsys.readouterr()
+        assert "Ada is recorded." in output.out
+        assert "requested retrieval target was not authorized" in output.err
+        assert "insufficient request budget" in output.err
+        assert events.count("session") == events.count("read") == 1
+    else:
+        assert "credential in cleanup failure" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("encoding", ["cp1252", "utf-8"])
+def test_chat_output_handles_relationship_excerpt_and_unicode_prompt(monkeypatch, encoding):
+    employee = rm.EntityIdentity("Employee", "EMP-000001")
+    project = rm.EntityIdentity("Project", "PRJ-000001")
+    staffing = rm.ProjectStaffingResult(
+        rm.LookupStatus.FOUND, rm.ProjectSummary(project.business_id, "Platform", "active"),
+        assignments=(rm.ProjectAssignment(
+            rm.EmployeeSummary(employee.business_id, "Ada", "Ng", "Engineer"), "Engineer", 50, None, None,
+            rm.EdgeEvidence(employee, "ASSIGNED_TO", project),
+        ),),
+    )
+    ledger = qa_evidence.EvidenceLedger()
+    call = ToolCall("staffing", "get_project_staffing", {"reference_kind": "id", "reference": project.business_id})
+    staged = ledger.stage_result(call, qa_evidence.prepare_evidence(staffing))
+    ledger.mark_submitted(staged)
+    ledger.mark_delivered(staged)
+    relationship = staged.result.payload["records"][1]["evidence_ref"]
+    terminal = ToolCall("end", "submit_answer", {
+        "status": "answered", "statements": [], "excerpt_refs": [relationship],
+    })
+    excerpt = qa_tools.render_submission(qa_tools.validate_submission(
+        terminal, ledger, context=qa_tools.TerminalContext(qa_tools.TerminalMode.EXCERPTS),
+    ))
+    assert "→" in excerpt
+    replies = iter(["first question", "確認", "second question", "/quit"])
+    asked = []
+
+    def input_reply(prompt):
+        sys.stdout.write(prompt + "\n")
+        return next(replies)
+
+    def ask(question, reply):
+        asked.append(question)
+        if len(asked) == 1:
+            assert reply("確認: ") == "確認"
+            return excerpt
+        return "- Café 確認"
+
+    monkeypatch.setattr(cli, "Chat", lambda *a, **k: SimpleNamespace(remaining_requests=20, ask=ask))
+    monkeypatch.setattr(cli, "open_provider", lambda **k: nullcontext(object()))
+    monkeypatch.setattr(cli, "get_settings", lambda: SimpleNamespace(
+        neo4j_uri="bolt://unused", neo4j_username="neo4j", neo4j_password=SecretStr("fake"),
+    ))
+    monkeypatch.setattr(cli.GraphDatabase, "driver", lambda *a, **k: nullcontext(object()))
+    monkeypatch.setattr("builtins.input", input_reply)
+    with TextIOWrapper(BytesIO(), encoding=encoding, errors="strict", write_through=True) as stream:
+        with monkeypatch.context() as local:
+            local.setattr(sys, "stdout", stream)
+            assert cli._chat(live=True, allow_paid=True, confirm_gemini_free_tier=False, max_requests=20) == 0
+        output = stream.buffer.getvalue().decode(encoding)
+        assert stream.encoding == encoding and stream.errors == "strict"
+    assert asked == ["first question", "second question"]
+    assert "ASSIGNED_TO" in output and "Café" in output
+    arrow, prompt = ("→", "確認") if encoding == "utf-8" else (r"\u2192", r"\u78ba\u8a8d")
+    assert arrow in output and output.count(prompt) == 2
+
+
+@pytest.mark.parametrize("command", ["/cancel", "/reset", "/quit", None])
+def test_scope_clarification_keeps_cli_interrupt_commands(monkeypatch, capsys, command):
+    replies = iter(["What skills do they have?", command, "/quit"])
+
+    def input_reply(prompt):
+        reply = next(replies)
+        if reply is None:
+            raise EOFError
+        return reply
+
+    def unexpected_work(*args, **kwargs):
+        pytest.fail("A scope clarification must not open a graph session or provider exchange.")
+
+    monkeypatch.setattr(cli, "open_provider", lambda **k: nullcontext(SimpleNamespace(open_exchange=unexpected_work)))
+    monkeypatch.setattr(cli, "get_settings", lambda: SimpleNamespace(
+        neo4j_uri="bolt://unused", neo4j_username="neo4j", neo4j_password=SecretStr("fake"),
+    ))
+    monkeypatch.setattr(cli.GraphDatabase, "driver", lambda *a, **k: nullcontext(
+        SimpleNamespace(session=unexpected_work),
+    ))
+    monkeypatch.setattr("builtins.input", input_reply)
+    assert cli._chat(live=True, allow_paid=True, confirm_gemini_free_tier=False, max_requests=20) == 0
+    assert not capsys.readouterr().err
 
 
 def test_check_database_queries_configured_database(monkeypatch, capsys):
