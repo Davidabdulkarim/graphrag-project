@@ -151,7 +151,9 @@ def _project_anchor_query(*, context: bool = False) -> str:
         )
     return (
         f"MATCH (node:Project {{{ENTITY_ID_FIELDS['Project']}: $id}}) "
-        f"RETURN {{token: elementId(node), labels: labels(node), {', '.join(fields)}}} AS node LIMIT 2"
+        "RETURN {token: elementId(node), labels: labels(node), "
+        f"id: {_string_property('node.project_id')}, "
+        f"{', '.join(fields)}}} AS node LIMIT 2"
     )
 
 
@@ -167,6 +169,7 @@ _EMPLOYEE_ANCHOR = (
 _DEPARTMENT_ANCHOR = (
     f"MATCH (node:Department {{{ENTITY_ID_FIELDS['Department']}: $id}}) "
     "RETURN {token: elementId(node), labels: labels(node), "
+    f"id: {_string_property('node.department_id')}, "
     f"name: {_string_property('node.name')}}} AS node LIMIT 2"
 )
 
@@ -339,7 +342,7 @@ def _anchor(
     if len(records) != 1:
         return LookupStatus.AMBIGUOUS_ANCHOR, None
     node = records[0]["node"]
-    if node["labels"] != [label]:
+    if node["labels"] != [label] or node.get("id") != identifier:
         return LookupStatus.MALFORMED_ANCHOR, None
     return LookupStatus.FOUND, node
 

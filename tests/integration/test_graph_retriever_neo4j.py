@@ -11,9 +11,13 @@ from neo4j import GraphDatabase, ManagedTransaction
 from neo4j.exceptions import Neo4jError
 
 from graphrag import graph_retriever as retrieval
+from graphrag import retrieval_models as rm
 from graphrag.constraints import initialize_constraints
 from graphrag.graph_retriever import get_management_chain, get_project_staffing, get_recorded_skill_coverage
 from graphrag.ingestion import ingest_dataset
+from graphrag.llm.contracts import ToolCall
+from graphrag.qa_evidence import EvidenceLedger, prepare_evidence
+from graphrag.qa_tools import TargetIntent, dispatch_retrieval
 from graphrag.retrieval_models import (
     ChainTermination, CoverageAssessment, DataIssue, EdgeEvidence, EntityIdentity, EntityMatchBasis,
     EntityResolutionStatus, EntitySuggestionsStatus, IssueCode, LookupStatus, RecordedSkillCoverageResult,
@@ -783,6 +787,132 @@ def completed_dataset(constrained_graph):
 
 
 @pytest.mark.neo4j_live
+@pytest.mark.parametrize(
+    "tool, result_type, label, relationship, direction, anchor_attr",
+    [
+        (
+            "get_employee_projects", rm.EmployeeProjectsResult,
+            "Employee", "WORKS_ON", "source", "employee",
+        ),
+        (
+            "get_employee_skills", rm.EmployeeSkillsResult,
+            "Employee", "HAS_SKILL", "source", "employee",
+        ),
+        (
+            "get_employee_technologies", rm.EmployeeTechnologiesResult,
+            "Employee", "HAS_EXPERIENCE_WITH", "source", "employee",
+        ),
+        (
+            "get_management_chain", rm.ManagementChainResult,
+            "Employee", "REPORTS_TO", "source", "employee",
+        ),
+        (
+            "get_direct_reports", rm.DirectReportsResult,
+            "Employee", "REPORTS_TO", "target", "manager",
+        ),
+        (
+            "get_employee_organization", rm.EmployeeOrganizationResult,
+            "Employee", "WORKS_IN", "source", "employee",
+        ),
+        (
+            "get_project_staffing", rm.ProjectStaffingResult,
+            "Project", "WORKS_ON", "target", "project",
+        ),
+        (
+            "get_project_dependencies", rm.ProjectDependenciesResult,
+            "Project", "DEPENDS_ON", "source", "project",
+        ),
+        (
+            "get_project_context", rm.ProjectContextResult,
+            "Project", "USES_TECHNOLOGY", "source", "project",
+        ),
+        (
+            "get_recorded_skill_coverage", rm.RecordedSkillCoverageResult,
+            "Project", "REQUIRES_SKILL", "source", "project",
+        ),
+        (
+            "get_department_organization", rm.DepartmentOrganizationResult,
+            "Department", "LEADS", "target", "department",
+        ),
+    ],
+)
+def test_cross_layer_evidence_against_completed_dataset(
+    completed_dataset, tool, result_type, label,
+    relationship, direction, anchor_attr,
+):
+    session, _, dataset = completed_dataset
+
+    # Select an anchor with recorded evidence for the requested operation.
+    anchor_ids = sorted({
+        getattr(edge, f"{direction}_id")
+        for edge in dataset.relationships
+        if edge.relationship_type == relationship
+        and getattr(edge, f"{direction}_type") == label
+    })
+    assert anchor_ids
+    anchor_id = anchor_ids[0]
+
+    expected_edges = {
+        _recorded_edge(edge)
+        for edge in dataset.relationships
+        if edge.relationship_type == relationship
+        and getattr(edge, f"{direction}_id") == anchor_id
+        and getattr(edge, f"{direction}_type") == label
+    }
+
+    intent = TargetIntent(tool, label, "id", anchor_id)
+    call = ToolCall(
+        "cross-layer",
+        tool,
+        {"reference_kind": "id", "reference": anchor_id},
+    )
+
+    result = dispatch_retrieval(
+        session, call, intent=intent, evidence=EvidenceLedger(),
+    )
+
+    assert type(result) is result_type
+    assert result.lookup == LookupStatus.FOUND
+
+    anchor = getattr(result, anchor_attr)
+    assert anchor is not None
+    assert getattr(anchor, ENTITY_ID_FIELDS[label]) == anchor_id
+
+    payload = prepare_evidence(result).payload
+    assert payload["lookup"] == LookupStatus.FOUND.value
+    assert payload["issues"] == []
+
+    anchors = [
+        record["fact"]["identity"]
+        for record in payload["records"]
+        if record["collection"] == "anchor"
+    ]
+    assert len(anchors) == 1
+    assert anchors[0]["label"] == label
+    assert anchors[0]["business_id"] == anchor_id
+
+    # Compare projected relationships against independently recorded data.
+    projected_edges = set()
+    for record in payload["records"]:
+        fact = record["fact"]
+        for key in ("edge", "requirement_edge", "recorded_edge"):
+            if key not in fact:
+                continue
+            edge = fact[key]
+            projected_edges.add((
+                (edge["source"]["label"], edge["source"]["business_id"]),
+                edge["relationship_type"],
+                (edge["target"]["label"], edge["target"]["business_id"]),
+            ))
+
+    recorded_edges = {
+        _recorded_edge(edge) for edge in dataset.relationships
+    }
+    assert projected_edges <= recorded_edges
+    assert projected_edges & expected_edges
+
+
+@pytest.mark.neo4j_live
 def test_retrieval_against_completed_dataset(completed_dataset):
     session, prefix, dataset = completed_dataset
     project = next(entity for entity in dataset.entities if entity.entity_type == "Project")
@@ -881,9 +1011,11 @@ def test_project_dependencies_and_project_context_handle_malformed_records(const
         DataIssue(IssueCode.CONFLICTING_EDGES, 1), DataIssue(IssueCode.MALFORMED_ENDPOINT, 1),
         DataIssue(IssueCode.MALFORMED_PROPERTIES, 4),
     )
-    assert session.run(retrieval._PROJECT_CONTEXT_ANCHOR, id=project_id).single()["node"].keys() == {
-        "token", "labels", "name", "status", "description", "priority", "start_date", "end_date",
+    anchor = session.run(retrieval._PROJECT_CONTEXT_ANCHOR, id=project_id).single()["node"]
+    assert anchor.keys() == {
+        "token", "labels", "id", "name", "status", "description", "priority", "start_date", "end_date",
     }
+    assert anchor["id"] == project_id
 
 
 @pytest.mark.neo4j_live

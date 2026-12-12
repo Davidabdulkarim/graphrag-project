@@ -72,7 +72,7 @@ def test_missing_exact_id_preserves_input_and_uses_managed_read(identifier):
             EmployeeSummary("key", "Ada", "Ng", "Engineer"), "Ada Ng",
         ),
         (
-            "Project", retrieval._PROJECT_ANCHOR, {"name": "Payroll", "status": "cancelled"},
+            "Project", retrieval._PROJECT_ANCHOR, {"id": "key", "name": "Payroll", "status": "cancelled"},
             ProjectSummary("key", "Payroll", ProjectStatus.CANCELLED), "Payroll",
         ),
     ],
@@ -101,11 +101,11 @@ def test_exact_id_returns_safe_immutable_candidate_and_is_retry_safe(entity_type
     [
         ("Project", [{"labels": ["Project", "Extra"]}], IssueCode.MALFORMED_ENDPOINT),
         (
-            "Project", [{"labels": ["Project"], "name": "Payroll", "status": "unknown"}],
+            "Project", [{"labels": ["Project"], "id": "key", "name": "Payroll", "status": "unknown"}],
             IssueCode.MALFORMED_PROPERTIES,
         ),
         (
-            "Employee", [{"labels": ["Employee"], "first_name": "Ada", "last_name": "Ng", "job_title": None}],
+            "Employee", [{"labels": ["Employee"], "id": "key", "first_name": "Ada", "last_name": "Ng", "job_title": None}],
             IssueCode.MALFORMED_PROPERTIES,
         ),
         (

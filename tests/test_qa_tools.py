@@ -38,6 +38,29 @@ def _candidate(label, identifier, basis=rm.EntityMatchBasis.EXACT_ID):
     return rm.EntityCandidate(rm.EntityIdentity(label, identifier), summary, basis)
 
 
+def _retrieval_result(name, identifier):
+    """Build a successful retrieval result with the requested anchor identity."""
+    employee = rm.EmployeeSummary(identifier, "Ada", "Ng", "Engineer")
+    project = rm.ProjectSummary(identifier, "Platform", "active")
+    department = rm.DepartmentSummary(identifier, "Operations")
+
+    results = {
+        "get_employee_projects": rm.EmployeeProjectsResult(FOUND, employee),
+        "get_employee_skills": rm.EmployeeSkillsResult(FOUND, employee),
+        "get_employee_technologies": rm.EmployeeTechnologiesResult(FOUND, employee),
+        "get_management_chain": rm.ManagementChainResult(FOUND, employee),
+        "get_direct_reports": rm.DirectReportsResult(FOUND, employee),
+        "get_employee_organization": rm.EmployeeOrganizationResult(FOUND, employee),
+        "get_project_staffing": rm.ProjectStaffingResult(FOUND, project),
+        "get_project_dependencies": rm.ProjectDependenciesResult(FOUND, project),
+        "get_project_context": rm.ProjectContextResult(FOUND, project),
+        "get_recorded_skill_coverage": rm.RecordedSkillCoverageResult(FOUND, project),
+        "get_department_organization": rm.DepartmentOrganizationResult(FOUND, department),
+    }
+
+    return results[name]
+
+
 def _stub_operation(monkeypatch, name, response):
     label, _, description = tools._RETRIEVAL[name]
     operation = Mock(return_value=response)
@@ -57,9 +80,9 @@ def test_closed_registry_and_exact_allowlisted_dispatch(monkeypatch, name, label
     kinds = spec.parameters["properties"]["reference_kind"]["enum"]
     assert set(kinds) == ({"id", "entity_ref"} if label == "Department" else {"id", "full_name", "entity_ref"})
     assert tools._RETRIEVAL[name][1] is getattr(tools.retrieval, name)
-    response = Mock()
-    operation = _stub_operation(monkeypatch, name, response)
     identifier = " ID 🧭 "
+    response = _retrieval_result(name, identifier)
+    operation = _stub_operation(monkeypatch, name, response)
     resolved = rm.EntityResolutionResult(rm.EntityResolutionStatus.FOUND, (_candidate(label, identifier),))
     resolver = Mock(return_value=resolved)
     monkeypatch.setattr(tools.retrieval, "resolve_entity", resolver)
@@ -73,6 +96,158 @@ def test_closed_registry_and_exact_allowlisted_dispatch(monkeypatch, name, label
         resolver.assert_not_called()
     else:
         resolver.assert_called_once_with(session, label, identifier, match_by="id")
+
+
+@pytest.mark.parametrize(("name", "label"), OPERATIONS.items())
+def test_dispatch_rejects_conflicting_retrieval_identity(monkeypatch, name, label):
+    identifier = "EXPECTED-ID"
+    conflicting_identifier = "CONFLICTING-ID"
+
+    response = _retrieval_result(name, conflicting_identifier)
+    operation = _stub_operation(monkeypatch, name, response)
+
+    resolved = rm.EntityResolutionResult(
+        rm.EntityResolutionStatus.FOUND,
+        (_candidate(label, identifier),),
+    )
+    resolver = Mock(return_value=resolved)
+    monkeypatch.setattr(tools.retrieval, "resolve_entity", resolver)
+
+    session = Mock()
+    intent = tools.TargetIntent(name, label, "id", identifier)
+
+    with pytest.raises(
+        tools.ToolValidationError,
+        match="Retrieval result conflicts with the authorized identity.",
+    ):
+        tools.dispatch_retrieval(
+            session,
+            _retrieval_call(name, reference=identifier),
+            intent=intent,
+            evidence=EvidenceLedger(),
+        )
+
+    operation.assert_called_once_with(session, identifier)
+
+    if label == "Department":
+        resolver.assert_not_called()
+    else:
+        resolver.assert_called_once_with(
+            session, label, identifier, match_by="id"
+        )
+
+
+@pytest.mark.parametrize(("name", "returned_name"), [
+    ("get_employee_skills", "get_project_staffing"),
+    ("get_project_staffing", "get_department_organization"),
+    ("get_department_organization", "get_employee_skills"),
+])
+def test_dispatch_rejects_conflicting_entity_type(
+    monkeypatch, name, returned_name
+):
+    identifier = "SHARED-ID"
+    label = OPERATIONS[name]
+
+    response = _retrieval_result(returned_name, identifier)
+    operation = _stub_operation(monkeypatch, name, response)
+
+    resolved = rm.EntityResolutionResult(
+        rm.EntityResolutionStatus.FOUND,
+        (_candidate(label, identifier),),
+    )
+    resolver = Mock(return_value=resolved)
+    monkeypatch.setattr(tools.retrieval, "resolve_entity", resolver)
+
+    session = Mock()
+    intent = tools.TargetIntent(name, label, "id", identifier)
+
+    with pytest.raises(
+        tools.ToolValidationError,
+        match="Retrieval result conflicts with the authorized identity.",
+    ):
+        tools.dispatch_retrieval(
+            session,
+            _retrieval_call(name, reference=identifier),
+            intent=intent,
+            evidence=EvidenceLedger(),
+        )
+
+    operation.assert_called_once_with(session, identifier)
+
+
+@pytest.mark.parametrize(("name", "response"), [
+    ("get_employee_skills", rm.EmployeeSkillsResult(FOUND)),
+    ("get_direct_reports", rm.DirectReportsResult(FOUND)),
+    ("get_project_staffing", rm.ProjectStaffingResult(FOUND)),
+    ("get_department_organization", rm.DepartmentOrganizationResult(FOUND)),
+])
+def test_dispatch_rejects_missing_anchor(monkeypatch, name, response):
+    identifier = "EXPECTED-ID"
+    label = OPERATIONS[name]
+
+    operation = _stub_operation(monkeypatch, name, response)
+
+    resolved = rm.EntityResolutionResult(
+        rm.EntityResolutionStatus.FOUND,
+        (_candidate(label, identifier),),
+    )
+    resolver = Mock(return_value=resolved)
+    monkeypatch.setattr(tools.retrieval, "resolve_entity", resolver)
+
+    session = Mock()
+    intent = tools.TargetIntent(name, label, "id", identifier)
+
+    with pytest.raises(
+        tools.ToolValidationError,
+        match="Retrieval result conflicts with the authorized identity.",
+    ):
+        tools.dispatch_retrieval(
+            session,
+            _retrieval_call(name, reference=identifier),
+            intent=intent,
+            evidence=EvidenceLedger(),
+        )
+
+    operation.assert_called_once_with(session, identifier)
+
+
+@pytest.mark.parametrize("status", [
+    rm.LookupStatus.NOT_FOUND,
+    rm.LookupStatus.AMBIGUOUS_ANCHOR,
+    rm.LookupStatus.MALFORMED_ANCHOR,
+])
+def test_dispatch_preserves_non_found_lookup_status(monkeypatch, status):
+    name = "get_employee_skills"
+    label = "Employee"
+    identifier = "EXPECTED-ID"
+
+    response = rm.EmployeeSkillsResult(status)
+    operation = _stub_operation(monkeypatch, name, response)
+
+    resolved = rm.EntityResolutionResult(
+        rm.EntityResolutionStatus.FOUND,
+        (_candidate(label, identifier),),
+    )
+    resolver = Mock(return_value=resolved)
+    monkeypatch.setattr(tools.retrieval, "resolve_entity", resolver)
+
+    session = Mock()
+    intent = tools.TargetIntent(name, label, "id", identifier)
+
+    result = tools.dispatch_retrieval(
+        session,
+        _retrieval_call(name, reference=identifier),
+        intent=intent,
+        evidence=EvidenceLedger(),
+    )
+
+    assert result is response
+    assert result.lookup == status
+
+    operation.assert_called_once_with(session, identifier)
+    resolver.assert_called_once_with(
+        session, label, identifier, match_by="id"
+    )
 
 
 @pytest.mark.parametrize(("tool_call", "intent"), [

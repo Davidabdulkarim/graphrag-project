@@ -1113,117 +1113,131 @@ class Chat:
             with self._session() as session:
                 self._charge_resolution(question)
                 result = tools.suggest_targets(session, intent.label, intent.reference)
-        self._time_left(question)
-        if len(question.reads) >= MAX_RETRIEVALS:
-            raise _WorkLimit()
-        if intent.label != "Department" and question.resolutions >= MAX_RESOLUTIONS:
-            raise _WorkLimit(resource="resolver")
-        choice = self._clarify(
-            question, intent, result, reply, target_choices=authorization.choices,
-            asserted=_assertion_identity(question, authorization.root),
-        )
-        selected = choice.target
-        _check_superseded_name(question, selected)
-        selected_scope = _read_scope(question, selected)
-        if (intent.tool, selected_scope) in question.pending_reads:
-            raise _WorkLimit(resource="resolver")
-
-        previous = authorization.root or proposed
-        dispatch_target = selected
-        if selected.kind == "full_name":
-            identity = choice.identity
-            if identity is None:
-                # Resolving the chosen name still leaves a separate exact-ID recheck.
-                if MAX_RESOLUTIONS - question.resolutions < _fresh_cost(selected):
-                    question.pending_reads[intent.tool, selected_scope] = _ReadDecision(
-                        intent.tool, selected, _Authorization(root=selected, focus_choice=authorization.focus_choice),
-                        selected_scope, fresh=True, menu_proposal=_target_key(proposed),
-                    )
-                    raise _WorkLimit(resource="resolver")
-                with self._session() as session:
-                    resolved = self._resolve(question, session, selected.label, selected.literal, match_by="full_name")
-                self._time_left(question)
-                if (resolved.status != rm.EntityResolutionStatus.FOUND or len(resolved.candidates) != 1
-                        or resolved.candidates[0].identity.label != selected.label):
-                    raise ChatError("The selected target could not be verified. " + _CLARIFY)
-                identity = resolved.candidates[0].identity
-            if not _valid_text(identity.business_id, MAX_ID_BYTES):
-                raise ChatError("The selected target ID exceeds the request limit.")
-            dispatch_target = _Target(selected.label, "id", identity.business_id)
-
-        replacement = None
-        affected_binding = authorization
-        selected_identity = _known_identity(question, dispatch_target)
-        if not authorization.choices and selected != previous:
-            if previous.kind == "id" and scope.kind == "full_name":
-                # The effective ID may also be independently authored for other work.
-                replacement = (scope, dispatch_target)
-                affected_binding = replace(authorization, root=scope)
-            else:
-                replacement = (previous, dispatch_target)
-        elif (selected.kind == "full_name" and selected_identity is not None
-              and _changes_root(question, selected, selected_identity)):
-            previous_identities = {
-                read.anchor for read in question.completed.values()
-                if (root := read.scope or read.authorization.root) is not None
-                and _target_key(root) == _target_key(selected)
-            }
-            if len(previous_identities) != 1:
-                raise ChatError(_CLARIFY)
-            verified = question.cache.get(selected)
-            if verified is None:
-                raise ChatError(_CLARIFY)
-            # A menu selection of a name does not authorize an ID discovered afterward.
-            self._clarify(question, intent, verified, reply, asserted=next(iter(previous_identities)))
-            replacement = (selected, dispatch_target)
-            affected_binding = _Authorization(root=selected)
-
-        independent_exact = False
-        if replacement is not None:
-            previous, _ = replacement
-            assertions = _assertions_for(question, previous)
-            if (
-                assertions and previous.kind == "id" and previous not in assertions[0].roots
-                and previous in _literal_targets(_authorization_text(text))
-            ):
-                independent_exact = _requested_scopes(question, intent.tool, previous) == {previous}
-                if not independent_exact:
-                    raise ChatError(_CLARIFY)
-            if len(assertions) > 1 and not independent_exact:
-                raise ChatError(_CLARIFY)
-
-        if selected.kind == "entity_ref":
-            binding = replace(authorization, choices=())
-        else:
-            binding = _Authorization(root=dispatch_target if replacement is not None else selected,
-                                     focus_choice=authorization.focus_choice)
-        confirmed_name = previous if previous.kind == "full_name" else None
-        if replacement is not None:
-            selected_scope = _read_scope(question, replacement[0])
-        decision = _ReadDecision(
-            intent.tool, dispatch_target, binding, selected_scope,
-            expected=_known_identity(question, dispatch_target), fresh=True, confirmed_name=confirmed_name,
-            replaces=replacement[0] if replacement is not None else None, menu_proposal=_target_key(proposed),
-            independent_exact=independent_exact,
-        )
-        if MAX_RESOLUTIONS - question.resolutions < _fresh_cost(decision.target):
-            question.pending_reads[decision.tool, decision.scope] = decision
-            raise _WorkLimit(resource="resolver")
-        if decision.replaces is not None and question.delivered:
-            retired = decision.replaces
-            unknown_root = (
-                retired.kind == "full_name" and not any(_target_key(item) == _target_key(retired) for item in explicit)
-                and isinstance(_subject(question, retired), _Target)
+        while True:
+            self._time_left(question)
+            if len(question.reads) >= MAX_RETRIEVALS:
+                raise _WorkLimit()
+            if intent.label != "Department" and question.resolutions >= MAX_RESOLUTIONS:
+                raise _WorkLimit(resource="resolver")
+            choice = self._clarify(
+                question, intent, result, reply, target_choices=authorization.choices,
+                asserted=_assertion_identity(question, authorization.root),
             )
-            if unknown_root or _affected_results(
-                question, affected_binding, retired, selected_identity=selected_identity,
-                independent_exact=decision.independent_exact,
-            ):
-                return _Revision(text, decision), None, False
-        result = self._dispatch(question, call, decision)
-        if isinstance(result, rm.EntityResolutionResult) or result.lookup != rm.LookupStatus.FOUND:
-            raise ChatError("The selected target could not be verified. " + _CLARIFY)
-        return result, decision if replacement is not None else None, selected != proposed
+            selected = choice.target
+            _check_superseded_name(question, selected)
+            selected_scope = _read_scope(question, selected)
+            if (intent.tool, selected_scope) in question.pending_reads:
+                raise _WorkLimit(resource="resolver")
+
+            previous = authorization.root or proposed
+            dispatch_target = selected
+            if selected.kind == "full_name":
+                identity = choice.identity
+                if identity is None:
+                    # Resolving the chosen name still leaves a separate exact-ID recheck.
+                    if MAX_RESOLUTIONS - question.resolutions < _fresh_cost(selected):
+                        question.pending_reads[intent.tool, selected_scope] = _ReadDecision(
+                            intent.tool, selected, _Authorization(root=selected, focus_choice=authorization.focus_choice),
+                            selected_scope, fresh=True, menu_proposal=_target_key(proposed),
+                        )
+                        raise _WorkLimit(resource="resolver")
+                    with self._session() as session:
+                        resolved = self._resolve(question, session, selected.label, selected.literal, match_by="full_name")
+                    self._time_left(question)
+                    if (resolved.status != rm.EntityResolutionStatus.FOUND or len(resolved.candidates) != 1
+                            or resolved.candidates[0].identity.label != selected.label):
+                        raise ChatError("The selected target could not be verified. " + _CLARIFY)
+                    identity = resolved.candidates[0].identity
+                if not _valid_text(identity.business_id, MAX_ID_BYTES):
+                    raise ChatError("The selected target ID exceeds the request limit.")
+                dispatch_target = _Target(selected.label, "id", identity.business_id)
+
+            replacement = None
+            affected_binding = authorization
+            selected_identity = _known_identity(question, dispatch_target)
+            if not authorization.choices and selected != previous:
+                if previous.kind == "id" and scope.kind == "full_name":
+                    # The effective ID may also be independently authored for other work.
+                    replacement = (scope, dispatch_target)
+                    affected_binding = replace(authorization, root=scope)
+                else:
+                    replacement = (previous, dispatch_target)
+            elif (selected.kind == "full_name" and selected_identity is not None
+                and _changes_root(question, selected, selected_identity)):
+                previous_identities = {
+                    read.anchor for read in question.completed.values()
+                    if (root := read.scope or read.authorization.root) is not None
+                    and _target_key(root) == _target_key(selected)
+                }
+                if len(previous_identities) != 1:
+                    raise ChatError(_CLARIFY)
+                verified = question.cache.get(selected)
+                if verified is None:
+                    raise ChatError(_CLARIFY)
+                # A menu selection of a name does not authorize an ID discovered afterward.
+                self._clarify(question, intent, verified, reply, asserted=next(iter(previous_identities)))
+                replacement = (selected, dispatch_target)
+                affected_binding = _Authorization(root=selected)
+
+            independent_exact = False
+            if replacement is not None:
+                previous, _ = replacement
+                assertions = _assertions_for(question, previous)
+                if (
+                    assertions and previous.kind == "id" and previous not in assertions[0].roots
+                    and previous in _literal_targets(_authorization_text(text))
+                ):
+                    independent_exact = _requested_scopes(question, intent.tool, previous) == {previous}
+                    if not independent_exact:
+                        raise ChatError(_CLARIFY)
+                if len(assertions) > 1 and not independent_exact:
+                    raise ChatError(_CLARIFY)
+
+            if selected.kind == "entity_ref":
+                binding = replace(authorization, choices=())
+            else:
+                binding = _Authorization(root=dispatch_target if replacement is not None else selected,
+                                        focus_choice=authorization.focus_choice)
+            confirmed_name = previous if previous.kind == "full_name" else None
+            if replacement is not None:
+                selected_scope = _read_scope(question, replacement[0])
+            decision = _ReadDecision(
+                intent.tool, dispatch_target, binding, selected_scope,
+                expected=_known_identity(question, dispatch_target), fresh=True, confirmed_name=confirmed_name,
+                replaces=replacement[0] if replacement is not None else None, menu_proposal=_target_key(proposed),
+                independent_exact=independent_exact,
+            )
+            if MAX_RESOLUTIONS - question.resolutions < _fresh_cost(decision.target):
+                question.pending_reads[decision.tool, decision.scope] = decision
+                raise _WorkLimit(resource="resolver")
+            if decision.replaces is not None and question.delivered:
+                retired = decision.replaces
+                unknown_root = (
+                    retired.kind == "full_name" and not any(_target_key(item) == _target_key(retired) for item in explicit)
+                    and isinstance(_subject(question, retired), _Target)
+                )
+                if unknown_root or _affected_results(
+                    question, affected_binding, retired, selected_identity=selected_identity,
+                    independent_exact=decision.independent_exact,
+                ):
+                    return _Revision(text, decision), None, False
+            result = self._dispatch(question, call, decision)
+
+            if isinstance(result, rm.EntityResolutionResult):
+                raise ChatError("The selected target could not be verified. " + _CLARIFY)
+
+            if result.lookup == rm.LookupStatus.FOUND:
+                return result, decision if replacement is not None else None, selected != proposed
+
+            if result.lookup != rm.LookupStatus.NOT_FOUND:
+                raise ChatError("The selected target could not be verified. " + _CLARIFY)
+
+            # Continue clarification without committing the unsuccessful replacement.
+            authorization = _Authorization(
+                root=decision.replaces or authorization.root or proposed,
+                focus_choice=authorization.focus_choice,
+            )
+            result = rm.EntityResolutionResult(rm.EntityResolutionStatus.INDETERMINATE)
 
     def _update_focus(self, question: _Question, answer: tools.ValidatedSubmission, *, omissions: bool) -> None:
         if answer.status != tools.TerminalStatus.ANSWERED or question.pending_employee is not None:

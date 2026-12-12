@@ -162,6 +162,54 @@ def retrieval_target(call: ToolCall) -> TargetIntent:
     return TargetIntent(call.name, _RETRIEVAL[call.name][0], args["reference_kind"], args["reference"])
 
 
+def _validate_retrieval_identity(
+    result: RetrievalResult,
+    expected: rm.EntityIdentity,
+) -> None:
+    """Verify that a successful retrieval belongs to the authorized identity."""
+    if result.lookup != rm.LookupStatus.FOUND:
+        return
+
+    actual: rm.EntityIdentity | None = None
+
+    if isinstance(result, rm.DirectReportsResult):
+        if result.manager is not None:
+            actual = rm.EntityIdentity(
+                "Employee", result.manager.employee_id
+            )
+    elif isinstance(result, (
+        rm.EmployeeProjectsResult,
+        rm.EmployeeSkillsResult,
+        rm.EmployeeTechnologiesResult,
+        rm.ManagementChainResult,
+        rm.EmployeeOrganizationResult,
+    )):
+        if result.employee is not None:
+            actual = rm.EntityIdentity(
+                "Employee", result.employee.employee_id
+            )
+    elif isinstance(result, (
+        rm.ProjectStaffingResult,
+        rm.ProjectDependenciesResult,
+        rm.ProjectContextResult,
+        rm.RecordedSkillCoverageResult,
+    )):
+        if result.project is not None:
+            actual = rm.EntityIdentity(
+                "Project", result.project.project_id
+            )
+    elif isinstance(result, rm.DepartmentOrganizationResult):
+        if result.department is not None:
+            actual = rm.EntityIdentity(
+                "Department", result.department.department_id
+            )
+
+    if actual != expected:
+        raise ToolValidationError(
+            "Retrieval result conflicts with the authorized identity."
+        )
+
+
 def dispatch_retrieval(
     session: Session, call: ToolCall, *, intent: TargetIntent | None, evidence: EvidenceLedger,
     resolve: Callable[..., rm.EntityResolutionResult] | None = None,
@@ -195,9 +243,14 @@ def dispatch_retrieval(
         if kind == "id" and resolved.candidates[0].identity.business_id != reference:
             raise ToolValidationError("Invalid resolved identity.")
         reference = resolved.candidates[0].identity.business_id
+
+    expected = rm.EntityIdentity(label, reference)
     if before_read is not None:
-        before_read(rm.EntityIdentity(label, reference))
-    return operation(session, reference)
+        before_read(expected)
+
+    result = operation(session, reference)
+    _validate_retrieval_identity(result, expected)
+    return result
 
 
 @dataclass(frozen=True)

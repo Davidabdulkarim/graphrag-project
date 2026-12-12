@@ -142,7 +142,7 @@ def test_chat_output_handles_relationship_excerpt_and_unicode_prompt(monkeypatch
         rm.LookupStatus.FOUND, rm.ProjectSummary(project.business_id, "Platform", "active"),
         assignments=(rm.ProjectAssignment(
             rm.EmployeeSummary(employee.business_id, "Ada", "Ng", "Engineer"), "Engineer", 50, None, None,
-            rm.EdgeEvidence(employee, "ASSIGNED_TO", project),
+            rm.EdgeEvidence(employee, "WORKS_ON", project),
         ),),
     )
     ledger = qa_evidence.EvidenceLedger()
@@ -186,7 +186,7 @@ def test_chat_output_handles_relationship_excerpt_and_unicode_prompt(monkeypatch
         output = stream.buffer.getvalue().decode(encoding)
         assert stream.encoding == encoding and stream.errors == "strict"
     assert asked == ["first question", "second question"]
-    assert "ASSIGNED_TO" in output and "Café" in output
+    assert "WORKS_ON" in output and "Café" in output
     arrow, prompt = ("→", "確認") if encoding == "utf-8" else (r"\u2192", r"\u78ba\u8a8d")
     assert arrow in output and output.count(prompt) == 2
 

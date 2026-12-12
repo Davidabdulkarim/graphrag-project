@@ -65,8 +65,9 @@ def test_employee_anchor_identity_consistency():
         id=requested_id,
     )
 
-    assert lookup == rm.LookupStatus.FOUND
-    assert employee.employee_id == returned_id
+    assert lookup == rm.LookupStatus.MALFORMED_ANCHOR
+    assert employee is None
+    assert token is None
 
 def test_employee_items_identity_consistency(monkeypatch):
     requested_id = "EMP-000001"
@@ -165,27 +166,21 @@ def test_public_employee_skills_identity_consistency():
         session, requested_id
     )
 
-    assert result.lookup == rm.LookupStatus.FOUND
-    assert result.employee.employee_id == returned_id
-    assert len(result.skills) == 1
-
-    assert (
-        result.skills[0].evidence.source.business_id
-        == requested_id
+    assert result == rm.EmployeeSkillsResult(
+        lookup=rm.LookupStatus.MALFORMED_ANCHOR,
     )
 
-    assert tx.run.call_count == 2
-
-    assert tx.run.call_args_list[1].kwargs == {
-        "token": "grace-token"
-    }
+    tx.run.assert_called_once_with(
+        graph._EMPLOYEE_ANCHOR,
+        id=requested_id,
+    )
 
 from graphrag import qa_tools
 from graphrag.qa_evidence import EvidenceLedger
 from test_chatbot import ADA, GRACE, SKILLS, candidate, retrieve
 
 
-def test_dispatch_accepts_conflicting_employee_identity(monkeypatch):
+def test_dispatch_rejects_conflicting_employee_identity(monkeypatch):
     session = Mock()
     before_read = Mock()
 
@@ -209,14 +204,18 @@ def test_dispatch_accepts_conflicting_employee_identity(monkeypatch):
 
     call = retrieve(ADA.business_id)
 
-    result = qa_tools.dispatch_retrieval(
-        session,
-        call,
-        intent=qa_tools.retrieval_target(call),
-        evidence=EvidenceLedger(),
-        resolve=resolve,
-        before_read=before_read,
-    )
+    with pytest.raises(
+        qa_tools.ToolValidationError,
+        match="Retrieval result conflicts with the authorized identity.",
+    ):
+        qa_tools.dispatch_retrieval(
+            session,
+            call,
+            intent=qa_tools.retrieval_target(call),
+            evidence=EvidenceLedger(),
+            resolve=resolve,
+            before_read=before_read,
+        )
 
     resolve.assert_called_once_with(
         session, "Employee", ADA.business_id, match_by="id"
@@ -225,12 +224,14 @@ def test_dispatch_accepts_conflicting_employee_identity(monkeypatch):
     before_read.assert_called_once_with(ADA)
     operation.assert_called_once_with(session, ADA.business_id)
 
-    assert result.employee.employee_id == GRACE.business_id
 
-from graphrag.qa_evidence import prepare_evidence
+from graphrag.qa_evidence import (
+    EvidenceProjectionError,
+    prepare_evidence,
+)
 
 
-def test_evidence_accepts_conflicting_skill_owner():
+def test_evidence_rejects_conflicting_skill_owner():
     skill = rm.EntityIdentity("Skill", "SKL-000001")
 
     result = rm.EmployeeSkillsResult(
@@ -252,40 +253,16 @@ def test_evidence_accepts_conflicting_skill_owner():
         ),
     )
 
-    ledger = EvidenceLedger()
-    call = retrieve(ADA.business_id)
-
-    prepared = prepare_evidence(result)
-    staged = ledger.stage_result(call, prepared)
-
-    ledger.mark_submitted(staged)
-    ledger.mark_delivered(staged)
-
-    records = staged.result.payload["records"]
-
-    anchor = records[0]["fact"]["identity"]
-    owner = records[1]["fact"]["edge"]["source"]
-
-    assert anchor["business_id"] == ADA.business_id
-    assert owner["business_id"] == GRACE.business_id
-
-    assert anchor["entity_ref"] != owner["entity_ref"]
-
-    assert ledger.resolve_entity_ref(
-        anchor["entity_ref"]
-    ) == ADA
-
-    assert ledger.resolve_entity_ref(
-        owner["entity_ref"]
-    ) == GRACE
-
-    for record in records:
-        assert ledger.has_citation(record["evidence_ref"])
+    with pytest.raises(
+        EvidenceProjectionError,
+        match="Retrieval result contains inconsistent semantic evidence.",
+    ):
+        prepare_evidence(result)
 
 from test_chatbot import harness, terminal, unexpected_reply
 
 
-def test_chatbot_accepts_conflicting_employee_answer(harness):
+def test_chatbot_rejects_conflicting_employee_answer(harness):
     operation = harness.operations[SKILLS]
 
     operation.side_effect = None
@@ -300,35 +277,28 @@ def test_chatbot_accepts_conflicting_employee_answer(harness):
     )
 
     def finish(_, result, __):
-        record = result.payload["records"][0]
-
-        assert (
-            record["fact"]["identity"]["business_id"]
-            == GRACE.business_id
+        pytest.fail(
+            "Conflicting retrieval evidence reached the language model."
         )
-
-        answer = terminal(result=result)
-        answer.arguments["statements"][0]["text"] = (
-            "The requested employee is Grace Ng."
-        )
-
-        return answer
 
     chat = harness.chat([
         retrieve(ADA.business_id),
         finish,
     ])
 
-    output = chat.ask(
-        "Skills for EMP-000001?",
-        unexpected_reply,
-    )
+    with pytest.raises(
+        chatbot.ChatError,
+        match="The question could not be completed with validated evidence.",
+    ):
+        chat.ask(
+            "Skills for EMP-000001?",
+            unexpected_reply,
+        )
 
     operation.assert_called_once_with(
         harness, ADA.business_id
     )
 
-    assert "The requested employee is Grace Ng." in output
 
 from test_chatbot import PROJECT, STAFFING
 
@@ -337,24 +307,7 @@ import pytest
 from graphrag import chatbot
 
 
-def test_authorization_with_conflicting_membership(
-    harness, monkeypatch
-):
-    original_ask = chatbot.Chat._ask
-
-    def diagnostic_ask(self, *args, **kwargs):
-        try:
-            return original_ask(self, *args, **kwargs)
-        except Exception as error:
-            pytest.fail(
-                f"{type(error).__name__}: {error}",
-                pytrace=True,
-            )
-
-    monkeypatch.setattr(
-        chatbot.Chat, "_ask", diagnostic_ask
-    )
-
+def test_authorization_rejects_conflicting_membership(harness):
     operation = harness.operations[STAFFING]
     operation.side_effect = None
 
@@ -370,7 +323,7 @@ def test_authorization_with_conflicting_membership(
                 None,
                 rm.EdgeEvidence(
                     GRACE,
-                    "ASSIGNED_TO",
+                    "WORKS_ON",
                     PROJECT,
                 ),
             ),
@@ -378,37 +331,31 @@ def test_authorization_with_conflicting_membership(
     )
 
     def follow(_, result, __):
-        edge = result.payload["records"][1]["fact"]["edge"]
-        source = edge["source"]
-
-        assert source["business_id"] == GRACE.business_id
-
-        return retrieve(
-            source["entity_ref"],
-            kind="entity_ref",
-            call_id="dependent",
+        pytest.fail(
+            "Conflicting membership evidence reached the language model."
         )
-
-    def finish(_, result, __):
-        harness.operations[SKILLS].assert_called_once_with(
-            harness, GRACE.business_id
-        )
-        return terminal(result=result)
 
     chat = harness.chat([
         retrieve(PROJECT.business_id, name=STAFFING),
         follow,
-        finish,
     ])
 
-    chat.ask(
-        "Who works on PRJ-000001, and what skills are recorded?",
-        unexpected_reply,
-    )
+    with pytest.raises(
+        chatbot.ChatError,
+        match="The question could not be completed with validated evidence.",
+    ):
+        chat.ask(
+            "Who works on PRJ-000001, and what skills are recorded?",
+            unexpected_reply,
+        )
 
-    harness.operations[SKILLS].assert_called_once_with(
-        harness, GRACE.business_id
+    operation.assert_called_once_with(
+        harness, PROJECT.business_id
     )
+    harness.operations[SKILLS].assert_not_called()
+
+    assert chat.focus == ()
+    assert not harness.session_open
 
 def test_context_rejects_conflicting_employee_identity(harness):
     operation = harness.operations[SKILLS]
@@ -419,20 +366,29 @@ def test_context_rejects_conflicting_employee_identity(harness):
         employee=candidate(GRACE).summary,
     )
 
+    def finish(_, result, __):
+        pytest.fail(
+            "Conflicting retrieval evidence reached the language model."
+        )
+
     chat = harness.chat(
         [
             retrieve(ADA.business_id),
-            lambda _, result, __: terminal(result=result),
+            finish,
         ],
         [
             terminal(),
         ],
     )
 
-    chat.ask(
-        "Skills for EMP-000001?",
-        unexpected_reply,
-    )
+    with pytest.raises(
+        chatbot.ChatError,
+        match="The question could not be completed with validated evidence.",
+    ):
+        chat.ask(
+            "Skills for EMP-000001?",
+            unexpected_reply,
+        )
 
     operation.assert_called_once_with(
         harness, ADA.business_id

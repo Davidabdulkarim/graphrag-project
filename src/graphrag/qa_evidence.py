@@ -11,6 +11,11 @@ from typing import Any, Literal
 
 from graphrag.llm.contracts import ToolCall, ToolResult
 from graphrag import retrieval_models as rm
+from graphrag.retrieval_validation import (
+    RetrievalResult,
+    RetrievalSemanticError,
+    validate_retrieval_semantics,
+)
 
 MAX_RECORDS = 20
 MAX_TOOL_BYTES = 4_096
@@ -21,12 +26,6 @@ BUDGET_EXHAUSTED = "evidence_budget_exhausted"
 _CITATION_SLOT = "E." + "0" * 22 + ".0000"
 _ENTITY_SLOT = "N." + "0" * 22 + ".0000"
 _JSON = dict[str, Any]
-RetrievalResult = (
-    rm.EmployeeProjectsResult | rm.EmployeeSkillsResult | rm.EmployeeTechnologiesResult
-    | rm.DirectReportsResult | rm.ManagementChainResult | rm.EmployeeOrganizationResult
-    | rm.DepartmentOrganizationResult | rm.ProjectStaffingResult | rm.ProjectDependenciesResult
-    | rm.ProjectContextResult | rm.RecordedSkillCoverageResult
-)
 
 
 class EvidenceProjectionError(ValueError):
@@ -255,6 +254,13 @@ class PreparedEvidence:
 
 
 def prepare_evidence(result: RetrievalResult) -> PreparedEvidence:
+    try:
+        validate_retrieval_semantics(result)
+    except RetrievalSemanticError:
+        raise EvidenceProjectionError(
+            "Retrieval result contains inconsistent semantic evidence."
+        ) from None
+
     singletons, collections, source_flags = _layout(result)
     application_flags = dict.fromkeys((*singletons, *collections), False)
     records = []

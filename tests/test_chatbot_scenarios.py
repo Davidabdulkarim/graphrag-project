@@ -124,7 +124,7 @@ def test_shared_employee_skills_are_retrieved_once(
                     None,
                     rm.EdgeEvidence(
                         ADA,
-                        "ASSIGNED_TO",
+                        "WORKS_ON",
                         project,
                     ),
                 ),

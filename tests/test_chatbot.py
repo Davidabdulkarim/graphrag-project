@@ -49,7 +49,7 @@ def staff_project(harness, *identities):
         rm.LookupStatus.FOUND, candidate(PROJECT).summary,
         assignments=tuple(rm.ProjectAssignment(
             candidate(identity).summary, "Engineer", 50, None, None,
-            rm.EdgeEvidence(identity, "ASSIGNED_TO", PROJECT),
+            rm.EdgeEvidence(identity, "WORKS_ON", PROJECT),
         ) for identity in identities),
     )
 
@@ -1656,7 +1656,7 @@ def test_dependent_delivered_reference_and_cited_primary_with_multiple_people(ha
     people = [candidate(identity).summary for identity in (ADA, GRACE)]
     assignments = tuple(rm.ProjectAssignment(
         person, "Engineer", 50, None, None,
-        rm.EdgeEvidence(rm.EntityIdentity("Employee", person.employee_id), "ASSIGNED_TO", PROJECT),
+        rm.EdgeEvidence(rm.EntityIdentity("Employee", person.employee_id), "WORKS_ON", PROJECT),
     ) for person in people)
     harness.operations[STAFFING].side_effect = None
     harness.operations[STAFFING].return_value = rm.ProjectStaffingResult(
@@ -1854,7 +1854,7 @@ def test_selected_uncached_typed_name_requires_a_fresh_exact_id_check(harness, m
     harness.operations[STAFFING].return_value = rm.ProjectStaffingResult(
         rm.LookupStatus.FOUND, candidate(PROJECT).summary,
         assignments=(rm.ProjectAssignment(candidate(ADA).summary, "Engineer", 50, None, None,
-                                          rm.EdgeEvidence(ADA, "ASSIGNED_TO", PROJECT)),),
+                                          rm.EdgeEvidence(ADA, "WORKS_ON", PROJECT)),),
     )
     named_target = rm.EntityIdentity("Employee", "é" * 1025) if outcome == "oversized_id" else GRACE
     matches = [rm.EntityResolutionResult(FOUND, (candidate(PROJECT),)),
@@ -2431,7 +2431,7 @@ def test_repeated_reference_tracks_all_delivered_origins_at_authorization(harnes
     harness.operations[STAFFING].side_effect = lambda _, identifier: rm.ProjectStaffingResult(
         rm.LookupStatus.FOUND, candidate(rm.EntityIdentity("Project", identifier)).summary,
         assignments=(rm.ProjectAssignment(candidate(ADA).summary, "Engineer", 50, None, None,
-                     rm.EdgeEvidence(ADA, "ASSIGNED_TO", rm.EntityIdentity("Project", identifier))),),
+                     rm.EdgeEvidence(ADA, "WORKS_ON", rm.EntityIdentity("Project", identifier))),),
     )
     observed = {}
     expected = {"root", "second"} if repeated_before_use else {"root"}

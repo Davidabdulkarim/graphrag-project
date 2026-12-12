@@ -308,7 +308,10 @@ def test_id_is_never_clipped_and_chain_remains_a_prefix():
         rm.ManagementHop(MANAGER, REPORTS_TO),
         rm.ManagementHop(replace(MANAGER, employee_id=long_id),
                          edge("Employee", "EMP-2", "REPORTS_TO", "Employee", long_id)),
-        rm.ManagementHop(EMPLOYEE, edge("Employee", long_id, "REPORTS_TO", "Employee", "EMP-1")),
+        rm.ManagementHop(
+            replace(MANAGER, employee_id="EMP-3"),
+            edge("Employee", long_id, "REPORTS_TO", "Employee", "EMP-3"),
+        ),
     )
     payload = stage(rm.ManagementChainResult(FOUND, EMPLOYEE, hops, rm.ChainTermination.REACHED_CEO)).result.payload
     assert [item["collection"] for item in payload["records"]] == ["anchor", "hops"]
@@ -321,10 +324,15 @@ def test_id_is_never_clipped_and_chain_remains_a_prefix():
 
 
 def test_oversized_independent_record_can_be_skipped_for_next_fact():
-    bad = rm.EmployeeProjectAssignment(PROJECT, "Lead", 10, DAY, DAY, edge(
-        "Employee", "EMP-1", "WORKS_ON", "Project", "p" * 257,
-    ))
-    good = replace(bad, role="Engineer", evidence=WORKS_ON)
+    long_id = "p" * 257
+    bad = rm.EmployeeProjectAssignment(
+        replace(PROJECT, project_id=long_id),
+        "Lead", 10, DAY, DAY,
+        edge("Employee", "EMP-1", "WORKS_ON", "Project", long_id),
+    )
+    good = replace(
+        bad, project=PROJECT, role="Engineer", evidence=WORKS_ON,
+    )
     payload = stage(rm.EmployeeProjectsResult(FOUND, EMPLOYEE, (bad, good))).result.payload
     assert [row["fact"]["role"] for row in payload["records"] if row["collection"] == "assignments"] == ["Engineer"]
     assert payload["application_truncated"]["assignments"]
@@ -383,22 +391,42 @@ def test_rejected_collection_metadata_survives_staging_without_changing_provider
     assert client_ledger.remaining_bytes == requirements_ledger.remaining_bytes == 12288 - client_stage.size
 
 
-@pytest.mark.parametrize(("result_type", "collection"), [
-    (rm.ProjectStaffingResult, "owner"),
-    (rm.EmployeeProjectsResult, "assignments"),
-    (rm.EmployeeSkillsResult, "skills"),
-    (rm.EmployeeTechnologiesResult, "technologies"),
-    (rm.ManagementChainResult, "hops"),
-    (rm.DirectReportsResult, "reports"),
-    (rm.EmployeeOrganizationResult, "department"),
-    (rm.DepartmentOrganizationResult, "offices"),
-    (rm.ProjectDependenciesResult, "dependents"),
-    (rm.ProjectContextResult, "clients"),
-    (rm.RecordedSkillCoverageResult, "candidates"),
+@pytest.mark.parametrize(("result_type", "anchor", "collection"), [
+    (rm.ProjectStaffingResult, PROJECT, "owner"),
+    (rm.EmployeeProjectsResult, EMPLOYEE, "assignments"),
+    (rm.EmployeeSkillsResult, EMPLOYEE, "skills"),
+    (rm.EmployeeTechnologiesResult, EMPLOYEE, "technologies"),
+    (rm.ManagementChainResult, EMPLOYEE, "hops"),
+    (rm.DirectReportsResult, MANAGER, "reports"),
+    (rm.EmployeeOrganizationResult, EMPLOYEE, "department"),
+    (rm.DepartmentOrganizationResult, DEPARTMENT, "offices"),
+    (rm.ProjectDependenciesResult, PROJECT, "dependents"),
+    (rm.ProjectContextResult, PROJECT, "clients"),
+    (rm.RecordedSkillCoverageResult, PROJECT, "candidates"),
 ])
-def test_result_construction_and_replace_snapshot_rejected_collections(result_type, collection):
+def test_result_construction_and_replace_snapshot_rejected_collections(
+    result_type, anchor, collection,
+):
     supplied = {collection}
-    original = result_type(FOUND, rejected_collections=supplied)
+    if result_type is rm.RecordedSkillCoverageResult:
+        original = result_type(
+            FOUND,
+            anchor,
+            assessment=rm.CoverageAssessment.ASSESSED,
+            requirements=(REQUIREMENT,),
+            rejected_collections=supplied,
+        )
+    elif result_type is rm.ManagementChainResult:
+        original = result_type(
+            FOUND,
+            anchor,
+            termination=rm.ChainTermination.MALFORMED_MANAGER,
+            rejected_collections=supplied,
+        )
+    else:
+        original = result_type(
+            FOUND, anchor, rejected_collections=supplied,
+        )
     supplied.add("caller mutation")
     assert original.rejected_collections == frozenset({collection})
     assert isinstance(original.rejected_collections, frozenset)
@@ -439,8 +467,21 @@ def test_reporting_chain_combines_rejection_termination_and_limit_signals(termin
     (rm.CoverageAssessment.ASSESSED, frozenset({"candidates"}), {"candidates"}),
     (rm.CoverageAssessment.ASSESSED, frozenset(), set()),
 ])
-def test_coverage_combines_rejection_and_assessment_signals(assessment, rejected, expected):
-    result = rm.RecordedSkillCoverageResult(FOUND, PROJECT, assessment, rejected_collections=rejected)
+def test_coverage_combines_rejection_and_assessment_signals(
+    assessment, rejected, expected,
+):
+    requirements = (
+        (REQUIREMENT,)
+        if assessment == rm.CoverageAssessment.ASSESSED
+        else ()
+    )
+    result = rm.RecordedSkillCoverageResult(
+        FOUND,
+        PROJECT,
+        assessment,
+        requirements=requirements,
+        rejected_collections=rejected,
+    )
     assert stage(result).omitted_collections == expected
 
 
@@ -495,3 +536,27 @@ def test_excerpt_order_and_caveats_are_deterministic():
     assert "Employee EMP-1 —REPORTS_TO→ Employee EMP-2" in excerpts[1]
     assert "source termination: depth_limit" in excerpts[1]
     assert "source omissions: hops" in excerpts[1]
+
+
+def test_prepare_evidence_rejects_semantic_conflict_before_projection(
+    monkeypatch,
+):
+    conflicting_edge = replace(
+        HAS,
+        source=rm.EntityIdentity("Employee", MANAGER.employee_id),
+    )
+    skill = rm.EmployeeSkill(
+        "S-1", "SQL", "Data", "expert", 3, conflicting_edge,
+    )
+    result = rm.EmployeeSkillsResult(FOUND, EMPLOYEE, (skill,))
+
+    def unexpected_layout(*args, **kwargs):
+        pytest.fail("Semantic validation must precede evidence projection.")
+
+    monkeypatch.setattr(evidence, "_layout", unexpected_layout)
+
+    with pytest.raises(
+        evidence.EvidenceProjectionError,
+        match="Retrieval result contains inconsistent semantic evidence.",
+    ):
+        evidence.prepare_evidence(result)

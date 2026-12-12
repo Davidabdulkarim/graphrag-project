@@ -21,8 +21,8 @@ def _session(responses):
     return session, tx
 
 
-def _project():
-    return [{"node": {"token": "private", "labels": ["Project"], "name": "Payroll", "status": "cancelled"}}]
+def _project(identifier):
+    return [{"node": {"token": "private", "labels": ["Project"], "id": identifier, "name": "Payroll", "status": "cancelled"}}]
 
 
 def _employee(identifier, *, matches=1, labels=None):
@@ -66,8 +66,12 @@ def test_project_reads_validate_and_short_circuit(read, anchor, result_type):
     identifier = " Exact ' e\u0301 "
     for status, rows in (
         (LookupStatus.NOT_FOUND, []),
-        (LookupStatus.AMBIGUOUS_ANCHOR, _project() * 2),
-        (LookupStatus.MALFORMED_ANCHOR, [{"node": {**_project()[0]["node"], "status": None}}]),
+        (LookupStatus.AMBIGUOUS_ANCHOR, _project(identifier) * 2),
+        (LookupStatus.MALFORMED_ANCHOR, [{"node": {**_project(identifier)[0]["node"], "status": None}}]),
+        (LookupStatus.MALFORMED_ANCHOR, _project("wrong-id")),
+        (LookupStatus.MALFORMED_ANCHOR, [
+            {"node": {key: value for key, value in _project(identifier)[0]["node"].items() if key != "id"}}
+        ]),
     ):
         session, tx = _session({anchor: rows})
         assert read(session, identifier) == result_type(status)
@@ -76,7 +80,7 @@ def test_project_reads_validate_and_short_circuit(read, anchor, result_type):
         session.close.assert_not_called()
 
     session, tx = _session({})
-    node = {**_project()[0]["node"], "description": None, "priority": None, "start_date": None, "end_date": None}
+    node = {**_project(identifier)[0]["node"], "description": None, "priority": None, "start_date": None, "end_date": None}
     tx.run.side_effect = [iter([{"node": node}]), ServiceUnavailable("private server value")]
     with pytest.raises(retrieval.RetrievalError, match=r"retrieval failed \(database\)$") as raised:
         read(session, identifier)
@@ -92,7 +96,7 @@ def test_project_dependencies_direction_sorting_and_self_loop(count):
     ]
     loop = _related({**rows[0]["endpoint"], "id": "anchor", "token": "private"}, count=2)
     session, tx = _session({
-        retrieval._PROJECT_ANCHOR: _project(),
+        retrieval._PROJECT_ANCHOR: _project("anchor"),
         retrieval._PREREQUISITES: [*rows, loop],
         retrieval._DEPENDENTS: [rows[-1], loop],
     })
@@ -114,9 +118,9 @@ def test_project_dependencies_direction_sorting_and_self_loop(count):
     ]
 
 
-def _context_responses(**metadata):
+def _context_responses(identifier="anchor", **metadata):
     node = {
-        **_project()[0]["node"], "description": "Delivery", "priority": "high",
+        **_project(identifier)[0]["node"], "description": "Delivery", "priority": "high",
         "start_date": "2026-02-01", "end_date": "2026-02-01", **metadata,
     }
     return {
@@ -204,15 +208,27 @@ def test_organization_invalid_id_stops_before_database(read, anchor, node, resul
 
 
 @pytest.mark.parametrize(("read", "anchor", "node", "result_type"), _ORGANIZATION_READS)
-@pytest.mark.parametrize("status", [LookupStatus.NOT_FOUND, LookupStatus.AMBIGUOUS_ANCHOR, LookupStatus.MALFORMED_ANCHOR])
-def test_organization_anchor_failures_short_circuit(read, anchor, node, result_type, status):
-    rows = {
-        LookupStatus.NOT_FOUND: [],
-        LookupStatus.AMBIGUOUS_ANCHOR: [{"node": node}] * 2,
-        LookupStatus.MALFORMED_ANCHOR: [{"node": {**node, "name": None, "job_title": None}}],
-    }[status]
-    session, tx = _session({anchor: rows})
+@pytest.mark.parametrize(
+    ("case", "status"),
+    [
+        ("not_found", LookupStatus.NOT_FOUND),
+        ("ambiguous", LookupStatus.AMBIGUOUS_ANCHOR),
+        ("malformed_metadata", LookupStatus.MALFORMED_ANCHOR),
+        ("wrong_id", LookupStatus.MALFORMED_ANCHOR),
+        ("missing_id", LookupStatus.MALFORMED_ANCHOR),
+    ],
+)
+def test_organization_anchor_failures_short_circuit(read, anchor, node, result_type, case, status):
     identifier = " e\u0301 ' "
+    node = {**node, "id": identifier}
+    rows = {
+        "not_found": [],
+        "ambiguous": [{"node": node}] * 2,
+        "malformed_metadata": [{"node": {**node, "name": None, "job_title": None}}],
+        "wrong_id": [{"node": {**node, "id": "wrong-id"}}],
+        "missing_id": [{"node": {key: value for key, value in node.items() if key != "id"}}],
+    }[case]
+    session, tx = _session({anchor: rows})
     assert read(session, identifier) == result_type(status)
     assert session.execute_read.call_args.args[0].timeout == 5.0
     tx.run.assert_called_once_with(anchor, id=identifier)
@@ -228,7 +244,9 @@ def test_organization_database_error_after_anchor_is_sanitized(read, anchor, nod
         retrieval.get_department_organization: [[_related(_employee("leader"))], [], []],
     }[read]
     tx.run.side_effect = [
-        iter([{"node": node}]), *map(iter, prior_reads), ServiceUnavailable("private server value"),
+        iter([{"node": {**node, "id": "private id"}}]),
+        *map(iter, prior_reads),
+        ServiceUnavailable("private server value"),
     ]
     with pytest.raises(retrieval.RetrievalError, match=r"retrieval failed \(database\)$") as raised:
         read(session, "private id")
@@ -422,8 +440,13 @@ def test_managed_callback_carries_timeout_and_binds_exact_id(identifier):
 @pytest.mark.parametrize(
     ("records", "status"),
     [
-        (_project() * 2, LookupStatus.AMBIGUOUS_ANCHOR),
+        (_project("p") * 2, LookupStatus.AMBIGUOUS_ANCHOR),
         ([{"node": {"labels": ["Project", "Extra"]}}], LookupStatus.MALFORMED_ANCHOR),
+        (_project("wrong-id"), LookupStatus.MALFORMED_ANCHOR),
+        (
+            [{"node": {key: value for key, value in _project("p")[0]["node"].items() if key != "id"}}],
+            LookupStatus.MALFORMED_ANCHOR,
+        ),
     ],
 )
 def test_bad_anchor_does_not_read_edges(records, status):
@@ -454,8 +477,13 @@ def test_employee_projects_rejects_invalid_id_before_read(identifier):
     [
         ([], LookupStatus.NOT_FOUND),
         ([{"node": _employee("e")}] * 2, LookupStatus.AMBIGUOUS_ANCHOR),
-        ([{"node": _employee("e", labels=["Employee", "Extra"])}], LookupStatus.MALFORMED_ANCHOR),
-        ([{"node": {**_employee("e"), "job_title": None}}], LookupStatus.MALFORMED_ANCHOR),
+        ([{"node": _employee(" \u00e9 ' ", labels=["Employee", "Extra"])}], LookupStatus.MALFORMED_ANCHOR),
+        ([{"node": {**_employee(" \u00e9 ' "), "job_title": None}}], LookupStatus.MALFORMED_ANCHOR),
+        ([{"node": _employee("wrong-id")}], LookupStatus.MALFORMED_ANCHOR),
+        (
+            [{"node": {key: value for key, value in _employee(" \u00e9 ' ").items() if key != "id"}}],
+            LookupStatus.MALFORMED_ANCHOR,
+        ),
     ],
 )
 def test_employee_projects_short_circuits_anchor_failures(records, status):
@@ -559,7 +587,7 @@ def test_staffing_assesses_before_truncating_and_is_safe_to_retry():
     manager = _employee("z-manager")
     bad = _assignment("zz-invalid", matches=2)
     session, tx = _session({
-        retrieval._PROJECT_ANCHOR: _project(),
+        retrieval._PROJECT_ANCHOR: _project("p"),
         retrieval._OWNERS: [],
         retrieval._MANAGERS: [{"endpoint": manager, "edge_count": 1}],
         retrieval._ASSIGNMENTS: [_assignment(f"e{i:03}") for i in reversed(range(100))]
@@ -583,7 +611,7 @@ def test_staffing_rejects_conflicting_manager_and_malformed_or_duplicate_assignm
     malformed = {**_assignment("malformed"), "allocation": float("nan")}
     wrong_label = _assignment("wrong", labels=["Employee", "Extra"])
     session, _ = _session({
-        retrieval._PROJECT_ANCHOR: _project(),
+        retrieval._PROJECT_ANCHOR: _project("p"),
         retrieval._OWNERS: [],
         retrieval._MANAGERS: [
             {"endpoint": _employee("valid"), "edge_count": 1},
@@ -606,7 +634,7 @@ def test_staffing_rejects_conflicting_manager_and_malformed_or_duplicate_assignm
 def test_staffing_separates_rejected_collections_with_identical_mixed_diagnostics():
     bad_owner = _related(_organization_node("Department", "d", name=None))
     responses = {
-        retrieval._PROJECT_ANCHOR: _project(),
+        retrieval._PROJECT_ANCHOR: _project("p"),
         retrieval._MANAGERS: [_related(_employee("m"))],
         retrieval._ASSIGNMENTS: [_assignment("m")],
     }
@@ -693,7 +721,7 @@ def _candidate(identifier, *skills, status="active", **kwargs):
     ],
 )
 def test_unassessable_requirements_do_not_query_candidates(requirements, assessment, issues):
-    session, tx = _session({retrieval._PROJECT_ANCHOR: _project(), retrieval._REQUIREMENTS: requirements})
+    session, tx = _session({retrieval._PROJECT_ANCHOR: _project("p"), retrieval._REQUIREMENTS: requirements})
     result = retrieval.get_recorded_skill_coverage(session, "p")
     assert result.assessment == assessment
     assert not result.requirements and not result.candidates and not result.truncated
@@ -706,7 +734,7 @@ def test_unassessable_requirements_do_not_query_candidates(requirements, assessm
 def test_coverage_qualifies_all_requirements_before_applying_the_limit():
     matched = (("sql", "intermediate", 1), ("api", "expert", 1))
     session, tx = _session({
-        retrieval._PROJECT_ANCHOR: _project(),
+        retrieval._PROJECT_ANCHOR: _project("p"),
         retrieval._REQUIREMENTS: [_requirement("sql"), _requirement("api")],
         retrieval._SKILL_CANDIDATES: [
             _candidate("a-beginner", ("sql", "beginner", 1), matched[1]),
@@ -787,7 +815,7 @@ def test_coverage_qualifies_all_requirements_before_applying_the_limit():
 ])
 def test_coverage_reports_omissions_only_when_unusable_evidence_could_change_qualification(candidate, issues, omitted):
     session, _ = _session({
-        retrieval._PROJECT_ANCHOR: _project(),
+        retrieval._PROJECT_ANCHOR: _project("p"),
         retrieval._REQUIREMENTS: [_requirement("sql"), _requirement("api")],
         retrieval._SKILL_CANDIDATES: [candidate, _candidate("eligible", ("sql", "expert", 1), ("api", "expert", 1))],
     })
@@ -810,7 +838,7 @@ def test_coverage_reports_omissions_only_when_unusable_evidence_could_change_qua
 def test_context_separates_rejected_collections_with_identical_issue_counts():
     department = _organization_node("Department", "dep", name="Operations")
     owner = _related(department)
-    responses = _context_responses()
+    responses = _context_responses("p")
     responses.update({
         retrieval._OWNERS: [owner],
         retrieval._PROJECT_CLIENTS: [_related(_organization_node("Client", "c", name="Client", industry="IT", country="SE"))],
@@ -877,9 +905,9 @@ def test_dependency_retry_discards_rejections_from_failed_attempt():
     bad = _related(_organization_node("Project", "bad", name="Bad", status="invalid"))
     good = _related(_organization_node("Project", "good", name="Good", status="active"))
     first_tx = Mock()
-    first_tx.run.side_effect = [iter(_project()), iter([bad]), ServiceUnavailable("private server value")]
+    first_tx.run.side_effect = [iter(_project("p")), iter([bad]), ServiceUnavailable("private server value")]
     _, second_tx = _session({
-        retrieval._PROJECT_ANCHOR: _project(),
+        retrieval._PROJECT_ANCHOR: _project("p"),
         retrieval._PREREQUISITES: [good],
         retrieval._DEPENDENTS: [bad],
     })

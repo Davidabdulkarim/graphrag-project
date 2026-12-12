@@ -348,7 +348,7 @@ def test_overlapping_project_members(
                     None,
                     rm.EdgeEvidence(
                         employee,
-                        "ASSIGNED_TO",
+                        "WORKS_ON",
                         project,
                     ),
                 )
@@ -742,7 +742,7 @@ def test_changed_project_relationships_are_read_fresh(
                     date(2026, 12, 31),
                     rm.EdgeEvidence(
                         ADA,
-                        "ASSIGNED_TO",
+                        "WORKS_ON",
                         project,
                     ),
                 )
@@ -776,7 +776,7 @@ def test_changed_project_relationships_are_read_fresh(
 
             assert (
                 edge["relationship_type"]
-                == "ASSIGNED_TO"
+                == "WORKS_ON"
             )
 
             actual.add(
