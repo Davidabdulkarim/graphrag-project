@@ -2527,6 +2527,683 @@ def test_repeated_reference_tracks_all_delivered_origins_at_authorization(harnes
     harness.operations[SKILLS].assert_called_once_with(harness, ADA.business_id)
 
 
+def test_confirmed_name_reuses_delivered_skills(harness, observed_questions):
+    def finish(_, result, __):
+        original = harness.exchanges[0].steps[1][1]
+        assert result.payload == {
+            "status": "duplicate_retrieval",
+            "confirmed_name": "Ada Ng",
+            "reused_evidence_ref": original.payload["records"][0]["evidence_ref"],
+        }
+        question, = observed_questions
+        assert not question.confirmed_names
+        return terminal()
+
+    chat = harness.chat([
+        retrieve(ADA.business_id), retrieve("Ada Ng", kind="full_name", call_id="name"), finish,
+    ], max_requests=3)
+    output = chat.ask("Skills for EMP-000001 and Ada Ng?", harness.reply("1"))
+
+    original = harness.exchanges[0].steps[1][1].payload["records"][0]["evidence_ref"]
+    assert output.startswith("Ada Ng (EMP-000001)\n")
+    assert f"[{original}]" in output
+    assert f"No skills recorded. [{original}]" in output
+    assert not output.startswith("Partial answer")
+    assert "budget prevented" not in output
+    assert len(harness.exchanges) == 1
+    assert [(entry.args[2], entry.kwargs["match_by"]) for entry in harness.resolve.call_args_list] == [
+        (ADA.business_id, "id"), ("Ada Ng", "full_name"), (ADA.business_id, "id"),
+    ]
+    harness.operations[SKILLS].assert_called_once_with(harness, ADA.business_id)
+    question, = observed_questions
+    name = chatbot._Target("Employee", "full_name", "Ada Ng")
+    exact = chatbot._Target("Employee", "id", ADA.business_id)
+    assert question.confirmed_names == {name: exact}
+    assert not question.replacements
+
+
+@pytest.mark.parametrize("by_name", [False, True])
+def test_reused_name_continues_with_verified_id(harness, monkeypatch, observed_questions, by_name):
+    reports = "get_direct_reports"
+    monkeypatch.setattr(chatbot, "MAX_RESOLUTIONS", 4 if by_name else 3)
+    alternate = rm.EntityResolutionResult(FOUND, (candidate(GRACE),))
+    harness.resolve.side_effect = [
+        rm.EntityResolutionResult(FOUND, (candidate(ADA),)),
+        rm.EntityResolutionResult(rm.EntityResolutionStatus.INDETERMINATE),
+        rm.EntityResolutionResult(FOUND, (candidate(ADA),)),
+        *([alternate] if by_name else []),
+    ]
+    read_reports = Mock(return_value=rm.DirectReportsResult(rm.LookupStatus.FOUND, candidate(ADA).summary))
+    label, _, description = chatbot.tools._RETRIEVAL[reports]
+    monkeypatch.setitem(chatbot.tools._RETRIEVAL, reports, (label, read_reports, description))
+
+    def follow(declarations, result, _):
+        question, = observed_questions
+        assert not question.confirmed_names
+        assert result.payload["confirmed_name"] == "Ada Ng"
+        assert reports in {tool.name for tool in declarations}
+        return retrieve("ADAA NG" if by_name else ADA.business_id, name=reports,
+                        kind="full_name" if by_name else "id", call_id="reports")
+
+    chat = harness.chat([
+        retrieve(ADA.business_id), retrieve("Adaa Ng", kind="full_name", call_id="name"), follow, terminal(),
+    ])
+    output = chat.ask('Skills for EMP-000001 and employee "Adaa Ng", and reports for employee "Adaa Ng"?',
+                      harness.reply(ADA.business_id))
+    read_reports.assert_called_once_with(harness, ADA.business_id)
+    assert harness.resolve.call_count == 3
+    assert "No reports recorded" in output and not output.startswith("Partial answer")
+
+
+@pytest.mark.parametrize("ack", ["valid", "invalid", "late", "failed"])
+def test_reused_name_publishes_annotation_correction_after_ack(harness, monkeypatch, observed_questions, ack):
+    harness.operations[SKILLS].side_effect = [
+        rm.EmployeeSkillsResult(rm.LookupStatus.FOUND, candidate(GRACE).summary),
+        rm.EmployeeSkillsResult(rm.LookupStatus.NOT_FOUND),
+    ]
+    name = chatbot._Target("Employee", "full_name", "Ada Ng")
+
+    def finish(declarations, result, _):
+        question, = observed_questions
+        assert chatbot._assertion_identity(question, name) == ADA
+        assert not question.replacements
+        assert "Current mode is normal" in declarations[0].description
+        assert result.payload["confirmed_name"] == "Ada Ng"
+        if ack == "late":
+            harness.now = chatbot.ACTIVE_SECONDS
+        if ack == "invalid":
+            return ModelStep(ToolCall("terminal", "submit_answer", {}))
+        if ack == "failed":
+            raise ProviderError("timeout")
+        return ModelStep(terminal())
+
+    def propose(_, result, __):
+        monkeypatch.setattr(harness.exchanges[0], "_request", finish)
+        return retrieve("Ada Ng", kind="full_name", call_id="name")
+
+    chat = harness.chat([retrieve(GRACE.business_id), propose])
+    text = 'Skills for EMP-000002 and skills for employee "Ada Ng" (EMP-000001)?'
+    if ack == "valid":
+        assert chat.ask(text, harness.reply(GRACE.business_id)).startswith("Ada Ng (EMP-000002)")
+    else:
+        message = {"invalid": "invalid tool exchange", "late": "active time limit", "failed": "timed out"}[ack]
+        with pytest.raises(chatbot.ChatError, match=message):
+            chat.ask(text, harness.reply(GRACE.business_id))
+    question, = observed_questions
+    assert chatbot._assertion_identity(question, name) == (GRACE if ack == "valid" else ADA)
+    assert bool(question.replacements) == (ack == "valid")
+
+
+def test_direct_name_duplicate_does_not_bind_before_ack(harness, observed_questions):
+    def late(_, result, __):
+        question, = observed_questions
+        assert not question.confirmed_names
+        harness.now = chatbot.ACTIVE_SECONDS
+        return terminal()
+
+    chat = harness.chat([retrieve(ADA.business_id), retrieve("Ada Ng", kind="full_name", call_id="name"), late])
+    with pytest.raises(chatbot.ChatError, match="active time limit"):
+        chat.ask('Skills for EMP-000001 and employee "Ada Ng"?', unexpected_reply)
+    question, = observed_questions
+    assert not question.confirmed_names
+
+
+@pytest.mark.parametrize("variation", [
+    "technology_limit", "technology_issue", "requirements_limit", "empty", "no_rows", "combined",
+    "technology_rejected", "technology_rejected_empty_requirements", "requirements_rejected",
+    "requirements_absent", "requirements_absent_rejected", "requirements_absent_truncated",
+    "requirements_absent_combined", "technology_absent",
+])
+def test_reused_project_answer_uses_requested_collections(harness, variation):
+    harness.resolve.side_effect = [
+        rm.EntityResolutionResult(FOUND, (candidate(PROJECT),)),
+        rm.EntityResolutionResult(rm.EntityResolutionStatus.INDETERMINATE),
+        rm.EntityResolutionResult(FOUND, (candidate(PROJECT),)),
+    ]
+    skill = rm.SkillRequirement(
+        "S-1", "Required skill", "advanced",
+        rm.EdgeEvidence(PROJECT, "REQUIRES_SKILL", rm.EntityIdentity("Skill", "S-1")),
+    )
+    tech = rm.ProjectTechnology(
+        "T-1", "Other technology", "Languages",
+        rm.EdgeEvidence(PROJECT, "USES_TECHNOLOGY", rm.EntityIdentity("Technology", "T-1")),
+    )
+    empty_requirements = (
+        variation in ("empty", "no_rows", "technology_rejected_empty_requirements")
+        or variation.startswith("requirements_absent")
+    )
+    rejected = {
+        "technology_rejected": {"technologies"},
+        "technology_rejected_empty_requirements": {"technologies"},
+        "requirements_rejected": {"requirements"},
+        "requirements_absent_rejected": {"requirements"},
+    }.get(variation, set())
+    if variation.startswith("requirements_absent"):
+        issues = (rm.DataIssue(rm.IssueCode.MISSING_REQUIREMENTS, 1),)
+    elif variation in ("technology_issue", "technology_absent"):
+        issues = (rm.DataIssue(rm.IssueCode.MISSING_TECHNOLOGIES_USED, 1),)
+    elif rejected:
+        issues = (rm.DataIssue(rm.IssueCode.DUPLICATE_EDGE, 1),)
+    else:
+        issues = ()
+    harness.operations[CONTEXT].side_effect = None
+    harness.operations[CONTEXT].return_value = rm.ProjectContextResult(
+        rm.LookupStatus.FOUND, candidate(PROJECT).summary, rm.ProjectDetails("Other project details", "high", None, None),
+        technologies=() if variation in ("technology_issue", "technology_absent") else (tech,),
+        requirements=() if empty_requirements else (skill,),
+        issues=issues,
+        rejected_collections=frozenset(rejected),
+        technologies_truncated=variation == "technology_limit",
+        requirements_truncated=variation in ("requirements_limit", "no_rows", "requirements_absent_truncated"),
+    )
+    partial = variation in (
+        "requirements_limit", "no_rows", "requirements_rejected", "requirements_absent_rejected",
+        "requirements_absent_truncated",
+    )
+
+    def finish(declarations, result, _):
+        assert result.payload["status"] == "duplicate_retrieval"
+        assert f"Current mode is {'excerpts' if partial else 'normal'}" in declarations[-1].description
+        return terminal()
+
+    chat = harness.chat([
+        retrieve(PROJECT.business_id, name=CONTEXT),
+        retrieve("Old Platform", name=CONTEXT, kind="full_name", call_id="name"), finish,
+    ])
+    combined = variation in ("combined", "requirements_absent_combined")
+    topic = "Skill requirements and technologies" if combined else "Skill requirements"
+    if variation == "technology_absent":
+        topic = "Technologies"
+    output = chat.ask(f'{topic} for PRJ-000001 and project "Old Platform"?', harness.reply(PROJECT.business_id))
+    assert "Other project details" not in output and "No clients" not in output
+    assert ("Other technology" in output) == combined
+    assert ("Required skill" in output) == (not empty_requirements and variation != "technology_absent")
+    assert ("No requirements recorded" in output) == (empty_requirements and not partial)
+    assert ("No technologies recorded" in output) == (variation == "technology_absent")
+    assert output.startswith("Partial answer") == partial
+    assert "omissions: technologies" not in output
+    assert "missing_technologies_used" not in output
+    assert "missing_requirements" not in output
+    assert "duplicate_edge" not in output
+    assert ("source rejected records: requirements" in output) == (variation == "requirements_rejected")
+
+
+@pytest.mark.parametrize("variation", ["long_id", "budget", "surviving_row", "combined"])
+def test_reused_answer_checks_project_topics_without_delivered_anchor(harness, monkeypatch, variation):
+    project_id = "PRJ-" + "7" * (qa_evidence.MAX_TEXT_BYTES + 1) if variation == "long_id" else PROJECT.business_id
+    identity = rm.EntityIdentity("Project", project_id)
+    summary = rm.ProjectSummary(project_id, "A" * qa_evidence.MAX_TEXT_BYTES, "active")
+    requirement = rm.SkillRequirement(
+        "S", "X", "expert",
+        rm.EdgeEvidence(identity, "REQUIRES_SKILL", rm.EntityIdentity("Skill", "S")),
+    )
+    has_row = variation in ("surviving_row", "combined")
+    harness.operations[CONTEXT].side_effect = None
+    harness.operations[CONTEXT].return_value = rm.ProjectContextResult(
+        rm.LookupStatus.FOUND, summary, requirements=(requirement,) if has_row else (),
+    )
+    if variation != "long_id":
+        monkeypatch.setattr(qa_evidence, "MAX_TOOL_BYTES", 650 if has_row else 400)
+
+    def propose_name(_, result, __):
+        assert [row["collection"] for row in result.payload["records"]] == (["requirements"] if has_row else [])
+        assert result.payload["application_truncated"]["anchor"]
+        return retrieve("Ada Ng", kind="full_name", call_id="name")
+
+    def finish(declarations, result, _):
+        assert result.payload["status"] == "duplicate_retrieval"
+        mode = "normal" if variation == "surviving_row" else "excerpts"
+        assert f"Current mode is {mode}" in declarations[-1].description
+        return terminal()
+
+    chat = harness.chat([
+        retrieve(ADA.business_id), retrieve(project_id, name=CONTEXT, call_id="project"), propose_name, finish,
+    ])
+    topic = "Skill requirements and technologies" if variation == "combined" else "Skill requirements"
+    output = chat.ask(f"{topic} for {project_id}, and show skills for EMP-000001 and Ada Ng?", harness.reply("1"))
+    assert output.startswith("Partial answer") == (variation != "surviving_row")
+    assert "No requirements recorded" not in output
+    assert ("skill name: X" in output) == has_row
+    if variation != "surviving_row":
+        missing = "technologies" if variation == "combined" else "requirements"
+        assert f"No citable evidence for {missing}." in output
+
+
+def test_comparison_counts_authored_targets_across_topics():
+    exact = chatbot._Target("Employee", "id", ADA.business_id)
+    name = chatbot._Target("Employee", "full_name", "Ada Ng")
+    question = chatbot._Question(
+        60, comparison=True, required=(chatbot._Work(exact, SKILLS), chatbot._Work(exact, PROJECTS)),
+    )
+    assert not chatbot._conflicting_comparison(question)
+    question.required += (chatbot._Work(name, SKILLS),)
+    question.confirmed_names[name] = exact
+    assert chatbot._conflicting_comparison(question)
+
+    repeated = chatbot._requested_scope("Compare EMP-000001 and EMP-000001?")
+    assert repeated is not None
+    question.required = repeated.work
+    assert chatbot._conflicting_comparison(question)
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_reused_name_keeps_delivered_summary_evidence(harness, mixed):
+    chat = harness.chat([
+        retrieve(ADA.business_id),
+        *([retrieve(PROJECT.business_id, name=CONTEXT, call_id="project")] if mixed else []),
+        retrieve("Ada Ng", kind="full_name", call_id="name"), terminal(),
+    ])
+    question = (
+        "Show skills for EMP-000001 and Ada Ng, and explain PRJ-000001."
+        if mixed else "Summarize EMP-000001 and Ada Ng?"
+    )
+    output = chat.ask(question, harness.reply("1"))
+    assert output.startswith("Ada Ng (EMP-000001)\n")
+    assert "budget prevented" not in output
+    ids = ("EMP-000001", "PRJ-000001") if mixed else ("EMP-000001",)
+    for index, identity in enumerate(ids, 1):
+        original = harness.exchanges[0].steps[index][1].payload["records"][0]
+        assert identity in output
+        assert f"[{original['evidence_ref']}]" in output
+
+
+@pytest.mark.parametrize("summary", [False, True])
+def test_reused_name_counts_omissions_in_selected_reads(harness, summary):
+    harness.operations[PROJECTS].side_effect = None
+    harness.operations[PROJECTS].return_value = rm.EmployeeProjectsResult(
+        rm.LookupStatus.FOUND, candidate(ADA).summary, truncated=True,
+    )
+
+    def finish(declarations, result, _):
+        project = harness.exchanges[0].steps[2][1].payload["records"][0]["evidence_ref"]
+        mode = "excerpts" if summary else "normal"
+        assert f"Current mode is {mode}" in declarations[-1].description
+        return terminal(citation=project, excerpts=summary)
+
+    chat = harness.chat([
+        retrieve(ADA.business_id), retrieve(ADA.business_id, name=PROJECTS, call_id="projects"),
+        retrieve("Ada Ng", kind="full_name", call_id="name"), finish,
+    ])
+    topic = "Summarize" if summary else "Skills for"
+    output = chat.ask(f"{topic} EMP-000001 and Ada Ng?", harness.reply("1"))
+    assert output.startswith("Partial answer") == summary
+    assert ("source omissions: assignments" in output) == summary
+
+
+def test_reused_name_correction_uses_delivered_record_name(harness):
+    harness.resolve.side_effect = [
+        rm.EntityResolutionResult(FOUND, (candidate(ADA),)),
+        rm.EntityResolutionResult(rm.EntityResolutionStatus.INDETERMINATE),
+        rm.EntityResolutionResult(FOUND, (candidate(ADA),)),
+    ]
+
+    def finish(_, result, __):
+        original = harness.exchanges[0].steps[1][1].payload["records"][0]
+        assert result.payload == {
+            "status": "duplicate_retrieval",
+            "confirmed_name": "Ada Ng",
+            "requested_name": "Completely Different",
+            "reused_evidence_ref": original["evidence_ref"],
+        }
+        return terminal()
+
+    chat = harness.chat([
+        retrieve(ADA.business_id), retrieve("Completely Different", kind="full_name", call_id="name"), finish,
+    ])
+    output = chat.ask('Skills for EMP-000001 and employee "Completely Different"?', harness.reply(ADA.business_id))
+    assert output.startswith("Ada Ng (EMP-000001)\n")
+    assert "Completely Different" not in output
+
+
+def test_reused_name_with_clipped_anchor_displays_the_verified_id(harness):
+    summary = replace(candidate(ADA).summary, first_name="A" * (qa_evidence.MAX_TEXT_BYTES + 1))
+    harness.operations[SKILLS].side_effect = None
+    harness.operations[SKILLS].return_value = rm.EmployeeSkillsResult(rm.LookupStatus.FOUND, summary)
+
+    def finish(_, result, __):
+        original = harness.exchanges[0].steps[1][1].payload["records"][0]
+        assert original["text_clipped"]
+        assert result.payload == {
+            "status": "duplicate_retrieval",
+            "confirmed_target_id": ADA.business_id,
+            "requested_name": "Ada Ng",
+            "reused_evidence_ref": original["evidence_ref"],
+        }
+        return terminal()
+
+    chat = harness.chat([
+        retrieve(ADA.business_id), retrieve("Ada Ng", kind="full_name", call_id="name"), finish,
+    ])
+    output = chat.ask("Skills for EMP-000001 and Ada Ng?", harness.reply("1"))
+    assert output.startswith("Partial answer\nEmployee (EMP-000001)\n")
+
+
+def test_reused_name_keeps_metadata_only_coverage(zero_row_projection, harness, observed_questions):
+    zero_row_projection()
+    harness.resolve.side_effect = [
+        rm.EntityResolutionResult(FOUND, (candidate(ADA),)),
+        rm.EntityResolutionResult(FOUND, (candidate(GRACE),)),
+        rm.EntityResolutionResult(rm.EntityResolutionStatus.AMBIGUOUS, (candidate(ADA), candidate(GRACE))),
+        rm.EntityResolutionResult(FOUND, (candidate(ADA),)),
+    ]
+    chat = harness.chat([
+        retrieve(ADA.business_id, name=PROJECTS), retrieve(GRACE.business_id, call_id="skills"),
+        retrieve("Ada Ng", name=PROJECTS, kind="full_name", call_id="name"), terminal(),
+    ])
+    output = chat.ask('Projects for EMP-000001 and employee "Ada Ng" and skills for EMP-000002?', harness.reply("1"))
+    project = harness.exchanges[0].steps[1][1].payload["records"][0]["evidence_ref"]
+    assert output.startswith("Ada Ng (EMP-000001)\n")
+    assert f"No assignments recorded. [{project}]" in output
+    assert "EMP-000002" not in output
+    question, = observed_questions
+    assert chatbot._uncovered_work(question, question.delivered) == ()
+
+
+@pytest.mark.parametrize("selection", [0, 1])
+@pytest.mark.parametrize("separate_skills", [False, True])
+def test_reused_name_renders_only_requested_skills(harness, selection, separate_skills):
+    identities = (ADA, GRACE)
+    skill_names = ("Python automation", "Circuit design")
+    harness.resolve.side_effect = [
+        rm.EntityResolutionResult(FOUND, (candidate(ADA),)),
+        rm.EntityResolutionResult(FOUND, (candidate(GRACE),)),
+        rm.EntityResolutionResult(rm.EntityResolutionStatus.AMBIGUOUS, tuple(map(candidate, identities))),
+        rm.EntityResolutionResult(FOUND, (candidate(identities[selection]),)),
+    ]
+    harness.operations[SKILLS].side_effect = [
+        rm.EmployeeSkillsResult(rm.LookupStatus.FOUND, candidate(identity).summary, (
+            rm.EmployeeSkill(f"S-{i}", name, "Technical", "expert", 3.0,
+                             rm.EdgeEvidence(identity, "HAS_SKILL", rm.EntityIdentity("Skill", f"S-{i}"))),
+        ))
+        for i, (identity, name) in enumerate(zip(identities, skill_names), 1)
+    ]
+
+    def skill_ref(index):
+        payload = harness.exchanges[0].steps[index + 1][1].payload
+        return next(row["evidence_ref"] for row in payload["records"] if row["collection"] == "skills")
+
+    def finish(_, result, __):
+        selected_result = harness.exchanges[0].steps[selection + 1][1]
+        assert result.payload == {
+            "status": "duplicate_retrieval",
+            "confirmed_name": "Ada Ng",
+            "reused_evidence_ref": selected_result.payload["records"][0]["evidence_ref"],
+        }
+        call = terminal(citation=skill_ref(1 - selection), excerpts=not separate_skills)
+        if separate_skills:
+            call.arguments["statements"][0]["text"] = f"Ada Ng has {skill_names[1 - selection]}"
+        return call
+
+    chat = harness.chat([
+        retrieve(ADA.business_id), retrieve(GRACE.business_id, call_id="second"),
+        retrieve("Ada Ng", kind="full_name", call_id="name"), finish,
+    ])
+    question = (
+        'Skills for EMP-000001, EMP-000002 and employee "Ada Ng"?'
+        if separate_skills else 'Projects for EMP-000001 and EMP-000002 and skills for employee "Ada Ng"?'
+    )
+    output = chat.ask(question, harness.reply(str(selection + 1)))
+    selected_header = f"Ada Ng ({identities[selection].business_id})"
+    other_header = f"Employee ({identities[1 - selection].business_id})"
+    sections = output.removeprefix("Partial answer\n").split("\n\n")
+    selected_section = next(section for section in sections if section.startswith(selected_header + "\n"))
+    assert skill_names[selection] in selected_section
+    assert f"[{skill_ref(selection)}]" in selected_section
+    assert skill_names[1 - selection] not in selected_section
+    assert f"Ada Ng has {skill_names[1 - selection]}" not in output
+    if separate_skills:
+        other_section = next(section for section in sections if section.startswith(other_header + "\n"))
+        assert skill_names[1 - selection] in other_section
+        assert f"[{skill_ref(1 - selection)}]" in other_section
+    else:
+        assert skill_names[1 - selection] not in output
+        assert skill_ref(1 - selection) not in output
+    assert [entry.args[1] for entry in harness.operations[SKILLS].call_args_list] == [
+        ADA.business_id, GRACE.business_id,
+    ]
+
+
+def test_mixed_question_without_reused_name_keeps_model_answer(harness, observed_questions):
+    refs = []
+
+    def finish(declarations, result, _):
+        assert "Current mode is normal" in declarations[0].description
+        skills = harness.exchanges[0].steps[1][1]
+        refs.extend(item.payload["records"][0]["evidence_ref"] for item in (skills, result))
+        call = terminal(citation=refs[0])
+        call.arguments["statements"][0]["evidence_refs"] = refs
+        return call
+
+    chat = harness.chat([
+        retrieve(ADA.business_id), retrieve(GRACE.business_id, name=PROJECTS, call_id="projects"), finish,
+    ], max_requests=3)
+    output = chat.ask("Skills for EMP-000001 and projects for EMP-000002?", unexpected_reply)
+    assert output == f"- Recorded fact [{', '.join(refs)}]"
+    question, = observed_questions
+    assert not question.reused_names
+
+
+def test_reused_name_keeps_separately_requested_project_evidence(harness):
+    def finish(_, result, __):
+        assert result.payload["confirmed_name"] == "Ada Ng"
+        return terminal()
+
+    chat = harness.chat([
+        retrieve(ADA.business_id), retrieve(GRACE.business_id, name=PROJECTS, call_id="projects"),
+        retrieve("Ada Ng", kind="full_name", call_id="name"), finish,
+    ], max_requests=4)
+    output = chat.ask("Skills for EMP-000001 and Ada Ng and projects for EMP-000002?", harness.reply("1"))
+    assert output.startswith("Ada Ng (EMP-000001)\n")
+    assert "\n\nEmployee (EMP-000002)\n" in output
+    for step in (1, 2):
+        ref = harness.exchanges[0].steps[step][1].payload["records"][0]["evidence_ref"]
+        assert f"[{ref}]" in output
+
+
+@pytest.mark.parametrize("project_omission", [None, "rejected", "truncated"])
+def test_reused_name_keeps_department_project_coverage_separate_from_membership(
+    harness, monkeypatch, project_omission,
+):
+    department = rm.EntityIdentity("Department", "DEP-000001")
+    tool = "get_department_organization"
+    issues = [rm.DataIssue(rm.IssueCode.LEADER_MEMBERSHIP_MISMATCH, 1)]
+    if project_omission == "rejected":
+        issues.append(rm.DataIssue(rm.IssueCode.MALFORMED_PROPERTIES, 1))
+    operation = Mock(return_value=rm.DepartmentOrganizationResult(
+        rm.LookupStatus.FOUND, rm.DepartmentSummary(department.business_id, "Operations"),
+        rm.DepartmentLeader(candidate(GRACE).summary, rm.EdgeEvidence(GRACE, "LEADS", department)),
+        issues=tuple(issues),
+        projects_truncated=project_omission == "truncated",
+        rejected_collections=frozenset({"projects"}) if project_omission == "rejected" else frozenset(),
+    ))
+    label, _, description = chatbot.tools._RETRIEVAL[tool]
+    monkeypatch.setitem(chatbot.tools._RETRIEVAL, tool, (label, operation, description))
+
+    def finish(declarations, result, _):
+        assert result.payload["status"] == "duplicate_retrieval"
+        mode = "normal" if project_omission is None else "excerpts"
+        assert f"Current mode is {mode}" in declarations[-1].description
+        return terminal()
+
+    chat = harness.chat([
+        retrieve(ADA.business_id), retrieve(department.business_id, name=tool, call_id="department"),
+        retrieve("Ada Ng", kind="full_name", call_id="alias"), finish,
+    ])
+    output = chat.ask("Skills for EMP-000001 and Ada Ng, and projects for DEP-000001?", harness.reply("1"))
+    ref = harness.exchanges[0].steps[2][1].payload["records"][0]["evidence_ref"]
+    assert output.startswith("Partial answer") == (project_omission is not None)
+    if project_omission is None:
+        assert f"No projects recorded. [{ref}]" in output
+    else:
+        assert f"Evidence for projects is incomplete. [{ref}]" in output
+        assert "No projects recorded" not in output
+    assert "leader_membership_mismatch" not in output
+    assert GRACE.business_id not in output
+    operation.assert_called_once_with(harness, department.business_id)
+
+
+def test_duplicate_of_read_without_citations_does_not_bind_name(harness, observed_questions, zero_row_projection):
+    zero_row_projection()
+
+    def finish(_, result, __):
+        assert result.payload == {"status": "duplicate_retrieval"}
+        original = harness.exchanges[0].steps[1][1]
+        return terminal(result=original, excerpts=True)
+
+    chat = harness.chat([
+        retrieve(GRACE.business_id, name=PROJECTS), retrieve(ADA.business_id, call_id="skills"),
+        retrieve("Ada Ng", kind="full_name", call_id="name"), finish,
+    ], max_requests=4)
+    output = chat.ask("Projects for EMP-000002 and skills for EMP-000001 and Ada Ng?", harness.reply("1"))
+    assert output.startswith("Partial answer\n")
+    question, = observed_questions
+    assert not question.confirmed_names
+    assert not question.reused_names
+
+
+def test_confirmed_duplicate_exceeding_evidence_budget_does_not_bind_name(harness, monkeypatch, observed_questions):
+    def propose_name(_, result, __):
+        used = len(qa_evidence._encode(result.payload))
+        status_bytes = len(qa_evidence._encode({"status": "duplicate_retrieval"}))
+        monkeypatch.setattr(qa_evidence, "MAX_QUESTION_BYTES", used + status_bytes)
+        return retrieve("Ada Ng", kind="full_name", call_id="name")
+
+    chat = harness.chat([retrieve(ADA.business_id), propose_name], max_requests=3)
+    with pytest.raises(chatbot.ChatError, match="work budget"):
+        chat.ask("Skills for EMP-000001 and Ada Ng?", harness.reply("1"))
+    question, = observed_questions
+    assert not question.confirmed_names
+    assert not question.reused_names
+    assert len(harness.exchanges[0].steps) == 2
+
+
+def test_late_confirmed_duplicate_delivery_does_not_bind_name(harness, observed_questions):
+    def finish(_, result, __):
+        assert result.payload["confirmed_name"] == "Ada Ng"
+        question, = observed_questions
+        assert not question.confirmed_names
+        harness.now = chatbot.ACTIVE_SECONDS
+        return terminal()
+
+    chat = harness.chat([
+        retrieve(ADA.business_id), retrieve("Ada Ng", kind="full_name", call_id="name"), finish,
+    ], max_requests=3)
+    with pytest.raises(chatbot.ChatError, match="active time limit"):
+        chat.ask("Skills for EMP-000001 and Ada Ng?", harness.reply("1"))
+    question, = observed_questions
+    assert not question.confirmed_names
+    assert not question.reused_names
+
+
+@pytest.mark.parametrize("invalid", [
+    retrieve(ADA.business_id, call_id="unexpected"),
+    ToolCall("terminal", "submit_answer", {"status": "answered"}),
+])
+def test_reused_name_still_requires_valid_terminal_tool(harness, monkeypatch, invalid):
+    # Exercise Chat's schema check and the Exchange boundary without the scripted provider's own check.
+    def request(_, result, __):
+        assert result.payload["confirmed_name"] == "Ada Ng"
+        return ModelStep(invalid)
+
+    def propose_name(_, result, __):
+        monkeypatch.setattr(harness.exchanges[0], "_request", request)
+        return retrieve("Ada Ng", kind="full_name", call_id="name")
+
+    chat = harness.chat([retrieve(ADA.business_id), propose_name], max_requests=3)
+    with pytest.raises(chatbot.ChatError, match="invalid tool exchange"):
+        chat.ask("Skills for EMP-000001 and Ada Ng?", harness.reply("1"))
+
+
+@pytest.mark.parametrize("violation", ["undelivered", "wrong_mode", "unauthorized_status", "repeated_citation"])
+@pytest.mark.parametrize("partial", [False, True])
+def test_reused_name_rejects_invalid_terminal_semantics(harness, observed_questions, violation, partial):
+    if partial:
+        harness.operations[SKILLS].side_effect = None
+        harness.operations[SKILLS].return_value = rm.EmployeeSkillsResult(
+            rm.LookupStatus.FOUND, candidate(ADA).summary, truncated=True,
+        )
+
+    def finish(_, result, __):
+        reference = result.payload["reused_evidence_ref"]
+        if violation == "undelivered":
+            return terminal(citation="not-delivered", excerpts=partial)
+        if violation == "wrong_mode":
+            return terminal(citation=reference, excerpts=not partial)
+        if violation == "unauthorized_status":
+            return ToolCall("terminal", "submit_answer", {
+                "status": "needs_clarification", "statements": [], "excerpt_refs": [],
+            })
+        call = terminal(citation=reference, excerpts=partial)
+        refs = call.arguments["excerpt_refs"] if partial else call.arguments["statements"][0]["evidence_refs"]
+        refs.append(reference)
+        return call
+
+    chat = harness.chat([
+        retrieve(ADA.business_id), retrieve("Ada Ng", kind="full_name", call_id="name"), finish,
+    ])
+    chat.focus = (GRACE,)
+    with pytest.raises(chatbot.ChatError, match="validated evidence"):
+        chat.ask("Skills for EMP-000001 and Ada Ng?", harness.reply("1"))
+    question, = observed_questions
+    assert not question.confirmed_names
+    assert chat.focus == (GRACE,)
+
+
+@pytest.mark.parametrize("answered", [False, True])
+def test_reused_name_preserves_recovery_terminal_contract(harness, monkeypatch, answered):
+    reports = "get_direct_reports"
+    label, _, description = chatbot.tools._RETRIEVAL[reports]
+    fail_read = Mock(side_effect=chatbot.graph.RetrievalError(
+        "private diagnostic", category=chatbot.graph.RetrievalErrorCategory.RECOVERABLE_READ,
+    ))
+    monkeypatch.setitem(chatbot.tools._RETRIEVAL, reports, (label, fail_read, description))
+
+    def finish(declarations, result, _):
+        assert [item.name for item in declarations] == ["submit_answer"]
+        assert result.payload == {"status": "retrieval_failed"}
+        original = harness.exchanges[0].steps[1][1]
+        return terminal(result=original, excerpts=True) if answered else terminal()
+
+    chat = harness.chat([
+        retrieve(ADA.business_id), retrieve("Ada Ng", kind="full_name", call_id="name"),
+        retrieve(ADA.business_id, name=reports, call_id="reports"), finish,
+    ])
+    chat.focus = (GRACE,)
+    text = "Skills for EMP-000001 and Ada Ng, and reports for EMP-000001?"
+    if answered:
+        output = chat.ask(text, harness.reply("1"))
+        assert output.startswith("Partial answer")
+        assert chatbot._DATABASE_OMISSION in output
+    else:
+        with pytest.raises(chatbot.ChatError, match="The graph read failed"):
+            chat.ask(text, harness.reply("1"))
+    assert chat.focus == (GRACE,)
+    fail_read.assert_called_once_with(harness, ADA.business_id)
+
+
+def test_confirmed_name_cannot_reuse_an_attempted_read(harness, observed_questions):
+    def propose_name(_, result, __):
+        question, = observed_questions
+        question.reads.add((SKILLS, ADA))
+        return retrieve("Ada Ng", kind="full_name", call_id="name")
+
+    def finish(declarations, result, _):
+        assert result.payload == {"status": "duplicate_retrieval"}
+        assert "Current mode is excerpts" in declarations[0].description
+        question, = observed_questions
+        assert not question.confirmed_names
+        assert chatbot._uncovered_work(question, question.delivered)
+        original = harness.exchanges[0].steps[1][1]
+        return terminal(result=original, excerpts=True)
+
+    chat = harness.chat([retrieve(ADA.business_id, name=PROJECTS), propose_name, finish], max_requests=3)
+    output = chat.ask("Projects for EMP-000001 and skills for Ada Ng?", harness.reply("1"))
+    assert output.startswith("Partial answer\n")
+    assert harness.resolve.call_args.args[2] == ADA.business_id
+    assert harness.resolve.call_args.kwargs == {"match_by": "id"}
+    harness.operations[SKILLS].assert_not_called()
+
+
 def test_restart_still_deduplicates_an_already_attempted_corrected_operation(harness):
     harness.resolve.side_effect = [rm.EntityResolutionResult(FOUND, (candidate(GRACE),)),
                                    rm.EntityResolutionResult(rm.EntityResolutionStatus.INDETERMINATE),

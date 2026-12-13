@@ -415,6 +415,37 @@ def test_department_organization_reports_absent_required_edges():
     )
 
 
+def test_department_leader_membership_warning_stays_out_of_project_coverage():
+    session, _ = _session({
+        retrieval._DEPARTMENT_ANCHOR: [{"node": _organization_node("Department", "d", name="Engineering")}],
+        retrieval._DEPARTMENT_LEADER: [_related(_employee("leader"))],
+        retrieval._DEPARTMENT_MEMBERS: [],
+        retrieval._DEPARTMENT_OFFICES: [_related(
+            _organization_node("Office", "office", name="Office", city="Oslo", country="NO")
+        )],
+        retrieval._DEPARTMENT_PROJECTS: [],
+    })
+    result = retrieval.get_department_organization(session, "d")
+    assert result.issues == (DataIssue(IssueCode.LEADER_MEMBERSHIP_MISMATCH, 1),)
+    assert not result.rejected_collections
+    ledger = EvidenceLedger()
+    staged = ledger.stage_result(
+        ToolCall("department", "get_department_organization", {}), prepare_evidence(result),
+    )
+    anchor = retrieval.EntityIdentity("Department", "d")
+    projects = staged.evidence_view(anchor=anchor, collections=frozenset({"projects"}))
+    members = staged.evidence_view(anchor=anchor, collections=frozenset({"members"}))
+    assert staged.topic_omissions == {"members"}
+    assert projects.covered_collections == {"projects"}
+    assert projects.empty_collections == ("projects",)
+    assert members.missing_collections == ("members",)
+    assert not members.empty_collections
+    ledger.mark_submitted(staged)
+    ledger.mark_delivered(staged)
+    excerpt, = ledger.excerpts((projects.anchor_ref,))
+    assert "leader_membership_mismatch" in excerpt
+
+
 @pytest.mark.parametrize("identifier", [None, 42, "", "\ud800", "é" * 3841])
 def test_invalid_id_never_opens_transaction(identifier):
     session = Mock()

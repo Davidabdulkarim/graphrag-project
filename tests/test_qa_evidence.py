@@ -214,6 +214,50 @@ def test_cumulative_selection_preserves_a_metadata_only_result(monkeypatch):
     assert payload["issues"] == [{"code": "malformed_properties", "count": 3}]
 
 
+@pytest.mark.parametrize("result, identity, empty", [
+    (rm.EmployeeProjectsResult(FOUND, EMPLOYEE), ("Employee", "EMP-1"), ("assignments",)),
+    (rm.EmployeeSkillsResult(FOUND, EMPLOYEE, truncated=True), ("Employee", "EMP-1"), ()),
+    (rm.EmployeeSkillsResult(FOUND, EMPLOYEE, issues=(ISSUE,)), ("Employee", "EMP-1"), ()),
+    (rm.RecordedSkillCoverageResult(
+        FOUND, PROJECT, rm.CoverageAssessment.INDETERMINATE,
+        issues=(rm.DataIssue(rm.IssueCode.MISSING_REQUIREMENTS, 1),),
+    ),
+     ("Project", "PRJ-1"), ()),
+    (rm.RecordedSkillCoverageResult(FOUND, PROJECT, rm.CoverageAssessment.ASSESSED, (REQUIREMENT,)),
+     ("Project", "PRJ-1"), ("candidates",)),
+])
+def test_delivered_evidence_exposes_only_confirmed_empty_collections(result, identity, empty):
+    ledger = evidence.EvidenceLedger()
+    staged = stage(result, ledger)
+    anchor = rm.EntityIdentity(*identity)
+    ledger.mark_submitted(staged)
+    assert ledger.delivered_evidence(staged.call_id, anchor=anchor) is None
+    ledger.mark_delivered(staged)
+    delivered = ledger.delivered_evidence(staged.call_id, anchor=anchor)
+    assert delivered.anchor_ref == delivered.citations[0]
+    assert delivered.empty_collections == empty
+    wrong_anchor = ledger.delivered_evidence(staged.call_id, anchor=rm.EntityIdentity(anchor.label, "OTHER"))
+    assert wrong_anchor.anchor_ref is None
+    assert wrong_anchor.display_name is None
+    assert wrong_anchor.empty_collections == ()
+
+
+def test_assignment_dropped_by_payload_budget_is_not_empty(monkeypatch):
+    ledger = evidence.EvidenceLedger()
+    empty = stage(rm.EmployeeProjectsResult(FOUND, EMPLOYEE))
+    result = rm.EmployeeProjectsResult(FOUND, EMPLOYEE, (
+        rm.EmployeeProjectAssignment(PROJECT, "Engineer", 25, DAY, DAY, WORKS_ON),
+    ))
+    prepared = evidence.prepare_evidence(result)
+    monkeypatch.setattr(evidence, "MAX_TOOL_BYTES", empty.size)
+    staged = ledger.stage_result(call(), prepared)
+    payload = deliver(ledger, staged)
+    assert [row["collection"] for row in payload["records"]] == ["anchor"]
+    assert payload["application_truncated"]["assignments"]
+    anchor = rm.EntityIdentity("Employee", "EMP-1")
+    assert ledger.delivered_evidence(staged.call_id, anchor=anchor).empty_collections == ()
+
+
 def test_cumulative_selection_recovers_small_assignment_outside_prepared_view(monkeypatch):
     ledger = evidence.EvidenceLedger()
     full = _assignments_with_size(monkeypatch, 4096)

@@ -455,6 +455,26 @@ def test_retrieval_failure_is_handled_safely(
     assert not harness.session_open
 
 
+def test_graph_read_error_drops_caller_exception_context(harness):
+    harness.operations[SKILLS].side_effect = retrieval_error()
+    chat = harness.chat([retrieve(ADA.business_id)])
+    ambient_detail = "Simulated private detail from an earlier failure"
+
+    try:
+        raise RuntimeError(ambient_detail)
+    except RuntimeError:
+        with pytest.raises(chatbot.ChatError) as raised:
+            chat.ask("Skills for EMP-000001?", unexpected_reply)
+
+    error = raised.value
+    assert str(error) == ERROR_MESSAGE
+    rendered = "".join(traceback.format_exception(error))
+    assert ambient_detail not in rendered
+    assert PRIVATE_DETAIL not in rendered
+    assert error.__cause__ is None
+    assert error.__context__ is None
+
+
 @pytest.mark.parametrize("spare_byte", [0, -1])
 def test_database_recovery_respects_status_payload_budget(harness, monkeypatch, spare_byte):
     status_size = len(b'{"status":"retrieval_failed"}')

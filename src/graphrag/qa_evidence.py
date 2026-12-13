@@ -27,6 +27,31 @@ _CITATION_SLOT = "E." + "0" * 22 + ".0000"
 _ENTITY_SLOT = "N." + "0" * 22 + ".0000"
 _JSON = dict[str, Any]
 
+_ISSUE_COLLECTIONS = {
+    rm.IssueCode.LEADER_MEMBERSHIP_MISMATCH: "members",
+    rm.IssueCode.MISSING_ASSIGNMENT: "assignments",
+    rm.IssueCode.MISSING_BASE_OFFICE: "office",
+    rm.IssueCode.MISSING_DEPARTMENT: "department",
+    rm.IssueCode.MISSING_DEPARTMENT_LEADER: "leader",
+    rm.IssueCode.MISSING_DEPARTMENT_OFFICE: "offices",
+    rm.IssueCode.MISSING_MANAGER_ASSIGNMENT: "assignments",
+    rm.IssueCode.MISSING_OWNER: "owner",
+    rm.IssueCode.MISSING_REQUIREMENTS: "requirements",
+    rm.IssueCode.MISSING_TECHNOLOGIES_USED: "technologies",
+}
+_PROJECT_CONTEXT_ABSENCES = frozenset({
+    rm.IssueCode.MISSING_REQUIREMENTS,
+    rm.IssueCode.MISSING_TECHNOLOGIES_USED,
+})
+
+
+def _issue_matches(code: str, collections: frozenset[str]) -> bool:
+    return _ISSUE_COLLECTIONS.get(code) in collections
+
+
+def _confirmed_absence(code: str, empty_collections: tuple[str, ...]) -> bool:
+    return code in _PROJECT_CONTEXT_ABSENCES and _ISSUE_COLLECTIONS[code] in empty_collections
+
 
 class EvidenceProjectionError(ValueError):
     """A result cannot be represented in the evidence contract."""
@@ -247,6 +272,7 @@ class PreparedEvidence:
     _encoded: bytes
     _candidate_pool: bytes = field(repr=False)
     _diagnostic_omissions: frozenset[str]
+    _empty_collections: tuple[str, ...] = ()
 
     @property
     def payload(self) -> _JSON:
@@ -264,7 +290,9 @@ def prepare_evidence(result: RetrievalResult) -> PreparedEvidence:
     singletons, collections, source_flags = _layout(result)
     application_flags = dict.fromkeys((*singletons, *collections), False)
     records = []
+    nonempty = set()
     for collection, item in _ordered_facts(singletons, collections):
+        nonempty.add(collection)
         if collection == "hops" and application_flags[collection]:
             continue
         try:
@@ -293,7 +321,35 @@ def prepare_evidence(result: RetrievalResult) -> PreparedEvidence:
     candidate_pool = _encode({**metadata, "records": records})
     for ordinal, row in enumerate(payload["records"], 1):
         row["evidence_ref"] = f"P.{ordinal:04d}"
-    return PreparedEvidence(_encode(payload), candidate_pool, result.rejected_collections)
+    empty_collections = ()
+    unscoped_issue = not result.rejected_collections and any(
+        issue["code"] not in _ISSUE_COLLECTIONS for issue in metadata["issues"]
+    )
+    if (
+        result.lookup == rm.LookupStatus.FOUND and not unscoped_issue
+        and metadata.get("termination", rm.ChainTermination.REACHED_CEO) == rm.ChainTermination.REACHED_CEO
+        and metadata.get("assessment", rm.CoverageAssessment.ASSESSED) == rm.CoverageAssessment.ASSESSED
+    ):
+        empty_collections = tuple(
+            key for key in collections
+            if key not in nonempty and key not in result.rejected_collections and not source_flags.get(key)
+            and not any(
+                _ISSUE_COLLECTIONS.get(issue["code"]) == key
+                and not (isinstance(result, rm.ProjectContextResult) and issue["code"] in _PROJECT_CONTEXT_ABSENCES)
+                for issue in metadata["issues"]
+            )
+        )
+    return PreparedEvidence(_encode(payload), candidate_pool, result.rejected_collections, empty_collections)
+
+
+@dataclass(frozen=True)
+class EvidenceView:
+    citations: tuple[str, ...]
+    anchor_ref: str | None
+    display_name: str | None
+    empty_collections: tuple[str, ...]
+    missing_collections: tuple[str, ...]
+    covered_collections: frozenset[str]
 
 
 @dataclass(frozen=True)
@@ -302,6 +358,7 @@ class StagedEvidence:
     name: str
     _encoded: bytes
     diagnostic_omissions: frozenset[str] = frozenset()
+    empty_collections: tuple[str, ...] = ()
 
     @property
     def result(self) -> ToolResult:
@@ -336,6 +393,47 @@ class StagedEvidence:
             collections.update(("requirements", "candidates"))
         return frozenset(collections)
 
+    @property
+    def topic_omissions(self) -> frozenset[str]:
+        known = {
+            _ISSUE_COLLECTIONS[issue["code"]]
+            for issue in self.result.payload.get("issues", ()) if issue["code"] in _ISSUE_COLLECTIONS
+            and not _confirmed_absence(issue["code"], self.empty_collections)
+        }
+        return self.omitted_collections | known
+
+    def evidence_view(
+        self, *, anchor: rm.EntityIdentity, collections: frozenset[str] | None = None,
+    ) -> EvidenceView:
+        rows = self.result.payload.get("records", ())
+        anchor_ref = None
+        name = None
+        for row in rows:
+            if row["collection"] != "anchor":
+                continue
+            fact = row["fact"]
+            identity = fact["identity"]
+            if (identity["label"], identity["business_id"]) != (anchor.label, anchor.business_id):
+                continue
+            anchor_ref = row["evidence_ref"]
+            if not row["text_clipped"]:
+                if anchor.label == "Employee":
+                    name = f"{fact['first_name']} {fact['last_name']}".strip()
+                else:
+                    name = fact["name"].strip()
+            break
+        selected = tuple(row for row in rows if collections is None or row["collection"] in collections)
+        omitted = self.topic_omissions
+        empty = tuple(
+            key for key in self.empty_collections
+            if anchor_ref is not None and key not in omitted and (collections is None or key in collections)
+        )
+        supported = frozenset(row["collection"] for row in selected).union(empty)
+        missing = () if collections is None else tuple(sorted(collections - supported))
+        return EvidenceView(
+            tuple(row["evidence_ref"] for row in selected), anchor_ref, name or None, empty, missing, supported - omitted,
+        )
+
 
 @dataclass(frozen=True)
 class EvidenceLimit:
@@ -362,7 +460,7 @@ class EvidenceLedger:
         self._question = token_urlsafe(16)
         self._submitted: dict[str, StagedEvidence] = {}
         self._delivered: set[str] = set()
-        self._citations: dict[str, tuple[_JSON, _JSON]] = {}
+        self._citations: dict[str, tuple[_JSON, _JSON, frozenset[str]]] = {}
         self._entities: dict[str, rm.EntityIdentity] = {}
         self._entity_refs: dict[rm.EntityIdentity, str] = {}
         self._staged: StagedEvidence | None = None
@@ -389,8 +487,26 @@ class EvidenceLedger:
         self, call: ToolCall,
         status: Literal["evidence_budget_exhausted", "work_limit", "duplicate_retrieval", "retrieval_failed"],
     ) -> StagedEvidence | None:
+        return self._stage_status(call, {"status": status})
+
+    def stage_confirmed_duplicate(
+        self, call: ToolCall, *, requested_name: str, target: rm.EntityIdentity, evidence: EvidenceView,
+    ) -> StagedEvidence | None:
+        payload = {
+            "status": "duplicate_retrieval",
+            "reused_evidence_ref": evidence.citations[0],
+        }
+        if evidence.display_name is None:
+            payload["confirmed_target_id"] = target.business_id
+        else:
+            payload["confirmed_name"] = evidence.display_name
+        if requested_name != evidence.display_name:
+            payload["requested_name"] = requested_name
+        return self._stage_status(call, payload)
+
+    def _stage_status(self, call: ToolCall, payload: _JSON) -> StagedEvidence | None:
         self._check_stage(call)
-        encoded = _encode({"status": status})
+        encoded = _encode(payload)
         if len(encoded) <= min(MAX_TOOL_BYTES, self.remaining_bytes):
             self._staged = StagedEvidence(call.id, call.name, encoded)
         return self._staged
@@ -419,7 +535,9 @@ class EvidenceLedger:
         encoded = _encode(payload)
         if len(encoded) > limit:
             raise EvidenceProjectionError("Final evidence exceeds the payload budget.")
-        self._staged = StagedEvidence(call.id, call.name, encoded, prepared._diagnostic_omissions)
+        self._staged = StagedEvidence(
+            call.id, call.name, encoded, prepared._diagnostic_omissions, prepared._empty_collections,
+        )
         return self._staged
 
     def mark_submitted(self, staged: StagedEvidence) -> None:
@@ -438,8 +556,10 @@ class EvidenceLedger:
         if self._pending is not staged:
             raise EvidenceProjectionError("Result was not submitted for delivery.")
         metadata = staged.result.payload
+        # Keep confirmed absences available to scoped excerpts without changing the tool payload.
+        metadata["confirmed_empty"] = staged.empty_collections
         for row in metadata.pop("records", ()):
-            self._citations[row["evidence_ref"]] = (row, metadata)
+            self._citations[row["evidence_ref"]] = (row, metadata, staged.diagnostic_omissions)
             for fields in _identities(row["fact"]):
                 identity = rm.EntityIdentity(fields["label"], fields["business_id"])
                 self._entities[fields["entity_ref"]] = identity
@@ -452,6 +572,13 @@ class EvidenceLedger:
 
     def has_citation(self, reference: str) -> bool:
         return reference in self._citations
+
+    def delivered_evidence(
+        self, call_id: str, *, anchor: rm.EntityIdentity, collections: frozenset[str] | None = None,
+    ) -> EvidenceView | None:
+        if call_id not in self._delivered:
+            return None
+        return self._submitted[call_id].evidence_view(anchor=anchor, collections=collections)
 
     def cited_identities(
         self, references: Iterable[str], *, related_to: rm.EntityIdentity | None = None,
@@ -467,11 +594,16 @@ class EvidenceLedger:
                 identities.update(row_identities)
         return frozenset(identities)
 
-    def excerpts(self, references: tuple[str, ...]) -> tuple[str, ...]:
+    def excerpts(
+        self, references: tuple[str, ...], *, collections: frozenset[str] | None = None,
+    ) -> tuple[str, ...]:
         if any(ref not in self._citations for ref in references):
             raise EvidenceProjectionError("Excerpt reference is not delivered evidence.")
         selected = set(references)
-        return tuple(_excerpt(row, metadata) for ref, (row, metadata) in self._citations.items() if ref in selected)
+        return tuple(
+            _excerpt(row, metadata, collections=collections, rejected=rejected)
+            for ref, (row, metadata, rejected) in self._citations.items() if ref in selected
+        )
 
 
 def display_text(value: str) -> str:
@@ -491,19 +623,31 @@ def _describe_fact(fields: _JSON) -> str:
     )
 
 
-def _excerpt(row: _JSON, metadata: _JSON) -> str:
+def _excerpt(
+    row: _JSON, metadata: _JSON, *, collections: frozenset[str] | None, rejected: frozenset[str],
+) -> str:
     caveats = []
-    for field in ("termination", "assessment"):
-        if metadata.get(field) is not None:
+    for field, topics in (("termination", {"hops"}), ("assessment", {"requirements", "candidates"})):
+        if metadata.get(field) is not None and (collections is None or topics & collections):
             caveats.append(f"source {field}: {metadata[field]}")
     for field, label in (("source_truncated", "source"), ("application_truncated", "display")):
-        truncated = ", ".join(key for key, value in metadata[field].items() if value)
+        truncated = ", ".join(
+            key for key, value in metadata[field].items() if value and (collections is None or key in collections)
+        )
         if truncated:
             caveats.append(f"{label} omissions: {truncated}")
     if row["text_clipped"]:
         caveats.append("text clipped")
-    if metadata["issues"]:
-        issues = ", ".join(f"{issue['code']} ({issue['count']})" for issue in metadata["issues"])
+    if collections is not None and (relevant_rejections := collections & rejected):
+        caveats.append(f"source rejected records: {', '.join(sorted(relevant_rejections))}")
+    issues = ", ".join(
+        f"{issue['code']} ({issue['count']})" for issue in metadata["issues"]
+        if collections is None or (
+            _issue_matches(issue["code"], collections)
+            and not _confirmed_absence(issue["code"], metadata["confirmed_empty"])
+        )
+    )
+    if issues:
         caveats.append(f"retrieval issues: {issues}")
     caveat_text = f" ({'; '.join(caveats)})" if caveats else ""
     return f"[{row['evidence_ref']}] {row['collection'].replace('_', ' ')}: {_describe_fact(row['fact'])}{caveat_text}"

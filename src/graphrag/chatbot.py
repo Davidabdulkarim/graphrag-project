@@ -14,7 +14,9 @@ from neo4j.exceptions import DriverError, Neo4jError, UnsupportedServerProduct
 from graphrag import graph_retriever as graph
 from graphrag import qa_tools as tools
 from graphrag import retrieval_models as rm
-from graphrag.llm.contracts import MAX_TIMEOUT_SECONDS, SUBMIT_ANSWER, Provider, ProviderError, ToolCall
+from graphrag.llm.contracts import (
+    MAX_TIMEOUT_SECONDS, SUBMIT_ANSWER, Provider, ProviderError, ToolCall, validate_tool_arguments,
+)
 from graphrag.qa_evidence import (
     EvidenceLedger, EvidenceLimit, EvidenceProjectionError, RetrievalResult, StagedEvidence, display_text,
     prepare_evidence,
@@ -70,6 +72,11 @@ _TOPIC_TO_TOOL = {
     },
     "Department": {"organization": "get_department_organization", "projects": "get_department_organization"},
 }
+_TOPIC_COLLECTIONS = {
+    ("Project", "skill requirements"): frozenset({"requirements"}),
+    ("Project", "technologies"): frozenset({"technologies"}),
+    ("Department", "projects"): frozenset({"projects"}),
+}
 _GROUP_COLLECTIONS = {"get_project_staffing": "assignments", "get_direct_reports": "reports"}
 _STOP_NOTICES = {
     "request": "The remaining request budget prevented completing the question.",
@@ -89,6 +96,9 @@ _INSTRUCTIONS = (
     "For a dependent read use a delivered entity reference. Do not invent targets. "
     "An application-authorized target correction supersedes the original reference. "
     "A result marked target_corrected is for the verified target in its records. "
+    "On a duplicate result, requested_name is the earlier lookup text when supplied separately. "
+    "The confirmed_name or confirmed_target_id identifies the selected record, and reused_evidence_ref "
+    "points to its earlier delivered result. "
     "Cite only the returned evidence references and follow the current submit_answer mode. "
     "Use insufficient_evidence with empty lists if the evidence cannot answer the question."
 )
@@ -117,6 +127,8 @@ class _WorkLimit(Exception):
         self.duplicate = duplicate
         self.incomplete = incomplete
         self.resource = None if duplicate else resource
+        self.reused_name: _ReusedName | None = None
+        self.binding: _Question | None = None
 
 
 class _ConfirmNameBinding(Exception):
@@ -141,6 +153,8 @@ class _Work:
     tool: str | None = None
     group_skills: bool = False
     label: tools.AnchorLabel | None = None
+    collections: frozenset[str] | None = None
+    comparison_operand: int | None = None
 
 
 @dataclass(frozen=True)
@@ -187,6 +201,7 @@ class _ReadDecision:
     confirmed_name: _Target | None = None
     menu_proposal: _Target | None = None
     independent_exact: bool = False
+    reuse_confirmed_name: bool = False
 
 
 @dataclass(frozen=True)
@@ -216,6 +231,13 @@ class _CompletedRead:
     members: frozenset[rm.EntityIdentity] = frozenset()
     members_known: bool = True
     scope: _Target | None = None
+    covered_collections: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class _ReusedName:
+    name: _Target
+    read_id: str
 
 
 @dataclass
@@ -239,8 +261,10 @@ class _Question:
     replacements: dict[_Target, _Target] = field(default_factory=dict)
     completed: dict[str, _CompletedRead] = field(default_factory=dict)
     delivered: set[str] = field(default_factory=set)
+    reused_names: dict[tuple[_Target, str], _ReusedName] = field(default_factory=dict)
     origins: dict[str, set[str]] = field(default_factory=dict)
     omissions: bool = False
+    projection_omissions: bool = False
 
     def commit_binding(self, proposed: "_Question") -> None:
         self.cache = proposed.cache
@@ -249,10 +273,19 @@ class _Question:
         self.roots = proposed.roots
         self.bound_employee = proposed.bound_employee
         self.pending_employee = proposed.pending_employee
+        self.assertions = proposed.assertions
+        self.replacements = proposed.replacements
+        self.reused_names = proposed.reused_names
 
     def restart_exchange(self, correction: _Target) -> None:
         self.omissions = self.ledger.has_delivered_evidence
+        self.projection_omissions = False
         self.ledger = EvidenceLedger(spent_bytes=self.ledger.spent_bytes)
+        for reuse in self.reused_names.values():
+            anchor = self.completed[reuse.read_id].anchor
+            if self.confirmed_names.get(reuse.name) == _Target(anchor.label, "id", anchor.business_id):
+                self.confirmed_names.pop(reuse.name)
+        self.reused_names.clear()
         self.completed.clear()
         self.delivered.clear()
         self.origins.clear()
@@ -305,6 +338,10 @@ def _scope_operands(text: str) -> tuple[_Target | str, ...]:
     return tuple(operands)
 
 
+def _merge_collections(left: frozenset[str] | None, right: frozenset[str] | None) -> frozenset[str] | None:
+    return None if left is None or right is None else left | right
+
+
 def _topic_work(operand: _Target | str, topic: str, *, label=None) -> tuple[_Work, ...]:
     topics = set(re.split(r"\s+and\s+", topic.casefold()))
     if isinstance(operand, _Target):
@@ -323,9 +360,17 @@ def _topic_work(operand: _Target | str, topic: str, *, label=None) -> tuple[_Wor
     mapping = _TOPIC_TO_TOOL[label]
     if not topics <= mapping.keys():
         return ()
+    by_tool: dict[str, frozenset[str] | None] = {}
+    for selected_topic in topics:
+        tool = mapping[selected_topic]
+        collections = _TOPIC_COLLECTIONS.get((label, selected_topic))
+        by_tool[tool] = _merge_collections(by_tool.get(tool, frozenset()), collections)
     return tuple(
-        _Work(operand, tool, group and tool == "get_project_staffing", label if isinstance(operand, str) else None)
-        for tool in sorted({mapping[topic] for topic in topics})
+        _Work(
+            operand, tool, group_skills=group and tool == "get_project_staffing",
+            label=label if isinstance(operand, str) else None, collections=by_tool[tool],
+        )
+        for tool in sorted(by_tool)
     )
 
 
@@ -391,7 +436,10 @@ def _requested_scope(text: str) -> _Scope | None:
     body = text.strip().removesuffix("?").removesuffix("!").removesuffix(".").rstrip()
     if match := re.fullmatch(r"compare (.+)|how do (.+) compare", body, re.I):
         operands = _scope_operands(match[1] or match[2])
-        return _Scope(tuple(_Work(item) for item in operands), comparison=True) if len(operands) >= 2 else None
+        if len(operands) < 2:
+            return None
+        work = tuple(_Work(item, comparison_operand=index) for index, item in enumerate(operands))
+        return _Scope(work, comparison=True)
 
     if match := _BACK_REFERENCE.match(body):
         rest = body[match.end() - 1:]
@@ -636,34 +684,120 @@ def _work_subject(question: _Question, work: _Work) -> rm.EntityIdentity | _Targ
     return _subject(question, target) if isinstance(target, _Target) else target
 
 
-def _uncovered_work(question: _Question, available: set[str]) -> tuple[_Work, ...]:
-    covered = {
-        key for call_id in available
-        if (read := question.completed[call_id]).complete
-        for key in ((read.anchor, read.tool), (read.anchor, None))
-    }
-    pending = []
+def _reused_root(
+    question: _Question, identity: rm.EntityIdentity | None, tool: str | None, *, name: _Target | None = None,
+) -> _Target | None:
+    if identity is None:
+        return None
+    for reuse in question.reused_names.values():
+        if question.completed[reuse.read_id].anchor != identity or _subject(question, reuse.name) != identity:
+            continue
+        key = _target_key(reuse.name)
+        if name is not None and _target_key(name) != key:
+            continue
+        if any(
+            (tool is None or work.tool in (None, tool)) and _work_subject(question, work) == identity
+            and (_target_key(work.operand) == key if isinstance(work.operand, _Target)
+                 else " ".join(graph._name_tokens(work.operand)) == key.literal)
+            for work in question.required
+        ):
+            return reuse.name
+    return None
+
+
+def _match_work(
+    question: _Question, available: set[str],
+) -> Iterator[tuple[_Work, tuple[str, ...], _Target | None]]:
+    by_subject: dict[tuple[rm.EntityIdentity, str | None], list[str]] = {}
+    for call_id, read in question.completed.items():
+        if call_id in available:
+            by_subject.setdefault((read.anchor, read.tool), []).append(call_id)
+            by_subject.setdefault((read.anchor, None), []).append(call_id)
     for work in question.required:
         identity = _work_subject(question, work)
-        done = (identity, work.tool) in covered
-        target = _work_target(question, work)
+        matches = tuple(by_subject.get((identity, work.tool), ())) if isinstance(identity, rm.EntityIdentity) else ()
         if work.group_skills:
-            done = False
-            for call_id in available:
-                read = question.completed[call_id]
-                if (read.anchor, read.tool) == (identity, work.tool):
-                    done |= read.complete and read.members_known
-                    pending.extend(
-                        _Work(_Target(member.label, "id", member.business_id), _EMPLOYEE_SKILLS)
-                        for member in read.members if (member, _EMPLOYEE_SKILLS) not in covered
-                    )
-        if isinstance(target, _Target):
-            scope = _read_scope(question, target)
-            if any(key == scope and work.tool in (None, tool) for tool, key in question.pending_reads):
-                done = False
-        if not done:
+            for call_id in matches:
+                for member in question.completed[call_id].members:
+                    member_work = _Work(_Target(member.label, "id", member.business_id), _EMPLOYEE_SKILLS)
+                    yield member_work, tuple(by_subject.get((member, _EMPLOYEE_SKILLS), ())), None
+        target = _work_target(question, work)
+        scope = _read_scope(question, target) if isinstance(target, _Target) else None
+        yield work, matches, scope
+
+
+def _read_covers(read: _CompletedRead, collections: frozenset[str] | None) -> bool:
+    return read.complete if collections is None else collections <= read.covered_collections
+
+
+def _uncovered_work(question: _Question, available: set[str]) -> tuple[_Work, ...]:
+    pending = []
+    for work, matches, scope in _match_work(question, available):
+        complete = any(
+            _read_covers(read, work.collections) and (not work.group_skills or read.members_known)
+            for read in (question.completed[call_id] for call_id in matches)
+        )
+        waiting = scope is not None and any(
+            key == scope and work.tool in (None, tool) for tool, key in question.pending_reads
+        )
+        if not complete or waiting:
             pending.append(work)
     return tuple(dict.fromkeys(pending))
+
+
+def _requested_reads(question: _Question, available: set[str]) -> dict[str, frozenset[str] | None]:
+    requested_reads: dict[str, frozenset[str] | None] = {}
+    for work, matches, _ in _match_work(question, available):
+        for read_id in matches:
+            requested_reads[read_id] = _merge_collections(requested_reads.get(read_id, frozenset()), work.collections)
+    return requested_reads
+
+
+def _render_delivered_answer(
+    question: _Question, *, requested_reads: dict[str, frozenset[str] | None], context: tools.TerminalContext,
+) -> tuple[str, tools.ValidatedSubmission]:
+    reused_reads = {reuse.read_id for reuse in question.reused_names.values()}
+    sections: dict[rm.EntityIdentity, list[str]] = {}
+    headings: dict[rm.EntityIdentity, str] = {}
+    cited = []
+    for read_id, read in question.completed.items():
+        if read_id not in requested_reads:
+            continue
+        collections = requested_reads[read_id]
+        evidence = question.ledger.delivered_evidence(read_id, anchor=read.anchor, collections=collections)
+        if evidence is None or not (evidence.citations or evidence.empty_collections or evidence.missing_collections):
+            continue
+        lines = sections.setdefault(read.anchor, [])
+        lines.extend(question.ledger.excerpts(evidence.citations, collections=collections))
+        lines.extend(
+            f"No {collection.replace('_', ' ')} recorded. [{evidence.anchor_ref}]"
+            for collection in evidence.empty_collections
+        )
+        for collection in evidence.missing_collections:
+            topic = collection.replace("_", " ")
+            if evidence.anchor_ref is None:
+                lines.append(f"No citable evidence for {topic}.")
+            else:
+                lines.append(f"Evidence for {topic} is incomplete. [{evidence.anchor_ref}]")
+        cited.extend(evidence.citations)
+        if evidence.anchor_ref is not None and (evidence.empty_collections or evidence.missing_collections):
+            cited.append(evidence.anchor_ref)
+        if read_id in reused_reads and evidence.display_name is not None:
+            headings[read.anchor] = evidence.display_name
+    if not cited:
+        answer = tools.ValidatedSubmission(tools.TerminalStatus.INSUFFICIENT_EVIDENCE, context.mode)
+        return tools.render_submission(answer), answer
+
+    rendered = []
+    for anchor, excerpts in sections.items():
+        heading = f"{display_text(headings.get(anchor, anchor.label))} ({display_text(anchor.business_id)})"
+        rendered.append("\n".join([heading, *(f"- {excerpt}" for excerpt in excerpts)]))
+    output = "\n\n".join(rendered)
+    if context.mode == tools.TerminalMode.EXCERPTS:
+        output = "Partial answer\n" + output
+    return output, tools.ValidatedSubmission(
+        tools.TerminalStatus.ANSWERED, context.mode, excerpt_refs=tuple(dict.fromkeys(cited)),
+    )
 
 
 def _conflicting_comparison(question: _Question, replaces=None, identity=None) -> bool:
@@ -671,7 +805,15 @@ def _conflicting_comparison(question: _Question, replaces=None, identity=None) -
         return False
     previous = _target_key(replaces) if replaces is not None else None
     identities = []
+    seen = set()
     for work in question.required:
+        operand = work.operand
+        key = work.comparison_operand
+        if key is None:
+            key = _target_key(operand) if isinstance(operand, _Target) else " ".join(graph._name_tokens(operand))
+        if key in seen:
+            continue
+        seen.add(key)
         target = _work_target(question, work)
         if isinstance(target, _Target):
             subject = identity if _target_key(target) == previous else _subject(question, target)
@@ -691,7 +833,7 @@ def _resolution_cost(question: _Question, work: _Work, explicit: tuple[_Target, 
     requires_choice = False
     if isinstance(target, _Target) and target.kind == "id" and isinstance(subject, rm.EntityIdentity):
         compatible = tuple(item for item in explicit if item.label == target.label)
-        requires_choice = bool(compatible) and all(
+        requires_choice = bool(compatible) and _reused_root(question, subject, work.tool) is None and all(
             item != target and (_assertion_identity(question, item) or _known_identity(question, item)) != subject
             for item in compatible
         )
@@ -895,7 +1037,11 @@ class Chat:
         cap = MAX_NAME_BYTES if kind == "full_name" else MAX_ID_BYTES
         if not _valid_text(literal.literal, cap):
             raise ChatError("The requested target reference is invalid or too long.")
-        _check_superseded_name(question, literal)
+        pinned_root = None
+        if kind == "full_name" and isinstance(subject := _subject(question, literal), rm.EntityIdentity):
+            pinned_root = _reused_root(question, subject, None, name=literal)
+        if pinned_root is None:
+            _check_superseded_name(question, literal)
         identity = _known_identity(question, literal)
         if target.label == "Project" and question.excluded_project is not None and (
             literal.literal == question.excluded_project
@@ -922,6 +1068,8 @@ class Chat:
                 return _Authorization(root=question.bound_employee)
 
         compatible = tuple(item for item in explicit if item.label == target.label)
+        if pinned_root is not None:
+            return _Authorization(root=pinned_root)
 
         def established_root():
             matches = [
@@ -932,7 +1080,7 @@ class Chat:
             ]
             if len({_read_scope(question, item) for item in matches}) > 1:
                 raise ChatError(_CLARIFY)
-            return matches[0] if matches else None
+            return matches[0] if matches else _reused_root(question, identity, target.tool)
 
         def pending_bare_root():
             # A bare annotation can correlate an already selected read. It
@@ -1025,6 +1173,7 @@ class Chat:
         cache = question.cache.copy()
         binding = None
         duplicate = None
+        delivered_read_id = None
         failed_read = None
 
         def resolve(session, label, reference, *, match_by):
@@ -1035,7 +1184,7 @@ class Chat:
             return resolution
 
         def before_read(identity):
-            nonlocal anchor, binding, duplicate
+            nonlocal anchor, binding, duplicate, delivered_read_id
             self._time_left(question)
             if identity.label == "Project" and identity.business_id == question.excluded_project:
                 raise ChatError("The requested retrieval target was not authorized. " + _CLARIFY)
@@ -1067,11 +1216,12 @@ class Chat:
                 raise ChatError(_CLARIFY)
             key = (call.name, identity)
             if key in question.reads:
-                available = any(
-                    call_id in question.delivered and (read.tool, read.anchor) == key
+                delivered_read_id = next((
+                    call_id
                     for call_id, read in question.completed.items()
-                )
-                duplicate = _WorkLimit(duplicate=True, incomplete=not available)
+                    if call_id in question.delivered and (read.tool, read.anchor) == key
+                ), None)
+                duplicate = _WorkLimit(duplicate=True, incomplete=delivered_read_id is None)
                 raise duplicate
             if len(question.reads) >= MAX_RETRIEVALS:
                 raise _WorkLimit()
@@ -1092,10 +1242,21 @@ class Chat:
             self._time_left(question)
             return confirmation.result
         except _WorkLimit as limit:
-            if limit is duplicate and not limit.incomplete and decision.replaces is None:
+            if limit is duplicate and not limit.incomplete and (
+                decision.replaces is None or decision.reuse_confirmed_name
+            ):
                 self._time_left(question)
-                assert binding is not None
-                question.commit_binding(binding)
+                assert binding is not None and delivered_read_id is not None
+                limit.binding = binding
+                name = decision.confirmed_name or (target if target.kind == "full_name" else None)
+                if name is not None and (
+                    decision.reuse_confirmed_name or isinstance(_subject(question, name), _Target)
+                ):
+                    reuse = limit.reused_name = _ReusedName(name, delivered_read_id)
+                    binding.reused_names = {**question.reused_names, (name, decision.tool): reuse}
+                    previous = _choice_identity(question, name)
+                    if decision.replaces is not None and previous is not None and previous != decision.expected:
+                        _record_replacement(binding, decision)
             raise
         except graph.RetrievalError as error:
             if (
@@ -1256,6 +1417,9 @@ class Chat:
             if (intent.tool in question.focus_tools and intent.reference_kind == "full_name"
                     and question.bound_employee is not None and authorization.root == question.bound_employee):
                 proposed = question.bound_employee
+            if proposed.kind == "full_name" and isinstance(subject := _subject(question, proposed), rm.EntityIdentity):
+                if _reused_root(question, subject, None, name=proposed) is not None:
+                    proposed = _Target(subject.label, "id", subject.business_id)
             expected = _choice_identity(question, proposed) if proposed.kind != "full_name" else (
                 _assertion_identity(question, authorization.root)
             )
@@ -1389,6 +1553,8 @@ class Chat:
                     independent_exact=decision.independent_exact,
                 ):
                     return _Revision(text, decision), None, False
+                if revision is None and retired == decision.confirmed_name:
+                    decision = replace(decision, reuse_confirmed_name=True)
             result = self._dispatch(question, call, decision)
 
             if isinstance(result, rm.EntityResolutionResult):
@@ -1438,7 +1604,12 @@ class Chat:
             pass
         except (tools.ToolValidationError, EvidenceProjectionError):
             raise ChatError("The question could not be completed with validated evidence.") from None
-        raise ChatError("The graph read failed.")
+        try:
+            raise ChatError("The graph read failed.") from None
+        except ChatError as error:
+            # The caller can still have an exception active here.
+            error.__context__ = None
+            raise
 
     def _ask(self, question: _Question, text: str, reply: Callable[[str], str]) -> str:
         scope = _requested_scope(text)
@@ -1496,6 +1667,8 @@ class Chat:
         correction_pending = revision.correction
         staged: StagedEvidence | None = None
         staged_read = None
+        staged_binding = None
+        staged_explicit = explicit
         final_only = False
         database_finalizing = False
         stop_reason = None
@@ -1510,10 +1683,18 @@ class Chat:
             available = question.delivered.copy()
             if staged_read is not None:
                 available.add(staged_read)
-            uncovered = _uncovered_work(question, available)
-            pending_employee = question.pending_employee
+            planned = staged_binding or question
+            uncovered = _uncovered_work(planned, available)
+            pending_employee = planned.pending_employee
+            requested_reads = _requested_reads(planned, available) if planned.reused_names else None
+            projection_omissions = (
+                question.projection_omissions if requested_reads is None
+                else any(not _read_covers(planned.completed[read_id], selection)
+                         for read_id, selection in requested_reads.items())
+            )
             context = tools.TerminalContext.from_omission_relevance(
-                database_finalizing or question.omissions or bool(uncovered) or pending_employee is not None,
+                database_finalizing or question.omissions or bool(uncovered) or pending_employee is not None
+                or projection_omissions,
             )
             terminal = replace(tools.SUBMIT_ANSWER_TOOL, description=(
                 f"Current mode is {context.mode.value}. {tools.SUBMIT_ANSWER_TOOL.description}"
@@ -1529,13 +1710,28 @@ class Chat:
             self._requests += 1
             step = exchange.step(declarations, staged.result if staged else None, timeout=timeout)
             self._time_left(question)
+            call = step.call
+            if staged_binding is not None:
+                validate_tool_arguments(call.name, call.arguments, declarations)
+                self._time_left(question)
             if staged is not None:
                 question.confirm_delivery(staged, staged_read)
+            answer = (
+                tools.validate_submission(call, question.ledger, context=context) if call.name == SUBMIT_ANSWER else None
+            )
+            if database_finalizing and answer is not None and answer.status != tools.TerminalStatus.ANSWERED:
+                raise graph.RetrievalError("The graph read failed.")
+            if staged_binding is not None:
+                self._time_left(question)
+                question.commit_binding(staged_binding)
+                explicit = staged_explicit
             staged_read = None
-            call = step.call
-            if call.name == SUBMIT_ANSWER:
-                answer = tools.validate_submission(call, question.ledger, context=context)
-                output = tools.render_submission(answer)
+            staged_binding = None
+            if answer is not None:
+                if requested_reads is not None:
+                    output, answer = _render_delivered_answer(question, requested_reads=requested_reads, context=context)
+                else:
+                    output = tools.render_submission(answer)
                 if database_finalizing:
                     self._time_left(question)
                     if answer.status != tools.TerminalStatus.ANSWERED:
@@ -1546,10 +1742,14 @@ class Chat:
                     cutoff = _continuation_cutoff(
                         question, remaining, question.ledger.remaining_bytes, available, explicit,
                     )
-                if answer.excerpts and cutoff is not None:
+                if (
+                    answer.mode == tools.TerminalMode.EXCERPTS
+                    and answer.status == tools.TerminalStatus.ANSWERED
+                    and cutoff is not None
+                ):
                     output += "\n" + _STOP_NOTICES[cutoff]
                 self._time_left(question)
-                self._update_focus(question, answer, omissions=context.mode == tools.TerminalMode.EXCERPTS)
+                self._update_focus(question, answer, omissions=answer.mode == tools.TerminalMode.EXCERPTS)
                 return output
 
             try:
@@ -1580,21 +1780,38 @@ class Chat:
             except _WorkLimit as limit:
                 if not question.ledger.has_delivered_evidence:
                     raise ChatError(_LIMIT) from None
-                staged = question.ledger.stage_status(call, "duplicate_retrieval" if limit.duplicate else "work_limit")
+                reuse = limit.reused_name
+                staged_binding = limit.binding
+                staged = None
+                if reuse is not None:
+                    anchor = question.completed[reuse.read_id].anchor
+                    evidence = question.ledger.delivered_evidence(reuse.read_id, anchor=anchor)
+                    if evidence is not None and evidence.citations:
+                        staged = question.ledger.stage_confirmed_duplicate(
+                            call, requested_name=reuse.name.literal, target=anchor, evidence=evidence,
+                        )
+                    else:
+                        staged_binding = None
+                if staged is None and (reuse is None or staged_binding is None):
+                    staged = question.ledger.stage_status(call, "duplicate_retrieval" if limit.duplicate else "work_limit")
                 if staged is None:
                     raise ChatError(_LIMIT) from None
                 # A delivered duplicate can be acknowledged without abandoning an established second read.
+                planned = staged_binding or question
+                staged_explicit = _effective_targets(planned, (*literals, *planned.replacements.values()))
+                _validate_explicit(staged_explicit)
                 cutoff = _continuation_cutoff(
-                    question, remaining - 1, question.ledger.remaining_bytes - staged.size, question.delivered, explicit,
+                    planned, remaining - 1, question.ledger.remaining_bytes - staged.size, question.delivered,
+                    staged_explicit,
                 )
-                outstanding = _uncovered_work(question, question.delivered)
-                viable = any(_resolution_cost(question, work, explicit) is not None for work in outstanding)
+                outstanding = _uncovered_work(planned, question.delivered)
+                viable = any(_resolution_cost(planned, work, staged_explicit) is not None for work in outstanding)
                 # A resolver limit can still leave a cached or resolver-free required read.
                 can_continue = (
                     correction_pending is None
                     and (limit.resource == "resolver" or (limit.duplicate and not limit.incomplete))
                 )
-                final_only = not (can_continue and cutoff is None and (viable or question.pending_employee))
+                final_only = not (can_continue and cutoff is None and (viable or planned.pending_employee))
                 if limit.incomplete and final_only and (
                     limit.resource != "resolver" or outstanding or question.pending_employee
                 ):
@@ -1609,10 +1826,11 @@ class Chat:
             self._time_left(question)
             staged = question.ledger.stage_result(call, prepared, target_corrected=corrected)
             self._time_left(question)
+            if replacement is not None:
+                _record_replacement(result.binding, replacement)
             question.commit_binding(result.binding)
             question.completed[call.id] = result.read
             if replacement is not None:
-                _record_replacement(question, replacement)
                 explicit = _effective_targets(question, (*literals, *question.replacements.values()))
             if isinstance(staged, EvidenceLimit):
                 final_only = question.omissions = True
@@ -1630,7 +1848,7 @@ class Chat:
                 # Without an application-verified relevance decision, omissions are uncertain.
                 complete = not staged.omitted_collections
                 if not complete:
-                    question.omissions = True
+                    question.projection_omissions = True
                 read = question.completed[call.id]
                 collection = _GROUP_COLLECTIONS.get(read.tool)
                 members = frozenset(
@@ -1643,5 +1861,6 @@ class Chat:
                 )
                 question.completed[call.id] = replace(
                     read, complete=complete, members=members, members_known=not missing_assignments,
+                    covered_collections=staged.evidence_view(anchor=read.anchor).covered_collections,
                 )
             final_only |= len(question.reads) >= MAX_RETRIEVALS or not question.ledger.remaining_bytes
