@@ -4,13 +4,14 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date
+from enum import StrEnum
 from heapq import nsmallest
 from math import isfinite
 from typing import Any, Literal, TypeVar
 from unicodedata import category, normalize
 
 from neo4j import ManagedTransaction, Session, unit_of_work
-from neo4j.exceptions import DriverError, Neo4jError
+from neo4j.exceptions import DriverError, Neo4jError, ReadServiceUnavailable, SessionExpired, UnsupportedServerProduct
 
 from graphrag.retrieval_models import (
     ChainTermination,
@@ -93,17 +94,36 @@ _Fields = Mapping[str, Any]
 _ResolutionEntityType = Literal["Employee", "Project"]
 
 
+class RetrievalErrorCategory(StrEnum):
+    NON_RECOVERABLE = "non_recoverable"
+    RECOVERABLE_READ = "recoverable_read"
+
+
 class RetrievalError(RuntimeError):
     """A managed retrieval transaction failed."""
+
+    def __init__(
+        self, *args: object, category: RetrievalErrorCategory = RetrievalErrorCategory.NON_RECOVERABLE,
+    ) -> None:
+        super().__init__(*args)
+        self.category = category
 
 
 def _read(session: Session, operation: str, work: Callable[[ManagedTransaction], _T]) -> _T:
     try:
         return session.execute_read(unit_of_work(timeout=_TRANSACTION_TIMEOUT)(work))
-    except (DriverError, Neo4jError):
-        pass
+    except (DriverError, Neo4jError, UnsupportedServerProduct) as error:
+        failure_category = RetrievalErrorCategory.NON_RECOVERABLE
+        if isinstance(error, (DriverError, Neo4jError)) and error.is_retryable() and (
+            type(error) in (SessionExpired, ReadServiceUnavailable)
+            or isinstance(error, Neo4jError) and error.code in (
+                "Neo.TransientError.General.DatabaseUnavailable",
+                "Neo.TransientError.Transaction.DeadlockDetected",
+            )
+        ):
+            failure_category = RetrievalErrorCategory.RECOVERABLE_READ
     # Raise outside the handler so a public error does not retain driver details.
-    raise RetrievalError(f"{operation} failed (database)")
+    raise RetrievalError(f"{operation} failed (database)", category=failure_category)
 
 
 def _validate_id(value: object, field: str) -> None:

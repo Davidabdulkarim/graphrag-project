@@ -130,6 +130,14 @@ Neo4j Community 5.26 LTS is the supported server baseline for retrieval. The loc
 
 Cypher projects stored properties as their expected type or `null` before Bolt hydration. It sends actual assignment dates as strings for Python to parse. Python validates the projected values and applies the same malformed-data diagnostics, duplicate handling, and result limits.
 
+### Chat session cleanup
+
+The chat session passes a body exception to the driver on exit. When cleanup also fails, an interrupt or cancellation keeps precedence. For two programming errors, the cleanup error propagates with the original body error in its context. If an unexpected cleanup error follows an interrupt, trusted Python callers can inspect the cleanup error in `__context__`. Existing explicit causes and context suppression still govern what the default traceback displays. If the cleanup chain already links back to the interrupt through an explicit cause, the interrupt propagates with its original chain and the warning is the sole cleanup diagnostic. With logging disabled, callers lose that secondary diagnostic. This keeps the chain acyclic and keeps raw cleanup details out of the interrupt's serialized state.
+
+The `graphrag.chatbot` logger emits a fixed warning when a body exception is followed by a cleanup failure. The warning contains no exception details or traceback. Operational cleanup failures stop the question before another provider call. Public operational errors carry a sanitized message without a raw exception chain.
+
+After an eligible database error in an authorized data read, chat can return a partial answer from citable evidence already delivered in the active provider exchange. This requires a clean session exit, an established target and enough time, request budget and payload space for one terminal provider call. Chat sends a sanitized failure status for the pending tool call and renders validated evidence excerpts with a fixed disclosure. It preserves conversation focus and stops graph work. Other database failures abort the question with a sanitized diagnostic.
+
 ## Verification
 
 Run the repository test suite with `python -m pytest`. Offline harness tests can run without opt-in. Live Neo4j tests require explicit opt-in and the [ingestion guide's test-only connection settings](neo4j-ingestion.md#testing). Use the pinned `neo4j:5.26.34-community` image for reproducible verification.

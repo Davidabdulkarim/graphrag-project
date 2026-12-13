@@ -46,10 +46,12 @@ def test_chat_provider_rejection_never_loads_database_settings(monkeypatch, caps
 
 
 @pytest.mark.parametrize("stop, code", [
-    ("eof", 0), ("interrupt", 130), ("interrupt_cleanup", 130), ("quit", 0), ("budget", 0),
+    ("eof", 0), ("interrupt", 130), ("interrupt_cleanup", 130), ("quit", 0), ("budget", 0), ("session_exit", 0),
+    ("session_interrupt", 130), ("session_type_error", 1),
 ])
-def test_chat_closes_resources_and_reset_preserves_requests(monkeypatch, capsys, stop, code):
+def test_chat_closes_resources_and_reset_preserves_requests(monkeypatch, capsys, caplog, stop, code):
     events = []
+    double_failure = stop in ("session_interrupt", "session_type_error")
     identifier = "EMP-000001"
     employee = rm.EmployeeSummary(identifier, "Ada", "Ng", "Engineer")
     identity = rm.EntityIdentity("Employee", identifier)
@@ -69,13 +71,24 @@ def test_chat_closes_resources_and_reset_preserves_requests(monkeypatch, capsys,
 
     @contextmanager
     def session(**kwargs):
-        assert stop == "budget" and kwargs == {"database": "test-db"}
+        assert stop in ("budget", "session_exit", "session_interrupt", "session_type_error")
+        assert kwargs == {"database": "test-db"}
         events.append("session")
-        yield object()
+        try:
+            yield object()
+        except (KeyboardInterrupt, TypeError):
+            if double_failure:
+                raise TypeError("Private session cleanup diagnostic")
+            raise
+        if stop == "session_exit":
+            raise OSError("credential in session cleanup failure")
 
     def skills(_, business_id):
         events.append("read")
         assert business_id == identifier
+        if double_failure:
+            failure = KeyboardInterrupt if stop == "session_interrupt" else TypeError
+            raise failure("Private session body diagnostic")
         return rm.EmployeeSkillsResult(rm.LookupStatus.FOUND, employee)
 
     label, _, description = chatbot.tools._RETRIEVAL[tool]
@@ -106,7 +119,10 @@ def test_chat_closes_resources_and_reset_preserves_requests(monkeypatch, capsys,
 
     replies = iter({"eof": [EOFError()], "interrupt": [KeyboardInterrupt()],
                     "interrupt_cleanup": [KeyboardInterrupt()], "quit": ["/quit"],
-                    "budget": ["Skills of EMP-000001?", "/reset", "For the same employee, which skills?"]}[stop])
+                    "budget": ["Skills of EMP-000001?", "/reset", "For the same employee, which skills?"],
+                    "session_exit": ["Skills of EMP-000001?", "/quit"],
+                    "session_interrupt": ["Skills of EMP-000001?"],
+                    "session_type_error": ["Skills of EMP-000001?"]}[stop])
 
     def input_reply(prompt):
         reply = next(replies)
@@ -123,12 +139,25 @@ def test_chat_closes_resources_and_reset_preserves_requests(monkeypatch, capsys,
     monkeypatch.setattr("builtins.input", input_reply)
     assert cli._chat(live=True, allow_paid=True, confirm_gemini_free_tier=False, max_requests=4) == code
     assert events[:2] == ["provider", "driver"] and events[-2:] == ["driver closed", "provider closed"]
-    assert events.count("request") == (3 if stop == "budget" else 0)
+    assert events.count("request") == {"budget": 3, "session_exit": 1}.get(stop, int(double_failure))
     if stop == "budget":
         output = capsys.readouterr()
         assert "Ada is recorded." in output.out
         assert "requested retrieval target was not authorized" in output.err
         assert "insufficient request budget" in output.err
+        assert events.count("session") == events.count("read") == 1
+    elif stop == "session_exit":
+        output = capsys.readouterr()
+        assert output.out == ""
+        assert output.err.strip() == "The graph session could not be opened or closed."
+        assert events.count("session") == events.count("read") == 1
+    elif double_failure:
+        output = capsys.readouterr()
+        assert output.out == ""
+        assert output.err.strip() == ("Chat failed." if stop == "session_type_error" else "")
+        record, = (record for record in caplog.records if record.name == "graphrag.chatbot")
+        assert record.getMessage() == "Graph session cleanup failed while handling another error."
+        assert record.exc_info is None
         assert events.count("session") == events.count("read") == 1
     else:
         assert "credential in cleanup failure" not in capsys.readouterr().err

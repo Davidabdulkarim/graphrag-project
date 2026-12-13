@@ -16,7 +16,7 @@ import pytest
 
 from graphrag.config import LLMSettings
 from graphrag import chatbot, retrieval_models as rm
-from graphrag.llm import open_provider
+from graphrag.llm import _transport, open_provider
 from graphrag.llm.contracts import MAX_REQUEST_BYTES, ProviderError, ToolResult, ToolSpec
 
 RETRIEVE = ToolSpec("get_employee_skills", "Return recorded skills.", {
@@ -126,8 +126,10 @@ def _openai_reply(*output, status="completed", incomplete_details=None):
 
 
 @pytest.mark.parametrize(("provider", "native_id"), [("openai", "read"), ("gemini", "read"), ("gemini", None)])
-def test_chat_delivers_first_rows_during_native_terminal_request(adapter, monkeypatch, provider, native_id):
+@pytest.mark.parametrize("mode", ["normal", "database_recovery", "database_recovery_oversized"])
+def test_chat_delivers_first_rows_during_native_terminal_request(adapter, monkeypatch, provider, native_id, mode):
     httpx, create = adapter
+    database_recovery = mode != "normal"
     name = "get_employee_skills"
     identity = rm.EntityIdentity("Employee", "EMP-000001")
     employee = rm.EmployeeSummary(identity.business_id, "Ada", "Ng", "Engineer")
@@ -139,6 +141,18 @@ def test_chat_delivers_first_rows_during_native_terminal_request(adapter, monkey
     monkeypatch.setitem(chatbot.tools._RETRIEVAL, name, (label, lambda *a: rm.EmployeeSkillsResult(
         rm.LookupStatus.FOUND, employee,
     ), description))
+    failed_name = "get_employee_projects"
+    failed_id = "failed" if native_id is not None else None
+    reads = []
+    if database_recovery:
+        def fail(*args):
+            reads.append(failed_name)
+            raise chatbot.graph.RetrievalError(
+                "Private database error", category=chatbot.graph.RetrievalErrorCategory.RECOVERABLE_READ,
+            )
+
+        label, _, description = chatbot.tools._RETRIEVAL[failed_name]
+        monkeypatch.setitem(chatbot.tools._RETRIEVAL, failed_name, (label, fail, description))
     reasoning = {"type": "reasoning", "id": "rs_mock", "summary": [], "encrypted_content": "opaque"}
     arguments = {"reference_kind": "id", "reference": identity.business_id}
     first_part = (_openai_call(name, native_id, json.dumps(arguments)) if provider == "openai"
@@ -154,29 +168,60 @@ def test_chat_delivers_first_rows_during_native_terminal_request(adapter, monkey
             return httpx.Response(200, json=envelope)
         if provider == "openai":
             assert body["input"][1:3] == [reasoning, first_part]
-            output = body["input"][3]
-            assert output["call_id"] == native_id
-            assert body["tool_choice"] == {"type": "function", "name": "submit_answer"}
+            output = body["input"][-1]
             payload = json.loads(output["output"])
+            choice = body["tool_choice"]
+            allowed = [choice["name"]] if isinstance(choice, dict) else []
         else:
             assert body["contents"][1]["parts"] == [first_part]
-            output = body["contents"][2]["parts"][0]["functionResponse"]
-            assert output.get("id") == native_id and output["name"] == name
-            assert body["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"] == ["submit_answer"]
+            output = body["contents"][-1]["parts"][0]["functionResponse"]
             payload = output["response"]["output"]
-        references.append(payload["records"][0]["evidence_ref"])
+            allowed = body["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"]
+
+        if database_recovery and len(requests) == 3:
+            assert output.get("call_id" if provider == "openai" else "id") == failed_id
+            if provider == "gemini":
+                assert output["name"] == failed_name
+            assert payload == {"status": "retrieval_failed"}
+            assert "Private database error" not in request.content.decode()
+        else:
+            assert output.get("call_id" if provider == "openai" else "id") == native_id
+            if provider == "gemini":
+                assert output["name"] == name
+            references.append(payload["records"][0]["evidence_ref"])
+            if database_recovery:
+                if mode == "database_recovery_oversized":
+                    monkeypatch.setattr(_transport, "MAX_REQUEST_BYTES", 1)
+                envelope = (_openai_reply(_openai_call(failed_name, failed_id, json.dumps(arguments)))
+                            if provider == "openai" else _gemini_reply(_gemini_part(failed_name, failed_id, arguments)))
+                return httpx.Response(200, json=envelope)
+        assert allowed == ["submit_answer"]
         terminal = {"status": "answered", "excerpt_refs": [], "statements": [{
             "text": "Ada is recorded as an Engineer.", "evidence_refs": references,
         }]}
+        if database_recovery:
+            terminal = {"status": "answered", "excerpt_refs": references, "statements": []}
         envelope = (_openai_reply(_openai_call("submit_answer", "last", json.dumps(terminal)))
                     if provider == "openai" else _gemini_reply(_gemini_part("submit_answer", "last", terminal)))
         return httpx.Response(200, json=envelope)
 
     with create(provider, handler) as client:
-        chat = chatbot.Chat(client, nullcontext, max_requests=2)
-        output = chat.ask("What skills are recorded for EMP-000001?", lambda _: pytest.fail("Unexpected prompt"))
+        chat = chatbot.Chat(client, nullcontext, max_requests=3 if database_recovery else 2)
+        question = "Skills and projects for EMP-000001?" if database_recovery else "Skills of EMP-000001?"
+        if mode == "database_recovery_oversized":
+            with pytest.raises(chatbot.ChatError, match="serialized request size limit"):
+                chat.ask(question, lambda _: pytest.fail("Unexpected prompt"))
+            assert chat.focus == () and len(requests) == 2 and reads == [failed_name]
+            assert chat.remaining_requests == 0
+            return
+        output = chat.ask(question, lambda _: pytest.fail("Unexpected prompt"))
+    if database_recovery:
+        assert output.startswith(f"Partial answer\n- [{references[0]}]")
+        assert output.endswith("A database read failed, so some requested information is unavailable.")
+        assert chat.focus == () and len(requests) == 3 and reads == [failed_name]
+    else:
         assert output == f"- Ada is recorded as an Engineer. [{references[0]}]"
-    assert chat.focus == (identity,) and len(requests) == 2
+        assert chat.focus == (identity,) and len(requests) == 2
 
 
 @pytest.mark.parametrize(("provider", "sdk", "class_name", "model"), [

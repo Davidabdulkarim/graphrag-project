@@ -1645,11 +1645,67 @@ def test_name_aliases_require_verification_for_coverage_and_focus(harness, verif
 def test_disagreeing_verified_name_aliases_do_not_collapse_to_one_subject():
     question = chatbot._Question(60)
     for name, identity in (("Ada Ng", ADA), ("ADA NG", GRACE)):
-        question.cache[chatbot._Target("Employee", "full_name", name)] = rm.EntityResolutionResult(
-            FOUND, (candidate(identity),),
+        question.confirmed_names[chatbot._Target("Employee", "full_name", name)] = chatbot._Target(
+            "Employee", "id", identity.business_id,
         )
     target = chatbot._Target("Employee", "full_name", "Ada Ng")
     assert chatbot._subject(question, target) == target
+
+
+def test_cache_hint_does_not_authorize_an_exact_id_or_cover_a_named_subject(harness):
+    question = chatbot._Question(60)
+    target = chatbot._Target("Employee", "full_name", "Ada Ng")
+    question.cache[target] = rm.EntityResolutionResult(FOUND, (candidate(ADA),))
+    question.required = (chatbot._Work(target, SKILLS),)
+    chat = harness.chat()
+    intent = chatbot.tools.retrieval_target(retrieve(ADA.business_id))
+
+    assert chatbot._subject(question, target) == target
+    with pytest.raises(chatbot.ChatError, match="not authorized"):
+        chat._authorize(question, intent, (target,), 'Skills of employee "Ada Ng"?')
+    harness.operations[SKILLS].assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["database", "late", "semantic"])
+def test_failed_named_read_does_not_commit_binding(harness, observed_questions, monkeypatch, failure):
+    operation = harness.operations[SKILLS]
+    original = operation.side_effect
+
+    def attempt(*args):
+        if failure == "database":
+            raise chatbot.graph.RetrievalError("Simulated failure")
+        if failure == "late":
+            harness.now = 60.0
+        return original(*args)
+
+    operation.side_effect = attempt
+    if failure == "semantic":
+        monkeypatch.setattr(chatbot, "prepare_evidence", Mock(side_effect=chatbot.EvidenceProjectionError("Invalid")))
+    chat = harness.chat([retrieve("Ada Ng", kind="full_name")])
+    with pytest.raises(chatbot.ChatError):
+        chat.ask('Skills of employee "Ada Ng"?', unexpected_reply)
+
+    question, = observed_questions
+    assert question.reads == {(SKILLS, ADA)}
+    assert not question.cache and not question.confirmed_names and not question.roots
+    assert not question.completed and not question.delivered and not question.origins
+    assert not question.ledger.has_delivered_evidence
+
+
+def test_completed_read_cannot_cover_work_or_publish_references_before_delivery(harness, observed_questions):
+    def finish(_, result, __):
+        question, = observed_questions
+        assert "read" in question.completed
+        assert chatbot._uncovered_work(question, question.delivered) == question.required
+        assert not question.origins
+        assert not question.ledger.has_delivered_evidence
+        return terminal(result=result)
+
+    chat = harness.chat([retrieve(ADA.business_id), finish])
+    assert chat.ask("Skills of EMP-000001?", unexpected_reply)
+    question, = observed_questions
+    assert not chatbot._uncovered_work(question, question.delivered)
+    assert question.origins
 
 
 def test_dependent_delivered_reference_and_cited_primary_with_multiple_people(harness):

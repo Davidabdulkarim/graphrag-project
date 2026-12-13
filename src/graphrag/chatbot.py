@@ -1,13 +1,15 @@
 """Application-controlled execution of one conversational graph question at a time."""
 
-from collections.abc import Callable, Iterable
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field, replace
 import json
+import logging
 import re
 from time import monotonic
 
 from neo4j import Session
+from neo4j.exceptions import DriverError, Neo4jError, UnsupportedServerProduct
 
 from graphrag import graph_retriever as graph
 from graphrag import qa_tools as tools
@@ -17,6 +19,8 @@ from graphrag.qa_evidence import (
     EvidenceLedger, EvidenceLimit, EvidenceProjectionError, RetrievalResult, StagedEvidence, display_text,
     prepare_evidence,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 MAX_PROCESS_REQUESTS = 20
 MAX_QUESTION_REQUESTS = 4
@@ -74,6 +78,7 @@ _STOP_NOTICES = {
     "evidence": "The evidence budget prevented delivering all results.",
 }
 _INSUFFICIENT = "The available evidence is insufficient to answer the question."
+_DATABASE_OMISSION = "A database read failed, so some requested information is unavailable."
 _LIMIT = "The question's work budget is exhausted."
 _CLARIFY = "Please clarify the intended target or request."
 
@@ -117,6 +122,10 @@ class _WorkLimit(Exception):
 class _ConfirmNameBinding(Exception):
     def __init__(self, result: rm.EntityResolutionResult):
         self.result = result
+
+
+class _RecoverableDataRead(graph.RetrievalError):
+    """An eligible data operation raised a classified error and its session exited cleanly."""
 
 
 @dataclass(frozen=True)
@@ -232,6 +241,40 @@ class _Question:
     delivered: set[str] = field(default_factory=set)
     origins: dict[str, set[str]] = field(default_factory=dict)
     omissions: bool = False
+
+    def commit_binding(self, proposed: "_Question") -> None:
+        self.cache = proposed.cache
+        self.confirmed_names = proposed.confirmed_names
+        self.required = proposed.required
+        self.roots = proposed.roots
+        self.bound_employee = proposed.bound_employee
+        self.pending_employee = proposed.pending_employee
+
+    def restart_exchange(self, correction: _Target) -> None:
+        self.omissions = self.ledger.has_delivered_evidence
+        self.ledger = EvidenceLedger(spent_bytes=self.ledger.spent_bytes)
+        self.completed.clear()
+        self.delivered.clear()
+        self.origins.clear()
+        corrected = rm.EntityIdentity(correction.label, correction.literal)
+        self.cache = {
+            target: resolved for target, resolved in self.cache.items()
+            if resolved.candidates[0].identity != corrected
+        }
+
+    def confirm_delivery(self, staged: StagedEvidence, read_id: str | None) -> None:
+        self.ledger.mark_delivered(staged)
+        if read_id is not None:
+            self.delivered.add(read_id)
+            for reference in staged.entity_references:
+                self.origins.setdefault(reference, set()).add(read_id)
+
+
+@dataclass(frozen=True)
+class _FoundRead:
+    result: RetrievalResult
+    read: _CompletedRead
+    binding: _Question
 
 
 def _scope_parts(text: str) -> tuple[str, ...]:
@@ -547,8 +590,8 @@ def _known_identity(question: _Question, target: _Target) -> rm.EntityIdentity |
         return rm.EntityIdentity(target.label, target.literal)
     if target.kind == "entity_ref":
         return question.ledger.resolve_entity_ref(target.literal)
-    result = question.cache.get(target)
-    return result.candidates[0].identity if result is not None else None
+    exact = question.confirmed_names.get(target)
+    return rm.EntityIdentity(exact.label, exact.literal) if exact is not None else None
 
 
 def _subject(question: _Question, target: _Target) -> rm.EntityIdentity | _Target:
@@ -559,10 +602,19 @@ def _subject(question: _Question, target: _Target) -> rm.EntityIdentity | _Targe
         return asserted
     key = _target_key(target)
     identities = {
-        resolved.candidates[0].identity for literal, resolved in question.cache.items()
+        rm.EntityIdentity(exact.label, exact.literal) for literal, exact in question.confirmed_names.items()
         if _target_key(literal) == key
     }
     return next(iter(identities)) if len(identities) == 1 else target
+
+
+def _name_hint(question: _Question, target: _Target) -> rm.EntityIdentity | None:
+    key = _target_key(target)
+    identities = {
+        resolved.candidates[0].identity for literal, resolved in question.cache.items()
+        if _target_key(literal) == key
+    }
+    return next(iter(identities)) if len(identities) == 1 else None
 
 
 def _work_target(question: _Question, work: _Work) -> _Target | str:
@@ -735,6 +787,27 @@ def _affected_results(
     return affected
 
 
+def _has_cause_path(error: BaseException, target: BaseException) -> bool:
+    """Find a link to target that Python's implicit-context cycle check cannot break."""
+    pending = [(error, False)]
+    seen = set()
+    while pending:
+        current, via_cause = pending.pop()
+        if current is target:
+            if via_cause:
+                return True
+            continue
+        key = (id(current), via_cause)
+        if key in seen:
+            continue
+        seen.add(key)
+        if current.__cause__ is not None:
+            pending.append((current.__cause__, True))
+        if current.__context__ is not None:
+            pending.append((current.__context__, via_cause))
+    return False
+
+
 class Chat:
     """Own process request accounting and verified focus across questions."""
 
@@ -757,6 +830,44 @@ class Chat:
 
     def reset(self) -> None:
         self.focus = ()
+
+    @contextmanager
+    def _graph_session(self) -> Iterator[Session]:
+        """Preserve interrupts and programming diagnostics while sanitizing operational failures."""
+        primary = None
+        try:
+            with self._session() as session:
+                try:
+                    yield session
+                except BaseException as error:
+                    primary = error
+                    raise
+        except BaseException as error:
+            if error is primary:
+                raise
+            if primary is not None:
+                _LOGGER.warning("Graph session cleanup failed while handling another error.")
+            if not isinstance(error, (DriverError, Neo4jError, UnsupportedServerProduct, OSError)):
+                if primary is None or isinstance(primary, Exception):
+                    raise
+                if not _has_cause_path(error, primary):
+                    raise primary
+                # Propagate outside the handler to avoid a cycle. The warning records the cleanup failure.
+        else:
+            if primary is None:
+                return
+
+        # A failed or suppressing exit cannot continue retrieval or finalization.
+        if primary is not None and not isinstance(
+            primary, (graph.RetrievalError, _WorkLimit, _ConfirmNameBinding)
+        ):
+            raise primary
+        try:
+            raise ChatError("The graph session could not be opened or closed.") from None
+        except ChatError as error:
+            # A contextmanager can still have the body exception active here.
+            error.__context__ = None
+            raise
 
     def _time_left(self, question: _Question) -> float:
         remaining = question.deadline - self._clock()
@@ -802,7 +913,11 @@ class Chat:
                     raise ChatError("The requested retrieval target was not authorized. " + _CLARIFY)
                 return _Authorization(choices=question.pending_employee, focus_choice=True)
             if question.bound_employee is not None:
-                if _subject(question, literal) != _known_identity(question, question.bound_employee):
+                # An alias hint may route to an already authorized focus, never select another employee.
+                subject = _subject(question, literal)
+                if isinstance(subject, _Target) and kind == "full_name":
+                    subject = _name_hint(question, literal)
+                if subject != _known_identity(question, question.bound_employee):
                     raise ChatError("The requested retrieval target was not authorized. " + _CLARIFY)
                 return _Authorization(root=question.bound_employee)
 
@@ -872,10 +987,12 @@ class Chat:
             raise _WorkLimit(resource="resolver")
         question.resolutions += 1
 
-    def _resolve(self, question, session, label, reference, *, match_by, fresh=False):
+    def _resolve(self, question, session, label, reference, *, match_by, fresh=False, cache=None):
+        if cache is None:
+            cache = question.cache
         key = _Target(label, match_by, reference)
-        if not fresh and key in question.cache:
-            return question.cache[key]
+        if not fresh and key in cache:
+            return cache[key]
         self._charge_resolution(question)
         try:
             result = graph.resolve_entity(session, label, reference, match_by=match_by)
@@ -887,7 +1004,15 @@ class Chat:
             and result.candidates[0].identity.label == label
             and (match_by != "id" or result.candidates[0].identity.business_id == reference)
         ):
-            question.cache[key] = result
+            cache[key] = result
+        return result
+
+    def _resolve_name(self, question: _Question, target: _Target) -> rm.EntityResolutionResult:
+        cache = question.cache.copy()
+        with self._graph_session() as session:
+            result = self._resolve(question, session, target.label, target.literal, match_by="full_name", cache=cache)
+        self._time_left(question)
+        question.cache = cache
         return result
 
     def _dispatch(self, question: _Question, call: ToolCall, decision: _ReadDecision):
@@ -897,14 +1022,20 @@ class Chat:
         call = replace(call, arguments={"reference_kind": target.kind, "reference": target.literal})
         anchor = None
         resolution = None
+        cache = question.cache.copy()
+        binding = None
+        duplicate = None
+        failed_read = None
 
         def resolve(session, label, reference, *, match_by):
             nonlocal resolution
-            resolution = self._resolve(question, session, label, reference, match_by=match_by, fresh=decision.fresh)
+            resolution = self._resolve(
+                question, session, label, reference, match_by=match_by, fresh=decision.fresh, cache=cache,
+            )
             return resolution
 
         def before_read(identity):
-            nonlocal anchor
+            nonlocal anchor, binding, duplicate
             self._time_left(question)
             if identity.label == "Project" and identity.business_id == question.excluded_project:
                 raise ChatError("The requested retrieval target was not authorized. " + _CLARIFY)
@@ -916,19 +1047,23 @@ class Chat:
                     and _changes_root(question, authorization.root, identity)):
                 assert resolution is not None
                 raise _ConfirmNameBinding(resolution)
-            if decision.confirmed_name is not None:
-                question.confirmed_names[decision.confirmed_name] = _Target(identity.label, "id", identity.business_id)
+            binding = replace(question, cache=cache, confirmed_names=question.confirmed_names.copy())
+            confirmed_name = decision.confirmed_name
+            if confirmed_name is None and target.kind == "full_name":
+                confirmed_name = target
+            if confirmed_name is not None:
+                binding.confirmed_names[confirmed_name] = _Target(identity.label, "id", identity.business_id)
             if (intent.tool in question.focus_tools and authorization.focus_choice
                     and question.pending_employee is not None
                     and authorization.root in question.pending_employee):
                 # The fresh check verified the chosen employee even if the read is already available.
-                question.required = (
+                binding.required = (
                     *question.required, *(_Work(authorization.root, tool) for tool in question.focus_tools),
                 )
-                question.roots.add(authorization.root)
-                question.bound_employee = authorization.root
-                question.pending_employee = None
-            if _conflicting_comparison(question, decision.replaces, identity):
+                binding.roots = question.roots | {authorization.root}
+                binding.bound_employee = authorization.root
+                binding.pending_employee = None
+            if _conflicting_comparison(binding, decision.replaces, identity):
                 raise ChatError(_CLARIFY)
             key = (call.name, identity)
             if key in question.reads:
@@ -936,26 +1071,55 @@ class Chat:
                     call_id in question.delivered and (read.tool, read.anchor) == key
                     for call_id, read in question.completed.items()
                 )
-                raise _WorkLimit(duplicate=True, incomplete=not available)
+                duplicate = _WorkLimit(duplicate=True, incomplete=not available)
+                raise duplicate
             if len(question.reads) >= MAX_RETRIEVALS:
                 raise _WorkLimit()
             question.reads.add(key)
             anchor = identity
 
         try:
-            with self._session() as session:
-                result = tools.dispatch_retrieval(
-                    session, call, intent=intent, evidence=question.ledger, resolve=resolve, before_read=before_read,
-                )
+            with self._graph_session() as session:
+                try:
+                    result = tools.dispatch_retrieval(
+                        session, call, intent=intent, evidence=question.ledger, resolve=resolve, before_read=before_read,
+                    )
+                except graph.RetrievalError as error:
+                    if anchor is not None:
+                        failed_read = error
+                    raise
         except _ConfirmNameBinding as confirmation:
             self._time_left(question)
             return confirmation.result
-        self._time_left(question)
-        if anchor is not None and result.lookup == rm.LookupStatus.FOUND:
-            question.completed[call.id] = _CompletedRead(call.name, anchor, authorization, scope=decision.scope)
-            if authorization.root is not None:
-                question.roots.add(authorization.root)
-        return result
+        except _WorkLimit as limit:
+            if limit is duplicate and not limit.incomplete and decision.replaces is None:
+                self._time_left(question)
+                assert binding is not None
+                question.commit_binding(binding)
+            raise
+        except graph.RetrievalError as error:
+            if (
+                error is not failed_read or error.category is not graph.RetrievalErrorCategory.RECOVERABLE_READ
+                or target.kind not in ("id", "entity_ref") or decision.fresh or decision.replaces is not None
+                or decision.confirmed_name is not None
+            ):
+                raise
+        else:
+            self._time_left(question)
+            if anchor is None:
+                return result
+            if result.lookup == rm.LookupStatus.FOUND:
+                assert binding is not None
+                if authorization.root is not None:
+                    binding.roots = binding.roots | {authorization.root}
+                read = _CompletedRead(call.name, anchor, authorization, scope=decision.scope)
+                return _FoundRead(result, read, binding)
+            if result.lookup == rm.LookupStatus.NOT_FOUND:
+                exact = _Target(anchor.label, "id", anchor.business_id)
+                if exact in cache:
+                    question.cache[exact] = cache[exact]
+            return result
+        raise _RecoverableDataRead("The graph read failed.")
 
     def _clarify(self, question, intent, result, reply, *, target_choices=(), asserted=None):
         candidates = result.candidates if result is not None and result.status in (
@@ -972,6 +1136,9 @@ class Chat:
             if (intent.tool, _read_scope(question, target)) in question.pending_reads:
                 continue
             identity = _choice_identity(question, target)
+            if identity is None and target.kind == "full_name":
+                hint = question.cache.get(target)
+                identity = hint.candidates[0].identity if hint is not None else None
             if target.kind == "full_name" and identity is not None:
                 display = f"{target.literal} ({identity.business_id})"
                 # Preserve the shorter display of previously resolved, unasserted roots.
@@ -1037,12 +1204,13 @@ class Chat:
                     identities.add(rm.EntityIdentity(target.label, target.literal))
                     continue
                 try:
-                    with self._session() as session:
-                        result = self._resolve(question, session, original.label, original.literal, match_by="full_name")
+                    result = self._resolve_name(question, original)
                 except _WorkLimit:
                     raise ChatError("The resolver budget prevented verifying the target annotation.") from None
-                identity = _known_identity(question, original)
-                if result.status != rm.EntityResolutionStatus.FOUND or identity is None:
+                if result.status != rm.EntityResolutionStatus.FOUND or len(result.candidates) != 1:
+                    return False
+                identity = result.candidates[0].identity
+                if identity.label != original.label:
                     return False
                 identities.add(identity)
             if len(identities) != 1:
@@ -1083,8 +1251,7 @@ class Chat:
                 authorization = replace(authorization, choices=(authorization.root,), confirm_name=False)
                 result = None
             else:
-                with self._session() as session:
-                    result = self._resolve(question, session, intent.label, intent.reference, match_by="full_name")
+                result = self._resolve_name(question, proposed)
         else:
             if (intent.tool in question.focus_tools and intent.reference_kind == "full_name"
                     and question.bound_employee is not None and authorization.root == question.bound_employee):
@@ -1098,7 +1265,7 @@ class Chat:
                 )
             )
         if result is not None and not isinstance(result, rm.EntityResolutionResult):
-            if result.lookup == rm.LookupStatus.FOUND:
+            if isinstance(result, _FoundRead):
                 if correction is not None:
                     return result, correction, False
                 return result, None, False
@@ -1110,7 +1277,7 @@ class Chat:
         if (result is not None and result.status == rm.EntityResolutionStatus.NOT_FOUND
                 and intent.reference_kind == "full_name"
                 and len("".join(graph._name_tokens(intent.reference))) >= 2):
-            with self._session() as session:
+            with self._graph_session() as session:
                 self._charge_resolution(question)
                 result = tools.suggest_targets(session, intent.label, intent.reference)
         while True:
@@ -1141,9 +1308,7 @@ class Chat:
                             selected_scope, fresh=True, menu_proposal=_target_key(proposed),
                         )
                         raise _WorkLimit(resource="resolver")
-                    with self._session() as session:
-                        resolved = self._resolve(question, session, selected.label, selected.literal, match_by="full_name")
-                    self._time_left(question)
+                    resolved = self._resolve_name(question, selected)
                     if (resolved.status != rm.EntityResolutionStatus.FOUND or len(resolved.candidates) != 1
                             or resolved.candidates[0].identity.label != selected.label):
                         raise ChatError("The selected target could not be verified. " + _CLARIFY)
@@ -1199,6 +1364,8 @@ class Chat:
                 binding = _Authorization(root=dispatch_target if replacement is not None else selected,
                                         focus_choice=authorization.focus_choice)
             confirmed_name = previous if previous.kind == "full_name" else None
+            if confirmed_name is None and selected.kind == "full_name":
+                confirmed_name = selected
             if replacement is not None:
                 selected_scope = _read_scope(question, replacement[0])
             decision = _ReadDecision(
@@ -1215,6 +1382,7 @@ class Chat:
                 unknown_root = (
                     retired.kind == "full_name" and not any(_target_key(item) == _target_key(retired) for item in explicit)
                     and isinstance(_subject(question, retired), _Target)
+                    and (selected_identity is None or _name_hint(question, retired) != selected_identity)
                 )
                 if unknown_root or _affected_results(
                     question, affected_binding, retired, selected_identity=selected_identity,
@@ -1226,7 +1394,7 @@ class Chat:
             if isinstance(result, rm.EntityResolutionResult):
                 raise ChatError("The selected target could not be verified. " + _CLARIFY)
 
-            if result.lookup == rm.LookupStatus.FOUND:
+            if isinstance(result, _FoundRead):
                 return result, decision if replacement is not None else None, selected != proposed
 
             if result.lookup != rm.LookupStatus.NOT_FOUND:
@@ -1267,9 +1435,10 @@ class Chat:
         except ProviderError as error:
             raise ChatError(provider_diagnostic(error)) from None
         except graph.RetrievalError:
-            raise ChatError("The graph read failed.") from None
+            pass
         except (tools.ToolValidationError, EvidenceProjectionError):
             raise ChatError("The question could not be completed with validated evidence.") from None
+        raise ChatError("The graph read failed.")
 
     def _ask(self, question: _Question, text: str, reply: Callable[[str], str]) -> str:
         scope = _requested_scope(text)
@@ -1316,17 +1485,7 @@ class Chat:
                 raise ChatError(_LIMIT)
             revision = result
             assert revision.correction is not None and revision.replaces is not None
-            discarded_evidence = question.ledger.has_delivered_evidence
-            question.ledger = EvidenceLedger(spent_bytes=question.ledger.spent_bytes)
-            question.completed.clear()
-            question.delivered.clear()
-            question.origins.clear()
-            question.omissions = discarded_evidence
-            corrected = rm.EntityIdentity(revision.correction.label, revision.correction.literal)
-            question.cache = {
-                target: resolved for target, resolved in question.cache.items()
-                if resolved.candidates[0].identity != corrected
-            }
+            question.restart_exchange(revision.correction)
         raise ChatError("There is insufficient request budget for retrieval and delivery.")
 
     def _exchange(self, question: _Question, revision: _Revision, reply: Callable[[str], str]) -> str | _Revision:
@@ -1338,6 +1497,7 @@ class Chat:
         staged: StagedEvidence | None = None
         staged_read = None
         final_only = False
+        database_finalizing = False
         stop_reason = None
         while True:
             remaining = min(self.remaining_requests, MAX_QUESTION_REQUESTS - question.requests)
@@ -1353,7 +1513,7 @@ class Chat:
             uncovered = _uncovered_work(question, available)
             pending_employee = question.pending_employee
             context = tools.TerminalContext.from_omission_relevance(
-                question.omissions or bool(uncovered) or pending_employee is not None,
+                database_finalizing or question.omissions or bool(uncovered) or pending_employee is not None,
             )
             terminal = replace(tools.SUBMIT_ANSWER_TOOL, description=(
                 f"Current mode is {context.mode.value}. {tools.SUBMIT_ANSWER_TOOL.description}"
@@ -1370,16 +1530,17 @@ class Chat:
             step = exchange.step(declarations, staged.result if staged else None, timeout=timeout)
             self._time_left(question)
             if staged is not None:
-                question.ledger.mark_delivered(staged)
-                if staged_read is not None:
-                    question.delivered.add(staged_read)
-                    for reference in staged.entity_references:
-                        question.origins.setdefault(reference, set()).add(staged_read)
+                question.confirm_delivery(staged, staged_read)
             staged_read = None
             call = step.call
             if call.name == SUBMIT_ANSWER:
                 answer = tools.validate_submission(call, question.ledger, context=context)
                 output = tools.render_submission(answer)
+                if database_finalizing:
+                    self._time_left(question)
+                    if answer.status != tools.TerminalStatus.ANSWERED:
+                        raise graph.RetrievalError("The graph read failed.")
+                    return output + "\n" + _DATABASE_OMISSION
                 cutoff = stop_reason
                 if cutoff is None and final_only:
                     cutoff = _continuation_cutoff(
@@ -1402,6 +1563,20 @@ class Chat:
                     question, call, intent, explicit, revision.text, reply,
                     revision=revision if correction_pending is not None else None,
                 )
+            except _RecoverableDataRead:
+                if (
+                    correction_pending is not None or intent.reference_kind not in ("id", "entity_ref")
+                    or question.pending_employee is not None or question.pending_reads
+                    or not question.ledger.has_delivered_evidence
+                    or min(self.remaining_requests, MAX_QUESTION_REQUESTS - question.requests) <= 0
+                ):
+                    raise
+                self._time_left(question)
+                staged = question.ledger.stage_status(call, "retrieval_failed")
+                if staged is None:
+                    raise
+                database_finalizing = final_only = True
+                continue
             except _WorkLimit as limit:
                 if not question.ledger.has_delivered_evidence:
                     raise ChatError(_LIMIT) from None
@@ -1430,10 +1605,15 @@ class Chat:
             if isinstance(result, _Revision):
                 return result
             correction_pending = None
+            prepared = prepare_evidence(result.result)
+            self._time_left(question)
+            staged = question.ledger.stage_result(call, prepared, target_corrected=corrected)
+            self._time_left(question)
+            question.commit_binding(result.binding)
+            question.completed[call.id] = result.read
             if replacement is not None:
                 _record_replacement(question, replacement)
                 explicit = _effective_targets(question, (*literals, *question.replacements.values()))
-            staged = question.ledger.stage_result(call, prepare_evidence(result), target_corrected=corrected)
             if isinstance(staged, EvidenceLimit):
                 final_only = question.omissions = True
                 read = question.completed[call.id]

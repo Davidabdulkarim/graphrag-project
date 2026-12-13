@@ -284,20 +284,8 @@ def _chat(*, live: bool, allow_paid: bool, confirm_gemini_free_tier: bool, max_r
                     connection_timeout=2.0, connection_acquisition_timeout=3.0, max_transaction_retry_time=0.0,
                 ))
 
-                @contextmanager
                 def session():
-                    primary = None
-                    try:
-                        with driver.session(database=settings.neo4j_database) as opened:
-                            try:
-                                yield opened
-                            except BaseException as error:
-                                primary = error
-                                raise
-                    except Exception:
-                        if primary is not None:
-                            raise primary from None
-                        raise ChatError("The graph session could not be opened or closed.") from None
+                    return driver.session(database=settings.neo4j_database)
 
                 stage = "Chat failed."
                 chat = Chat(provider, session, max_requests=max_requests)

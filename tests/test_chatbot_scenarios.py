@@ -298,19 +298,8 @@ def test_three_subjects_at_budget_boundary(
     assert not harness.session_open
 
 
-# Scenario 4:
-# Independent retrieval survives a temporary database error.
-#
-# Open design hypothesis, not a confirmed production bug.
+# Scenario 4: a classified database error finalizes only previously delivered evidence.
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=chatbot.ChatError,
-    reason=(
-        "Same-question recovery after RetrievalError "
-        "is an unapproved design hypothesis"
-    ),
-)
 @pytest.mark.parametrize("failed_tool", [PROJECTS, SKILLS])
 @pytest.mark.parametrize("failure_first", [True, False])
 def test_partial_answer_survives_database_failure(
@@ -322,7 +311,8 @@ def test_partial_answer_survives_database_failure(
 
     harness.operations[failed_tool].side_effect = (
         chatbot.graph.RetrievalError(
-            "Simulated temporary database failure"
+            "Simulated temporary database failure",
+            category=chatbot.graph.RetrievalErrorCategory.RECOVERABLE_READ,
         )
     )
 
@@ -339,14 +329,11 @@ def test_partial_answer_survives_database_failure(
     )
 
     def finish(declarations, result, _):
-        assert "Current mode is excerpts" in declarations[-1].description
-
-        evidence = (
-            result
-            if failure_first
-            else harness.exchanges[0].steps[1][1]
-        )
-
+        assert [tool.name for tool in declarations] == ["submit_answer"]
+        assert "Current mode is excerpts" in declarations[0].description
+        assert (result.call_id, result.name) == (failed.id, failed.name)
+        assert result.payload == {"status": "retrieval_failed"}
+        evidence = harness.exchanges[0].steps[1][1]
         assert anchor(evidence)["business_id"] == ADA.business_id
 
         return terminal(
@@ -355,7 +342,7 @@ def test_partial_answer_survives_database_failure(
         )
 
     script = (
-        [failed, successful, finish]
+        [failed]
         if failure_first
         else [successful, failed, finish]
     )
@@ -365,18 +352,23 @@ def test_partial_answer_survives_database_failure(
         max_requests=3,
     )
 
-    output = chat.ask(
-        "Skills and projects for EMP-000001?",
-        unexpected_reply,
-    )
-
-    assert output.startswith("Partial answer\n")
-    assert "- Recorded fact" in output
-    assert "Simulated temporary database failure" not in output
+    chat.focus = (GRACE,)
+    question = "Skills and projects for EMP-000001?"
+    if failure_first:
+        with pytest.raises(chatbot.ChatError, match="The graph read failed"):
+            chat.ask(question, unexpected_reply)
+        harness.operations[successful_tool].assert_not_called()
+    else:
+        output = chat.ask(question, unexpected_reply)
+        assert output.startswith("Partial answer\n- [E.")
+        assert ADA.business_id in output
+        assert output.endswith("A database read failed, so some requested information is unavailable.")
+        assert "Simulated temporary database failure" not in output
+        harness.operations[successful_tool].assert_called_once()
 
     harness.operations[failed_tool].assert_called_once()
-    harness.operations[successful_tool].assert_called_once()
-
+    assert chat.focus == (GRACE,)
+    assert len(harness.exchanges[0].steps) == (1 if failure_first else 3)
     assert not harness.session_open
 
 

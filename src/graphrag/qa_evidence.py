@@ -386,7 +386,8 @@ class EvidenceLedger:
             raise EvidenceProjectionError("An evidence result is already outstanding or submitted.")
 
     def stage_status(
-        self, call: ToolCall, status: Literal["evidence_budget_exhausted", "work_limit", "duplicate_retrieval"],
+        self, call: ToolCall,
+        status: Literal["evidence_budget_exhausted", "work_limit", "duplicate_retrieval", "retrieval_failed"],
     ) -> StagedEvidence | None:
         self._check_stage(call)
         encoded = _encode({"status": status})
