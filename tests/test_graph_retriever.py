@@ -866,6 +866,37 @@ def test_coverage_reports_omissions_only_when_unusable_evidence_could_change_qua
     assert staged.result.payload["issues"] == [{"code": issue.code.value, "count": issue.count} for issue in issues]
 
 
+@pytest.mark.parametrize(("status", "conclusive"), [("inactive", True), ("active", False)])
+def test_coverage_empty_shortlist_uses_candidate_rejections(status, conclusive):
+    session, _ = _session({
+        retrieval._PROJECT_ANCHOR: _project("p"),
+        retrieval._REQUIREMENTS: [_requirement("sql"), _requirement("api")],
+        retrieval._SKILL_CANDIDATES: [
+            _candidate("other", ("sql", "invalid", 1), ("api", "expert", 1), status=status),
+        ],
+    })
+    result = retrieval.get_recorded_skill_coverage(session, "p")
+    assert result.assessment == CoverageAssessment.ASSESSED
+    assert result.candidates == ()
+    assert not result.truncated
+    assert result.issues == (DataIssue(IssueCode.MALFORMED_PROPERTIES, 1),)
+    assert result.rejected_collections == (set() if conclusive else {"candidates"})
+
+    ledger = EvidenceLedger()
+    staged = ledger.stage_result(
+        ToolCall("coverage", "get_recorded_skill_coverage", {}), prepare_evidence(result),
+    )
+    assert staged.result.payload["issues"] == [{"code": "malformed_properties", "count": 1}]
+    ledger.mark_submitted(staged)
+    ledger.mark_delivered(staged)
+    view = ledger.delivered_evidence(
+        "coverage", anchor=EntityIdentity("Project", "p"), collections=frozenset({"candidates"}),
+    )
+    assert view.anchor_ref is not None
+    assert view.empty_collections == (("candidates",) if conclusive else ())
+    assert ("candidates" in view.covered_collections) == conclusive
+    assert view.missing_collections == (() if conclusive else ("candidates",))
+
 def test_context_separates_rejected_collections_with_identical_issue_counts():
     department = _organization_node("Department", "dep", name="Operations")
     owner = _related(department)

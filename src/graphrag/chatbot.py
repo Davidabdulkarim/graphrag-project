@@ -199,6 +199,7 @@ class _Scope:
     focus_work: tuple[_Work, ...] = ()
     assertions: tuple[tuple[_Target, ...], ...] = ()
     excluded_project: str | None = None
+    list_requested: bool = False
 
 
 @dataclass(frozen=True)
@@ -292,6 +293,7 @@ class _Question:
     reused_names: dict[tuple[_Target, str], _ReusedName] = field(default_factory=dict)
     origins: dict[str, set[str]] = field(default_factory=dict)
     omissions: bool = False
+    list_requested: bool = False
 
     def commit_binding(self, proposed: "_Question") -> None:
         self.cache = proposed.cache
@@ -461,7 +463,7 @@ def _scope_clause(text: str) -> _Scope | None:
         if assignments_only:
             items = tuple(replace(item, collections=_PROJECT_ASSIGNMENTS) for item in items)
         work.extend(items)
-    return _Scope(tuple(work), assertions=assertions)
+    return _Scope(tuple(work), assertions=assertions, list_requested=text.casefold().startswith("list "))
 
 
 def _requested_scope(text: str) -> _Scope | None:
@@ -483,7 +485,7 @@ def _requested_scope(text: str) -> _Scope | None:
         if clause := _FOCUS_CLAUSE.fullmatch(rest):
             works = _topic_work(_Target(label, "id", ""), clause[1])
             if works:
-                return _Scope((), focus_work=works)
+                return _Scope((), focus_work=works, list_requested=rest.casefold().startswith("list "))
             return None
         if label == "Employee" and excluded:
             return _Scope(
@@ -515,6 +517,7 @@ def _requested_scope(text: str) -> _Scope | None:
         return scope
     work = []
     assertions = []
+    list_requested = False
     pending = ""
     for part in _scope_parts(body):
         if not part:
@@ -522,11 +525,17 @@ def _requested_scope(text: str) -> _Scope | None:
         if (previous := _scope_clause(pending)) and _scope_clause(part):
             work.extend(previous.work)
             assertions.extend(previous.assertions)
+            list_requested |= previous.list_requested
             pending = part
         else:
             pending = f"{pending} and {part}" if pending else part
     ending = _scope_clause(pending)
-    return _Scope((*work, *ending.work), assertions=(*assertions, *ending.assertions)) if ending else None
+    if ending is None:
+        return None
+    return _Scope(
+        (*work, *ending.work), assertions=(*assertions, *ending.assertions),
+        list_requested=list_requested or ending.list_requested,
+    )
 
 
 def _authorization_text(text: str) -> str:
@@ -767,8 +776,9 @@ def _read_covers(read: _CompletedRead, collections: frozenset[str] | None) -> bo
 def _uncovered_work(question: _Question, available: set[str]) -> tuple[_Work, ...]:
     pending = []
     for work, matches, scope in _match_work(question, available):
+        collections = _citation_collections(work)
         complete = any(
-            _read_covers(read, work.collections) and (not work.group_skills or read.members_known)
+            _read_covers(read, collections) and (not work.group_skills or read.members_known)
             for read in (question.completed[call_id] for call_id in matches)
         )
         waiting = scope is not None and any(
@@ -818,6 +828,8 @@ def _answer_requirements(question: _Question) -> dict[_AnswerRequirement, set[st
 
 def _empty_excerpt(collection: str, reference: str, *, subject: rm.EntityIdentity | None = None) -> str:
     who = f" for {display_text(subject.label)} {display_text(subject.business_id)}" if subject is not None else ""
+    if collection == "candidates":
+        return f"No active employees qualified{who} based on recorded skills. [{reference}]"
     return f"No {collection.replace('_', ' ')} recorded{who}. [{reference}]"
 
 
@@ -946,7 +958,7 @@ def _finalize_answer(
 
     answer = _scope_model_answer(question, answer, requested_reads)
     if answer.status == tools.TerminalStatus.ANSWERED and (
-        len(requirements) > 1 or question.comparison or any(
+        question.list_requested or len(requirements) > 1 or question.comparison or any(
             work.group_skills or (work.tool == _PROJECT_STAFFING and work.collections == _PROJECT_ASSIGNMENTS)
             for work in question.required
         )
@@ -1784,6 +1796,7 @@ class Chat:
                 raise ChatError(_CLARIFY)
         question.required = scope.work
         question.comparison = scope.comparison
+        question.list_requested = scope.list_requested
         question.focus_tools = tuple(work.tool for work in scope.focus_work)
         question.excluded_project = scope.excluded_project
         if _conflicting_comparison(question):

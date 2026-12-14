@@ -3,7 +3,7 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 import logging
-from threading import get_ident
+from threading import Lock, local
 
 import httpx
 
@@ -19,22 +19,36 @@ _LOG_ORIGINS = (
 )
 
 
+_sdk_log_state = local()
+_sdk_log_lock = Lock()
+_sdk_log_users = 0
+
+
+def _allow_sdk_log(_record: logging.LogRecord) -> bool:
+    return not getattr(_sdk_log_state, "quiet", False)
+
+
 @contextmanager
 def quiet_sdk_logs() -> Iterator[None]:
     """Suppress provider diagnostics on the calling thread before handler dispatch."""
-    thread_id = get_ident()
-
-    def allow_other_threads(record: logging.LogRecord) -> bool:
-        return record.thread != thread_id
-
-    loggers = [logging.getLogger(name) for name in _LOG_ORIGINS]
-    for logger in loggers:
-        logger.addFilter(allow_other_threads)
+    global _sdk_log_users
+    previously_quiet = getattr(_sdk_log_state, "quiet", False)
+    # Keep one filter installed until all overlapping scopes have exited.
+    with _sdk_log_lock:
+        if _sdk_log_users == 0:
+            for name in _LOG_ORIGINS:
+                logging.getLogger(name).addFilter(_allow_sdk_log)
+        _sdk_log_users += 1
+    _sdk_log_state.quiet = True
     try:
         yield
     finally:
-        for logger in loggers:
-            logger.removeFilter(allow_other_threads)
+        _sdk_log_state.quiet = previously_quiet
+        with _sdk_log_lock:
+            _sdk_log_users -= 1
+            if _sdk_log_users == 0:
+                for name in _LOG_ORIGINS:
+                    logging.getLogger(name).removeFilter(_allow_sdk_log)
 
 
 def provider_http_client(

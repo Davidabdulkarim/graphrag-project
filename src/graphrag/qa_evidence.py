@@ -327,13 +327,16 @@ def prepare_evidence(result: RetrievalResult) -> PreparedEvidence:
         issue["code"] not in _ISSUE_COLLECTIONS for issue in metadata["issues"]
     )
     if (
-        result.lookup == rm.LookupStatus.FOUND and not unscoped_issue
+        result.lookup == rm.LookupStatus.FOUND
         and metadata.get("termination", rm.ChainTermination.REACHED_CEO) == rm.ChainTermination.REACHED_CEO
         and metadata.get("assessment", rm.CoverageAssessment.ASSESSED) == rm.CoverageAssessment.ASSESSED
     ):
         empty_collections = tuple(
             key for key in collections
             if key not in nonempty and key not in result.rejected_collections and not source_flags.get(key)
+            and (not unscoped_issue or (
+                key == "candidates" and isinstance(result, rm.RecordedSkillCoverageResult)
+            ))
             and not any(
                 _ISSUE_COLLECTIONS.get(issue["code"]) == key
                 and not (isinstance(result, rm.ProjectContextResult) and issue["code"] in _PROJECT_CONTEXT_ABSENCES)

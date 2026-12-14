@@ -179,6 +179,138 @@ def test_terminal_only_delivers_first_rows_and_follow_up_reads_fresh(harness):
     assert harness.exchanges[0].steps[1][1].payload != harness.exchanges[1].steps[1][1].payload
 
 
+@pytest.mark.parametrize(("question", "truncated", "listed"), [
+    ("List skills for EMP-000001", False, True),
+    ("LIST EMP-000001's skills", False, True),
+    ("For the same employee, list skills.", False, True),
+    ("Skills for EMP-000001 and list skills for EMP-000001", False, True),
+    ("List skills for EMP-000001", True, True),
+    ("Show skills for EMP-000001", False, False),
+])
+def test_explicit_skill_list_renders_all_delivered_rows(harness, question, truncated, listed):
+    skills = tuple(
+        rm.EmployeeSkill(
+            skill_id, name, "Technical", "expert", 3.0,
+            rm.EdgeEvidence(ADA, "HAS_SKILL", rm.EntityIdentity("Skill", skill_id)),
+        )
+        for skill_id, name in (("S-1", "Python"), ("S-2", "SQL"))
+    )
+    operation = harness.operations[SKILLS]
+    operation.side_effect = None
+    operation.return_value = rm.EmployeeSkillsResult(
+        rm.LookupStatus.FOUND, candidate(ADA).summary, skills, truncated=truncated,
+    )
+    refs = {}
+
+    def finish(declarations, result, _):
+        mode = "excerpts" if truncated else "normal"
+        assert f"Current mode is {mode}." in declarations[-1].description
+        refs.update(
+            (row["fact"]["name"], row["evidence_ref"])
+            for row in result.payload["records"] if row["collection"] == "skills"
+        )
+        assert set(refs) == {"Python", "SQL"}
+        return terminal(citation=refs["Python"], excerpts=truncated)
+
+    chat = harness.chat([retrieve(ADA.business_id), finish])
+    chat.focus = (ADA,)
+    output = chat.ask(question, unexpected_reply)
+    assert output.startswith("Partial answer\n") == truncated
+    if listed:
+        for name, ref in refs.items():
+            assert any(line.startswith(f"- [{ref}] skills: name: {name};") for line in output.splitlines())
+        assert "Recorded fact" not in output
+    else:
+        assert output == f"- Recorded fact [{refs['Python']}]"
+    operation.assert_called_once_with(harness, ADA.business_id)
+
+
+@pytest.mark.parametrize(("variation", "question", "partial"), [
+    ("profile_clip", "Show skills for EMP-000001", False),
+    ("profile_clip", "Explain EMP-000001", True),
+    ("skill_clip", "Show skills for EMP-000001", True),
+    ("skill_rejected", "Show skills for EMP-000001", True),
+    ("skill_truncated", "Show skills for EMP-000001", True),
+])
+def test_skill_read_completeness_uses_requested_collections(harness, variation, question, partial):
+    summary = candidate(ADA).summary
+    overlong = "X" * (qa_evidence.MAX_TEXT_BYTES + 1)
+    if variation == "profile_clip":
+        summary = replace(summary, job_title=overlong)
+    skill = rm.EmployeeSkill(
+        "S-1", "SQL", overlong if variation == "skill_clip" else "Technical", "expert", 3.0,
+        rm.EdgeEvidence(ADA, "HAS_SKILL", rm.EntityIdentity("Skill", "S-1")),
+    )
+    operation = harness.operations[SKILLS]
+    operation.side_effect = None
+    operation.return_value = rm.EmployeeSkillsResult(
+        rm.LookupStatus.FOUND, summary, (skill,), truncated=variation == "skill_truncated",
+        rejected_collections=frozenset({"skills"}) if variation == "skill_rejected" else frozenset(),
+    )
+
+    def finish(declarations, result, _):
+        mode = "excerpts" if partial else "normal"
+        assert f"Current mode is {mode}." in declarations[-1].description
+        anchor, row = result.payload["records"]
+        assert anchor["collection"] == "anchor" and row["collection"] == "skills"
+        assert anchor["text_clipped"] == (variation == "profile_clip")
+        assert row["text_clipped"] == (variation == "skill_clip")
+        return terminal(citation=row["evidence_ref"], excerpts=partial)
+
+    chat = harness.chat([retrieve(ADA.business_id), finish])
+    output = chat.ask(question, unexpected_reply)
+    assert output.startswith("Partial answer\n") == partial
+    assert (overlong[:qa_evidence.MAX_TEXT_BYTES] in output) == (variation == "skill_clip")
+    operation.assert_called_once_with(harness, ADA.business_id)
+
+
+@pytest.mark.parametrize("omission", [None, "rejected", "truncated"])
+def test_project_coverage_comparison_renders_only_confirmed_empty_shortlists(harness, monkeypatch, omission):
+    tool = "get_recorded_skill_coverage"
+    other_project = rm.EntityIdentity("Project", "PRJ-000002")
+    results = {}
+    anchor_refs = {}
+    for project in (PROJECT, other_project):
+        requirement = rm.SkillRequirement(
+            "S-1", "SQL", "advanced",
+            rm.EdgeEvidence(project, "REQUIRES_SKILL", rm.EntityIdentity("Skill", "S-1")),
+        )
+        results[project.business_id] = rm.RecordedSkillCoverageResult(
+            rm.LookupStatus.FOUND, candidate(project).summary, rm.CoverageAssessment.ASSESSED, (requirement,),
+            issues=(rm.DataIssue(rm.IssueCode.MALFORMED_PROPERTIES, 1),),
+            truncated=project == PROJECT and omission == "truncated",
+            rejected_collections=(
+                frozenset({"candidates"}) if project == PROJECT and omission == "rejected" else frozenset()
+            ),
+        )
+    operation = Mock(side_effect=lambda _, identifier: results[identifier])
+    label, _, description = chatbot.tools._RETRIEVAL[tool]
+    monkeypatch.setitem(chatbot.tools._RETRIEVAL, tool, (label, operation, description))
+
+    def remember_anchor(result):
+        anchor = next(row for row in result.payload["records"] if row["collection"] == "anchor")
+        anchor_refs[anchor["fact"]["identity"]["business_id"]] = anchor["evidence_ref"]
+
+    def read_second(_, result, __):
+        remember_anchor(result)
+        return retrieve(other_project.business_id, name=tool, call_id="second")
+
+    def finish(declarations, result, _):
+        remember_anchor(result)
+        mode = "normal" if omission is None else "excerpts"
+        assert f"Current mode is {mode}." in declarations[-1].description
+        requirement = next(row for row in result.payload["records"] if row["collection"] == "requirements")
+        return terminal(citation=requirement["evidence_ref"], excerpts=omission is not None)
+
+    chat = harness.chat([retrieve(PROJECT.business_id, name=tool), read_second, finish])
+    output = chat.ask("Recorded skill coverage for PRJ-000001 and PRJ-000002", unexpected_reply)
+    assert output.startswith("Partial answer\n") == (omission is not None)
+    assert output.count("requirements: skill name: SQL") == 2
+    shortlist_lines = [line for line in output.splitlines() if "No active employees qualified" in line]
+    assert len(shortlist_lines) == (2 if omission is None else 1)
+    assert any(f"[{anchor_refs[other_project.business_id]}]" in line for line in shortlist_lines)
+    assert any(f"[{anchor_refs[PROJECT.business_id]}]" in line for line in shortlist_lines) == (omission is None)
+
 @pytest.mark.parametrize("typed", [False, True])
 def test_name_confirmation_resumes_same_call(harness, typed):
     def finish(_, result, __):
@@ -1766,7 +1898,10 @@ def test_clean_metadata_only_delivery_records_attempt_without_creating_reference
     question, = observed_questions
     if other_evidence:
         assert output.startswith("Partial answer\n")
-        assert chatbot._uncovered_work(question, question.delivered) == ()
+        assert "budget prevented" not in output
+        assert "skills" in question.delivered and (SKILLS, ADA) in question.reads
+        missing, = chatbot._uncovered_work(question, question.delivered)
+        assert missing.tool == SKILLS and chatbot._work_subject(question, missing) == ADA
         assert all("skills" not in origins for origins in question.origins.values())
         assert len(question.origins) == 1
     else:
@@ -3489,7 +3624,8 @@ def test_reused_name_with_clipped_anchor_displays_the_verified_id(harness):
     harness.operations[SKILLS].side_effect = None
     harness.operations[SKILLS].return_value = rm.EmployeeSkillsResult(rm.LookupStatus.FOUND, summary)
 
-    def finish(_, result, __):
+    def finish(declarations, result, _):
+        assert "Current mode is normal." in declarations[-1].description
         original = harness.exchanges[0].steps[1][1].payload["records"][0]
         assert original["text_clipped"]
         assert result.payload == {
@@ -3504,7 +3640,11 @@ def test_reused_name_with_clipped_anchor_displays_the_verified_id(harness):
         retrieve(ADA.business_id), retrieve("Ada Ng", kind="full_name", call_id="name"), finish,
     ])
     output = chat.ask("Skills for EMP-000001 and Ada Ng?", harness.reply("1"))
-    assert output.startswith("Partial answer\nEmployee (EMP-000001)\n")
+    anchor = harness.exchanges[0].steps[1][1].payload["records"][0]
+    assert output == (
+        "Employee (EMP-000001)\n"
+        f"- No skills recorded. [{anchor['evidence_ref']}]"
+    )
 
 
 def test_reused_name_reports_metadata_only_topic_as_unavailable(zero_row_projection, harness, observed_questions):
@@ -3525,7 +3665,9 @@ def test_reused_name_reports_metadata_only_topic_as_unavailable(zero_row_project
     assert f"No assignments recorded. [{project}]" in output
     assert "Employee (EMP-000002)\n- No citable evidence for skills." in output
     question, = observed_questions
-    assert chatbot._uncovered_work(question, question.delivered) == ()
+    assert "skills" in question.delivered and (SKILLS, GRACE) in question.reads
+    missing, = chatbot._uncovered_work(question, question.delivered)
+    assert missing.tool == SKILLS and chatbot._work_subject(question, missing) == GRACE
 
 
 @pytest.mark.parametrize("selection", [0, 1])

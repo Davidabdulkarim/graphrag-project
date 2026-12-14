@@ -6,6 +6,7 @@ import gzip
 from importlib import import_module
 from importlib.util import find_spec
 import json
+import logging
 import subprocess
 import sys
 from threading import Event
@@ -313,6 +314,80 @@ assert logging_state() == before
         capture_output=True, text=True, timeout=15, check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("log_threads", [True, False])
+def test_openai_sdk_debug_logs_hide_question_and_graph_evidence(adapter, caplog, monkeypatch, log_threads):
+    httpx, create = adapter
+    monkeypatch.setattr(logging, "logThreads", log_threads)
+    logger = logging.getLogger("openai._base_client")
+    question = "synthetic-private-question-marker"
+    graph_fact = "synthetic-private-graph-marker"
+    replies = iter((
+        _openai_reply(_openai_call()),
+        _openai_reply(_openai_call(SUBMIT.name, "last", '{"status":"answered"}')),
+    ))
+    requests = []
+
+    def handler(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json=next(replies))
+
+    with caplog.at_level(logging.DEBUG, logger=logger.name), create("openai", handler) as provider:
+        logger.debug("embedding-application-log-before")
+        exchange = provider.open_exchange("Policy", question)
+        first = exchange.step((RETRIEVE, SUBMIT)).call
+        final = exchange.step(
+            (SUBMIT,), ToolResult(first.id, first.name, {"facts": [graph_fact]}),
+        )
+        logger.debug("embedding-application-log-after")
+
+    assert final.call.arguments == {"status": "answered"}
+    assert len(requests) == 2
+    assert question in json.dumps(requests[0]["input"])
+    assert graph_fact in json.dumps(requests[1]["input"])
+    assert question not in caplog.text
+    assert graph_fact not in caplog.text
+    records = [record for record in caplog.records if record.name == logger.name]
+    assert [record.getMessage() for record in records] == [
+        "embedding-application-log-before",
+        "embedding-application-log-after",
+    ]
+    assert all((record.thread is not None) == log_threads for record in records)
+
+
+def test_sdk_log_filter_is_thread_local_and_restored_after_overlapping_scopes(caplog, monkeypatch):
+    monkeypatch.setattr(logging, "logThreads", False)
+    logger = logging.getLogger("openai._base_client")
+    original_filters = tuple(logger.filters)
+
+    def log_on_other_thread(active_filters):
+        with _transport.quiet_sdk_logs():
+            assert tuple(logger.filters) == active_filters
+            logger.debug("worker-provider-log")
+        logger.debug("worker-application-log")
+
+    with caplog.at_level(logging.DEBUG, logger=logger.name), ThreadPoolExecutor(max_workers=1) as pool:
+        with _transport.quiet_sdk_logs():
+            active_filters = tuple(logger.filters)
+            assert len(active_filters) == len(original_filters) + 1
+            pool.submit(log_on_other_thread, active_filters).result(timeout=5)
+            assert tuple(logger.filters) == active_filters
+
+            with pytest.raises(RuntimeError, match="nested failure"):
+                with _transport.quiet_sdk_logs():
+                    logger.debug("nested-provider-log")
+                    raise RuntimeError("nested failure")
+
+            logger.debug("outer-provider-log")
+
+        logger.debug("main-application-log")
+
+    assert tuple(logger.filters) == original_filters
+    assert [record.getMessage() for record in caplog.records if record.name == logger.name] == [
+        "worker-application-log",
+        "main-application-log",
+    ]
 
 
 @pytest.mark.parametrize("provider", ["gemini", "openai"])
