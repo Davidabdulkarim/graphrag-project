@@ -3783,6 +3783,219 @@ def test_reused_name_publishes_annotation_correction_after_ack(harness, monkeypa
     assert bool(question.replacements) == (ack == "valid")
 
 
+@pytest.mark.parametrize("variation", [
+    "normal", "empty", "truncated", "rejected", "context", "summary", "name_first", "confirmed",
+])
+def test_alias_expands_delivered_project_topics(harness, observed_questions, variation):
+    requirement = rm.SkillRequirement(
+        "S-1", "Required skill", "advanced",
+        rm.EdgeEvidence(PROJECT, "REQUIRES_SKILL", rm.EntityIdentity("Skill", "S-1")),
+    )
+    technology = rm.ProjectTechnology(
+        "T-1", "Recorded technology", "Languages",
+        rm.EdgeEvidence(PROJECT, "USES_TECHNOLOGY", rm.EntityIdentity("Technology", "T-1")),
+    )
+    harness.operations[CONTEXT].side_effect = None
+    harness.operations[CONTEXT].return_value = rm.ProjectContextResult(
+        rm.LookupStatus.FOUND, candidate(PROJECT).summary, requirements=(requirement,),
+        technologies=() if variation in ("empty", "rejected") else (technology,),
+        technologies_truncated=variation == "truncated",
+        rejected_collections=frozenset({"technologies"}) if variation == "rejected" else frozenset(),
+        details=rm.ProjectDetails("Project details", None, None, None), owner=complete_staffing(PROJECT, ADA).owner,
+    )
+    resolved = rm.EntityResolutionResult(FOUND, (candidate(PROJECT),))
+    harness.resolve.side_effect = (
+        [resolved, rm.EntityResolutionResult(rm.EntityResolutionStatus.INDETERMINATE), resolved]
+        if variation == "confirmed" else [resolved, resolved]
+    )
+    exact = retrieve(PROJECT.business_id, name=CONTEXT)
+    alias = retrieve("Platform", name=CONTEXT, kind="full_name", call_id="alias")
+    broad = variation in ("context", "summary")
+    partial = variation in ("truncated", "rejected")
+
+    def second(_, result, __):
+        topics = {row["collection"] for row in result.payload["records"]}
+        if variation == "name_first":
+            assert topics == {"anchor", "requirements", "technologies"}
+            return exact
+        assert topics == {"anchor", "requirements"}
+        return alias
+
+    def finish(declarations, result, _):
+        assert f"Current mode is {'excerpts' if partial else 'normal'}." in declarations[-1].description
+        if variation == "name_first":
+            assert result.payload["status"] == "duplicate_retrieval"
+            original = harness.exchanges[0].steps[1][1]
+            return terminal(citation=original.payload["records"][1]["evidence_ref"])
+        question, = observed_questions
+        assert not question.confirmed_names
+        rows = result.payload["records"]
+        assert all(not question.ledger.has_citation(row["evidence_ref"]) for row in rows)
+        assert "requirements" not in result.payload["source_truncated"]
+        assert ("clients" in result.payload["source_truncated"]) == broad
+        assert all(row["collection"] in {"anchor", "technologies"} for row in rows) or broad
+        return terminal(result=result, excerpts=partial)
+
+    topic = {"context": "context for", "summary": "summarize"}.get(variation, "technologies for")
+    chat = harness.chat([alias if variation == "name_first" else exact, second, finish])
+    reply = harness.reply(PROJECT.business_id) if variation == "confirmed" else unexpected_reply
+    output = chat.ask(f'Skill requirements for PRJ-000001 and {topic} project "Platform"', reply)
+    assert output.startswith("Partial answer") == partial
+    assert output.count("Required skill") == 1
+    assert output.count("Recorded technology") == int(variation not in ("empty", "rejected"))
+    assert ("No technologies recorded" in output) == (variation == "empty")
+    assert ("Project details" in output) == broad
+    assert "Evidence for requirements is incomplete" not in output
+    harness.operations[CONTEXT].assert_called_once_with(harness, PROJECT.business_id)
+
+
+@pytest.mark.parametrize("alias_route", ["second_name", "other_tool"])
+def test_alias_supplement_remains_available_across_multiple_calls(harness, monkeypatch, alias_route):
+    monkeypatch.setattr(chatbot, "MAX_QUESTION_REQUESTS", 5)
+    harness.resolve.side_effect = None
+    harness.resolve.return_value = rm.EntityResolutionResult(FOUND, (candidate(PROJECT),))
+    staffing = complete_staffing(PROJECT, ADA)
+    harness.operations[STAFFING].side_effect = None
+    harness.operations[STAFFING].return_value = staffing
+    harness.operations[CONTEXT].side_effect = None
+    harness.operations[CONTEXT].return_value = rm.ProjectContextResult(
+        rm.LookupStatus.FOUND, candidate(PROJECT).summary, owner=staffing.owner,
+        details=rm.ProjectDetails("Description", None, None, None),
+    )
+    script = [retrieve(PROJECT.business_id, name=CONTEXT)]
+    text = 'Skill requirements for PRJ-000001 and technologies for project "Platform"'
+    if alias_route == "other_tool":
+        text += ' and staffing for PRJ-000001 and project "Platform"'
+        script.extend([
+            retrieve(PROJECT.business_id, name=STAFFING, call_id="staff"),
+            retrieve("Platform", name=STAFFING, kind="full_name", call_id="staff_alias"),
+        ])
+    script.append(retrieve("Platform", name=CONTEXT, kind="full_name", call_id="tech"))
+    if alias_route == "second_name":
+        text += ' and context for project "Other name"'
+        script.append(retrieve("Other name", name=CONTEXT, kind="full_name", call_id="context"))
+
+    def finish(declarations, result, _):
+        assert "Current mode is normal" in declarations[-1].description
+        assert "requirements" not in result.payload["source_truncated"]
+        return terminal(result=result)
+
+    chat = harness.chat([*script, finish])
+    output = chat.ask(text, unexpected_reply)
+    assert_complete_evidence(output)
+    assert output.count("No requirements recorded") == output.count("No technologies recorded") == 1
+    assert ("Description" in output) == (alias_route == "second_name")
+    harness.operations[CONTEXT].assert_called_once()
+
+
+@pytest.mark.parametrize("tool,topic,result", [
+    (SKILLS, "Skills", rm.EmployeeSkillsResult(rm.LookupStatus.FOUND, candidate(ADA).summary)),
+    (PROJECTS, "Projects", rm.EmployeeProjectsResult(rm.LookupStatus.FOUND, candidate(ADA).summary)),
+    ("get_employee_technologies", "Technologies", rm.EmployeeTechnologiesResult(
+        rm.LookupStatus.FOUND, candidate(ADA).summary,
+    )),
+    ("get_direct_reports", "Reports", rm.DirectReportsResult(rm.LookupStatus.FOUND, candidate(ADA).summary)),
+    ("get_management_chain", "Management chain", rm.ManagementChainResult(
+        rm.LookupStatus.FOUND, replace(candidate(ADA).summary, job_title="CEO"),
+        termination=rm.ChainTermination.REACHED_CEO,
+    )),
+    ("get_employee_organization", "Organization", rm.EmployeeOrganizationResult(
+        rm.LookupStatus.FOUND, candidate(ADA).summary,
+        rm.EmployeeDepartment(rm.DepartmentSummary("DEP-1", "Engineering"),
+                              rm.EdgeEvidence(ADA, "WORKS_IN", rm.EntityIdentity("Department", "DEP-1"))),
+        rm.EmployeeBaseOffice(rm.OfficeSummary("OFF-1", "HQ", "Stockholm", "Sweden"),
+                              rm.EdgeEvidence(ADA, "BASED_AT", rm.EntityIdentity("Office", "OFF-1"))),
+    )),
+    (STAFFING, "Staffing", complete_staffing(PROJECT, ADA)),
+    (CONTEXT, "Context", rm.ProjectContextResult(
+        rm.LookupStatus.FOUND, candidate(PROJECT).summary, details=rm.ProjectDetails("Description", None, None, None),
+        owner=complete_staffing(PROJECT, ADA).owner,
+    )),
+    ("get_project_dependencies", "Dependencies", rm.ProjectDependenciesResult(
+        rm.LookupStatus.FOUND, candidate(PROJECT).summary,
+    )),
+    ("get_recorded_skill_coverage", "Recorded skill coverage", rm.RecordedSkillCoverageResult(
+        rm.LookupStatus.FOUND, candidate(PROJECT).summary, rm.CoverageAssessment.ASSESSED,
+        (rm.SkillRequirement("S-1", "SQL", "advanced",
+                             rm.EdgeEvidence(PROJECT, "REQUIRES_SKILL", rm.EntityIdentity("Skill", "S-1"))),),
+    )),
+    ("get_department_organization", "Organization", rm.DepartmentOrganizationResult(
+        rm.LookupStatus.FOUND, rm.DepartmentSummary("DEP-000001", "Operations"),
+        leader=rm.DepartmentLeader(candidate(ADA).summary,
+                                   rm.EdgeEvidence(ADA, "LEADS", rm.EntityIdentity("Department", "DEP-000001"))),
+    )),
+])
+def test_complete_read_covers_summary_duplicate(harness, monkeypatch, tool, topic, result):
+    label, _, description = chatbot.tools._RETRIEVAL[tool]
+    operation = Mock(return_value=result)
+    monkeypatch.setitem(chatbot.tools._RETRIEVAL, tool, (label, operation, description))
+    if label == "Department":
+        identifier = "DEP-000001"
+        alias = identifier
+        again = retrieve(identifier, name=tool, call_id="again")
+    else:
+        identity = ADA if label == "Employee" else PROJECT
+        identifier = identity.business_id
+        name = candidate(identity).display_name
+        harness.resolve.side_effect = None
+        harness.resolve.return_value = rm.EntityResolutionResult(FOUND, (candidate(identity),))
+        alias = f'{label.lower()} "{name}"'
+        again = retrieve(name, name=tool, kind="full_name", call_id="again")
+
+    def finish(declarations, result, _):
+        assert result.payload["status"] == "duplicate_retrieval"
+        assert "Current mode is normal" in declarations[-1].description
+        return terminal(result=harness.exchanges[0].steps[1][1])
+
+    chat = harness.chat([retrieve(identifier, name=tool), again, finish])
+    output = chat.ask(f"{topic} for {identifier} and summarize {alias}", unexpected_reply)
+    assert_complete_evidence(output)
+    operation.assert_called_once_with(harness, identifier)
+
+
+@pytest.mark.parametrize("ack", ["valid", "failed", "budget", "metadata_only"])
+def test_staffing_alias_supplement_commits_only_after_delivery(harness, monkeypatch, observed_questions, ack):
+    harness.operations[STAFFING].side_effect = None
+    harness.operations[STAFFING].return_value = complete_staffing(PROJECT, ADA)
+    harness.resolve.side_effect = None
+    harness.resolve.return_value = rm.EntityResolutionResult(FOUND, (candidate(PROJECT),))
+
+    def expand(_, result, __):
+        assert [row["collection"] for row in result.payload["records"]] == ["anchor", "assignments"]
+        if ack in ("budget", "metadata_only"):
+            used = len(qa_evidence._encode(result.payload))
+            monkeypatch.setattr(qa_evidence, "MAX_QUESTION_BYTES", used + (60 if ack == "budget" else 260))
+        return retrieve("Platform", name=STAFFING, kind="full_name", call_id="alias")
+
+    def finish(_, result, __):
+        question, = observed_questions
+        assert not question.confirmed_names and not question.completed["read"].supplements
+        if ack == "budget":
+            assert result.payload["status"] == "evidence_budget_exhausted"
+            return terminal(result=harness.exchanges[0].steps[1][1], excerpts=True)
+        if ack == "metadata_only":
+            assert not result.payload["records"]
+            return terminal(result=harness.exchanges[0].steps[1][1], excerpts=True)
+        assert [row["collection"] for row in result.payload["records"]] == ["anchor", "owner", "manager"]
+        if ack == "failed":
+            raise ProviderError("timeout")
+        return terminal(result=result)
+
+    chat = harness.chat([retrieve(PROJECT.business_id, name=STAFFING), expand, finish])
+    text = 'Who works on PRJ-000001 and staffing for project "Platform"'
+    if ack == "failed":
+        with pytest.raises(chatbot.ChatError, match="timed out"):
+            chat.ask(text, unexpected_reply)
+    else:
+        output = chat.ask(text, unexpected_reply)
+        assert output.startswith("Partial answer") == (ack in ("budget", "metadata_only"))
+        assert output.count("WORKS_ON") == 1
+        assert ("MANAGES" in output and "OWNS" in output) == (ack == "valid")
+    question, = observed_questions
+    assert bool(question.confirmed_names) == bool(question.completed["read"].supplements) == (ack == "valid")
+    harness.operations[STAFFING].assert_called_once()
+
+
 def test_direct_name_duplicate_does_not_bind_before_ack(harness, observed_questions):
     def late(_, result, __):
         question, = observed_questions

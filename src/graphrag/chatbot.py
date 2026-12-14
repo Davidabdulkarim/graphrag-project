@@ -18,8 +18,8 @@ from graphrag.llm.contracts import (
     MAX_TIMEOUT_SECONDS, SUBMIT_ANSWER, Provider, ProviderError, ToolCall, validate_tool_arguments,
 )
 from graphrag.qa_evidence import (
-    EvidenceLedger, EvidenceLimit, EvidenceProjectionError, EvidenceView, RetrievalResult, StagedEvidence, display_text,
-    prepare_evidence,
+    EvidenceLedger, EvidenceLimit, EvidenceProjectionError, EvidenceView, PreparedEvidence, RetrievalResult,
+    StagedEvidence, display_text, prepare_evidence,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -156,6 +156,7 @@ class _WorkLimit(Exception):
         self.incomplete = incomplete
         self.resource = None if duplicate else resource
         self.reused_name: _ReusedName | None = None
+        self.delivered_read_id: str | None = None
         self.binding: _Question | None = None
 
 
@@ -269,6 +270,34 @@ class _CompletedRead:
     members_known: bool = True
     scope: _Target | None = None
     covered_collections: frozenset[str] = frozenset()
+    prepared: PreparedEvidence | None = field(default=None, repr=False)
+    remaining_collections: frozenset[str] = frozenset()
+    supplements: tuple[tuple[str, frozenset[str]], ...] = ()
+
+    def unprojected(self, selection: frozenset[str] | None) -> frozenset[str]:
+        return self.remaining_collections if selection is None else self.remaining_collections & selection
+
+    def with_delivery(self, staged: StagedEvidence, prepared: PreparedEvidence) -> "_CompletedRead":
+        """Track the projection separately from which topics have complete evidence."""
+        payload = staged.result.payload
+        view = staged.evidence_view(anchor=self.anchor)
+        projected = frozenset(payload["application_truncated"])
+        if self.prepared is None:
+            remaining = frozenset(prepared.payload["application_truncated"]) - projected
+            supplements = ()
+        else:
+            extra = self.remaining_collections & projected
+            remaining = self.remaining_collections - extra
+            supplements = (*self.supplements, (staged.call_id, extra))
+        complete = (
+            self.complete and not staged.topic_omissions
+            and payload["source_truncated"].keys() <= view.covered_collections
+        )
+        return replace(
+            self, prepared=prepared if remaining else None, remaining_collections=remaining,
+            supplements=supplements, complete=complete,
+            covered_collections=self.covered_collections | view.covered_collections,
+        )
 
 
 @dataclass(frozen=True)
@@ -304,6 +333,7 @@ class _Question:
     list_requested: bool = False
 
     def commit_binding(self, proposed: "_Question") -> None:
+        self.completed = proposed.completed
         self.cache = proposed.cache
         self.confirmed_names = proposed.confirmed_names
         self.required = proposed.required
@@ -814,7 +844,9 @@ def _check_requested_read(question: _Question, tool: str, target: _Target, scope
 
 
 def _read_covers(read: _CompletedRead, collections: frozenset[str] | None) -> bool:
-    return read.complete if collections is None else collections <= read.covered_collections
+    if collections is None:
+        return read.complete and not read.remaining_collections
+    return collections <= read.covered_collections
 
 
 def _uncovered_work(question: _Question, available: set[str]) -> tuple[_Work, ...]:
@@ -849,6 +881,22 @@ def _delivery_collections(question: _Question, read: _CompletedRead) -> frozense
     return selection
 
 
+def _stage_supplement(
+    binding: _Question, call: ToolCall, read_id: str, *, corrected: bool,
+) -> StagedEvidence | EvidenceLimit | None:
+    read = binding.completed[read_id]
+    if read.prepared is None:
+        return None
+    extra = read.unprojected(_delivery_collections(binding, read))
+    if not extra:
+        return None
+    staged = binding.ledger.stage_result(call, read.prepared, collections=extra, target_corrected=corrected)
+    if not isinstance(staged, EvidenceLimit):
+        # Publish the expanded scope only after the provider acknowledges this delivery.
+        binding.completed = {**binding.completed, read_id: read.with_delivery(staged, read.prepared)}
+    return staged
+
+
 def _requested_reads(question: _Question, available: set[str]) -> dict[str, frozenset[str] | None]:
     requested_reads: dict[str, frozenset[str] | None] = {}
     for work, matches, _ in _match_work(question, available):
@@ -865,9 +913,21 @@ def _requested_evidence(
         if read_id not in requested_reads:
             continue
         collections = requested_reads[read_id]
-        evidence = question.ledger.delivered_evidence(read_id, anchor=read.anchor, collections=collections)
-        if evidence is not None:
-            yield read_id, collections, evidence
+        # Each topic belongs to one delivery of the logical read. Keep its own
+        # anchor for confirmed absences, omissions and citation provenance.
+        parts = []
+        for call_id, topics in read.supplements:
+            selected = topics if collections is None else topics & collections
+            if selected:
+                parts.append((call_id, selected))
+                if collections is not None:
+                    collections = collections - selected
+        if collections is None or collections:
+            parts.insert(0, (read_id, collections))
+        for call_id, selected in parts:
+            evidence = question.ledger.delivered_evidence(call_id, anchor=read.anchor, collections=selected)
+            if evidence is not None:
+                yield read_id, selected, evidence
 
 
 def _answer_requirements(question: _Question) -> dict[_AnswerRequirement, set[str]]:
@@ -1079,9 +1139,15 @@ def _resolution_cost(question: _Question, work: _Work, explicit: tuple[_Target, 
             )
             if pending is not None:
                 costs.append(_fresh_cost(pending.target))
-            elif isinstance(subject, rm.EntityIdentity) and (operation, subject) in question.reads:
                 continue
-            elif requires_choice and label != "Department":
+            if isinstance(subject, rm.EntityIdentity) and (operation, subject) in question.reads:
+                # Another operation can bind a name after this read was projected.
+                if not any(
+                    read.tool == operation and read.anchor == subject and read.unprojected(_citation_collections(work))
+                    for read in (question.completed[key] for key in question.delivered)
+                ):
+                    continue
+            if requires_choice and label != "Department":
                 costs.append(1)
             elif isinstance(target, str):
                 costs.append(1 if candidate in question.cache else 2)
@@ -1481,6 +1547,7 @@ class Chat:
                 self._time_left(question)
                 assert binding is not None and delivered_read_id is not None
                 limit.binding = binding
+                limit.delivered_read_id = delivered_read_id
                 name = decision.confirmed_name or (target if target.kind == "full_name" else None)
                 if name is not None and (
                     decision.reuse_confirmed_name or isinstance(_subject(question, name), _Target)
@@ -2031,7 +2098,27 @@ class Chat:
                 reuse = limit.reused_name
                 staged_binding = limit.binding
                 staged = None
-                if reuse is not None:
+                if staged_binding is not None and limit.delivered_read_id is not None:
+                    staged = _stage_supplement(
+                        staged_binding, call, limit.delivered_read_id,
+                        corrected=staged_binding.replacements != question.replacements,
+                    )
+                    if isinstance(staged, EvidenceLimit):
+                        staged_binding = None
+                        staged = staged.status_result
+                        if staged is None:
+                            raise ChatError(_LIMIT) from None
+                        question.omissions = final_only = True
+                        stop_reason = "evidence"
+                        continue
+                    if staged is not None:
+                        if not staged.result.payload["records"]:
+                            # Metadata alone cannot establish the alias or a new source of evidence.
+                            staged_binding = None
+                            question.omissions = final_only = True
+                            continue
+                        staged_read = limit.delivered_read_id
+                if reuse is not None and staged is None:
                     anchor = question.completed[reuse.read_id].anchor
                     evidence = question.ledger.delivered_evidence(reuse.read_id, anchor=anchor)
                     if evidence is not None and evidence.citations:
@@ -2097,14 +2184,7 @@ class Chat:
             else:
                 staged_read = call.id
                 payload = staged.result.payload
-                view = staged.evidence_view(anchor=result.read.anchor)
-                read = question.completed[call.id]
-                # Only open-ended summaries use read-level completeness. Explicit
-                # topics are checked against covered_collections by _read_covers.
-                complete = (
-                    selection is None and not staged.topic_omissions
-                    and payload["source_truncated"].keys() <= view.covered_collections
-                )
+                read = result.read.with_delivery(staged, prepared)
                 collection = _GROUP_COLLECTIONS.get(read.tool)
                 members = frozenset(
                     rm.EntityIdentity("Employee", row["fact"]["edge"]["source"]["business_id"])
@@ -2115,7 +2195,6 @@ class Chat:
                     for issue in payload["issues"]
                 )
                 question.completed[call.id] = replace(
-                    read, complete=complete, members=members, members_known=not missing_assignments,
-                    covered_collections=view.covered_collections,
+                    read, members=members, members_known=not missing_assignments,
                 )
             final_only |= len(question.reads) >= MAX_RETRIEVALS or not question.ledger.remaining_bytes
