@@ -81,12 +81,20 @@ _TOPIC_COLLECTIONS = {
     ("Project", "technologies"): frozenset({"technologies"}),
     ("Department", "projects"): frozenset({"projects"}),
 }
-_SINGLE_COLLECTION_TOOLS = {
+# Explicit topics require these facts even when a read omits an entire collection.
+# The profile is itself an answer fact only for tools that include "anchor".
+_ANSWER_COLLECTIONS = {
     _EMPLOYEE_SKILLS: frozenset({"skills"}),
     "get_employee_projects": frozenset({"assignments"}),
     "get_employee_technologies": frozenset({"technologies"}),
     "get_direct_reports": frozenset({"reports"}),
     "get_management_chain": frozenset({"hops"}),
+    "get_employee_organization": frozenset({"department", "office"}),
+    _PROJECT_STAFFING: frozenset({"anchor", "owner", "manager", "assignments"}),
+    "get_project_dependencies": frozenset({"prerequisites", "dependents"}),
+    "get_project_context": frozenset({"anchor", "details", "owner", "clients", "technologies", "requirements"}),
+    "get_department_organization": frozenset({"anchor", "leader", "members", "offices", "projects"}),
+    "get_recorded_skill_coverage": frozenset({"requirements", "candidates"}),
 }
 _GROUP_COLLECTIONS = {_PROJECT_STAFFING: "assignments", "get_direct_reports": "reports"}
 _STOP_NOTICES = {
@@ -261,7 +269,6 @@ class _CompletedRead:
     members_known: bool = True
     scope: _Target | None = None
     covered_collections: frozenset[str] = frozenset()
-    answer_collections: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -822,8 +829,9 @@ def _uncovered_work(question: _Question, available: set[str]) -> tuple[_Work, ..
 
 
 def _citation_collections(work: _Work) -> frozenset[str] | None:
-    # A profile from a single-topic tool identifies the subject but does not establish that topic.
-    return work.collections if work.collections is not None else _SINGLE_COLLECTION_TOOLS.get(work.tool)
+    if work.collections is not None or work.tool is None:
+        return work.collections
+    return _ANSWER_COLLECTIONS[work.tool]
 
 
 def _delivery_collections(question: _Question, read: _CompletedRead) -> frozenset[str] | None:
@@ -862,15 +870,9 @@ def _answer_requirements(question: _Question) -> dict[_AnswerRequirement, set[st
     for work, matches, _ in _match_work(question, question.delivered):
         collections = _citation_collections(work)
         subject = _work_subject(question, work)
-        for read_id in matches or (None,):
-            topics = collections
-            if topics is None and read_id is not None:
-                topics = question.completed[read_id].answer_collections
-            for collection in sorted(topics) if topics else (None,):
-                requirement = _AnswerRequirement(subject, work.tool, collection, work.comparison_operand)
-                reads = requirements.setdefault(requirement, set())
-                if read_id is not None:
-                    reads.add(read_id)
+        for collection in sorted(collections) if collections is not None else (None,):
+            requirement = _AnswerRequirement(subject, work.tool, collection, work.comparison_operand)
+            requirements.setdefault(requirement, set()).update(matches)
     return requirements
 
 
@@ -954,12 +956,14 @@ def _render_delivered_answer(
                     items.add(key)
                     line = _empty_excerpt(collection, evidence.anchor_ref, subject=subject if flat else None)
                     if line:
+                        line += question.ledger.collection_caveats(evidence.anchor_ref, collection)
                         lines.setdefault(key, line)
             for collection in evidence.missing_collections:
-                topic = collection.replace("_", " ")
+                topic = "profile" if collection == "anchor" else collection.replace("_", " ")
                 notice = f"No citable evidence for {topic}."
                 if evidence.anchor_ref is not None:
                     notice = f"Evidence for {topic} is incomplete. [{evidence.anchor_ref}]"
+                    notice += question.ledger.collection_caveats(evidence.anchor_ref, collection)
                 notices.setdefault(subject, {}).setdefault(collection, notice)
             if read_id in reused_reads and evidence.display_name is not None:
                 headings[subject] = evidence.display_name
@@ -2064,17 +2068,13 @@ class Chat:
                 staged_read = call.id
                 payload = staged.result.payload
                 view = staged.evidence_view(anchor=result.read.anchor)
-                # The layout provides a source flag for every list, including empty lists.
-                # Singleton facts only participate when actually delivered.
-                list_collections = frozenset(payload["source_truncated"])
-                answer_collections = frozenset()
-                complete = selection is None and not staged.topic_omissions
-                if selection is None and len(list_collections) > 1:
-                    answer_collections = list_collections.union(
-                        row["collection"] for row in payload["records"] if row["collection"] != "anchor"
-                    )
-                    complete = complete and list_collections <= view.covered_collections
                 read = question.completed[call.id]
+                # Only open-ended summaries use read-level completeness. Explicit
+                # topics are checked against covered_collections by _read_covers.
+                complete = (
+                    selection is None and not staged.topic_omissions
+                    and payload["source_truncated"].keys() <= view.covered_collections
+                )
                 collection = _GROUP_COLLECTIONS.get(read.tool)
                 members = frozenset(
                     rm.EntityIdentity("Employee", row["fact"]["edge"]["source"]["business_id"])
@@ -2086,6 +2086,6 @@ class Chat:
                 )
                 question.completed[call.id] = replace(
                     read, complete=complete, members=members, members_known=not missing_assignments,
-                    covered_collections=view.covered_collections, answer_collections=answer_collections,
+                    covered_collections=view.covered_collections,
                 )
             final_only |= len(question.reads) >= MAX_RETRIEVALS or not question.ledger.remaining_bytes

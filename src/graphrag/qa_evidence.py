@@ -390,7 +390,7 @@ class StagedEvidence:
             for key, omitted in payload.get(field, {}).items() if omitted
         )
         collections.update(row["collection"] for row in payload.get("records", ()) if row["text_clipped"])
-        if payload.get("termination") == rm.ChainTermination.MISSING_MANAGER:
+        if payload.get("termination") not in (None, rm.ChainTermination.REACHED_CEO):
             collections.add("hops")
         assessment = payload.get("assessment")
         if assessment in (rm.CoverageAssessment.INDETERMINATE, rm.CoverageAssessment.REQUIREMENT_LIMIT):
@@ -618,6 +618,11 @@ class EvidenceLedger:
     ) -> tuple[str, ...]:
         return tuple(line for _, line in self.cited_excerpts(references, collections=collections))
 
+    def collection_caveats(self, anchor_ref: str, collection: str) -> str:
+        """Retain scoped diagnostics when a collection has no row of its own."""
+        _, metadata, rejected = self._citations[anchor_ref]
+        return _caveat_text(metadata, collections=frozenset({collection}), rejected=rejected)
+
     def cited_excerpts(
         self, references: tuple[str, ...], *, collections: frozenset[str] | None = None,
     ) -> tuple[tuple[str, str], ...]:
@@ -651,6 +656,13 @@ def _describe_fact(fields: _JSON) -> str:
 def _excerpt(
     row: _JSON, metadata: _JSON, *, collections: frozenset[str] | None, rejected: frozenset[str],
 ) -> str:
+    caveats = _caveat_text(metadata, collections=collections, rejected=rejected, clipped=row["text_clipped"])
+    return f"[{row['evidence_ref']}] {row['collection'].replace('_', ' ')}: {_describe_fact(row['fact'])}{caveats}"
+
+
+def _caveat_text(
+    metadata: _JSON, *, collections: frozenset[str] | None, rejected: frozenset[str], clipped: bool = False,
+) -> str:
     caveats = []
     for field, topics in (("termination", {"hops"}), ("assessment", {"requirements", "candidates"})):
         if metadata.get(field) is not None and (collections is None or topics & collections):
@@ -661,7 +673,7 @@ def _excerpt(
         )
         if truncated:
             caveats.append(f"{label} omissions: {truncated}")
-    if row["text_clipped"]:
+    if clipped:
         caveats.append("text clipped")
     if collections is not None and (relevant_rejections := collections & rejected):
         caveats.append(f"source rejected records: {', '.join(sorted(relevant_rejections))}")
@@ -674,5 +686,4 @@ def _excerpt(
     )
     if issues:
         caveats.append(f"retrieval issues: {issues}")
-    caveat_text = f" ({'; '.join(caveats)})" if caveats else ""
-    return f"[{row['evidence_ref']}] {row['collection'].replace('_', ' ')}: {_describe_fact(row['fact'])}{caveat_text}"
+    return f" ({'; '.join(caveats)})" if caveats else ""

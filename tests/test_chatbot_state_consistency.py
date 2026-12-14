@@ -8,6 +8,7 @@ from test_chatbot import (
     SKILLS,
     assert_complete_evidence,
     candidate,
+    complete_staffing,
     retrieve,
     terminal,
     unexpected_reply,
@@ -337,25 +338,7 @@ def test_overlapping_project_members(
             "Project", identifier
         )
 
-        return rm.ProjectStaffingResult(
-            rm.LookupStatus.FOUND,
-            candidate(project).summary,
-            assignments=tuple(
-                rm.ProjectAssignment(
-                    candidate(employee).summary,
-                    "Engineer",
-                    50,
-                    None,
-                    None,
-                    rm.EdgeEvidence(
-                        employee,
-                        "WORKS_ON",
-                        project,
-                    ),
-                )
-                for employee in memberships[project]
-            ),
-        )
+        return complete_staffing(project, *memberships[project])
 
     harness.operations[
         STAFFING

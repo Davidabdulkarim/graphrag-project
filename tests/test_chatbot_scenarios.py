@@ -17,6 +17,7 @@ from test_chatbot import (
     assert_complete_evidence,
     STAFFING,
     candidate,
+    complete_staffing,
     retrieve,
     terminal,
     unexpected_reply,
@@ -112,29 +113,9 @@ def test_shared_employee_skills_are_retrieved_once(
         else (PROJECT, PROJECT_TWO)
     )
 
-    def staffing_result(project):
-        return rm.ProjectStaffingResult(
-            rm.LookupStatus.FOUND,
-            candidate(project).summary,
-            assignments=(
-                rm.ProjectAssignment(
-                    candidate(ADA).summary,
-                    "Engineer",
-                    50,
-                    None,
-                    None,
-                    rm.EdgeEvidence(
-                        ADA,
-                        "WORKS_ON",
-                        project,
-                    ),
-                ),
-            ),
-        )
-
     harness.operations[STAFFING].side_effect = [
-        staffing_result(first),
-        staffing_result(second),
+        complete_staffing(first, ADA),
+        complete_staffing(second, ADA),
     ]
 
     def member_read(result, call_id):

@@ -527,6 +527,8 @@ def test_aggregate_issues_do_not_supply_missing_attribution():
 @pytest.mark.parametrize(("termination", "rejected", "expected"), [
     (rm.ChainTermination.REACHED_CEO, frozenset(), set()),
     (rm.ChainTermination.MISSING_MANAGER, frozenset(), {"hops"}),
+    (rm.ChainTermination.CYCLE, frozenset(), {"hops"}),
+    (rm.ChainTermination.CEO_HAS_MANAGER, frozenset(), {"hops"}),
     (rm.ChainTermination.DEPTH_LIMIT, frozenset(), {"hops"}),
     (rm.ChainTermination.MALFORMED_MANAGER, frozenset({"hops"}), {"hops"}),
 ])
