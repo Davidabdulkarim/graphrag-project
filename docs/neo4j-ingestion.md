@@ -168,60 +168,48 @@ The isolation flag records your confirmation. The tests cannot establish indepen
 
 ### Run against a disposable Neo4j container
 
-From the repository root in PowerShell, use the Python environment with the test extra installed and a Docker daemon you can access. This example uses a new container with its own storage and requires local port 17687 to be free. Cleanup runs even if pytest fails. A successful container lookup with no exact match means the container is already absent. Lookup and stop failures produce warnings, and environment restoration runs in either case.
+From the repository root, use Python 3.11 or newer and a local Docker Engine 25 or later or Docker Desktop context configured for Linux containers. Use a Docker Compose plugin that supports `build --builder` and `healthcheck.start_interval`. The runner builds with the validated engine's built-in BuildKit builder and limits the context with the integration Dockerfile's ignore file. Each invocation builds a test image and starts a fresh `neo4j:5.26.34-community` container in a separate Compose project. The first run may need to download base images and Python packages. Run both modes for complete live coverage.
 
-```powershell
-$container = "graphrag-test-$([guid]::NewGuid().ToString('N'))"
-$password = [guid]::NewGuid().ToString('N')
-$settings = @{
-    NEO4J_AUTH                      = "neo4j/$password"
-    GRAPHRAG_RUN_NEO4J_INTEGRATION   = "1"
-    GRAPHRAG_TEST_NEO4J_ISOLATED     = "1"
-    GRAPHRAG_TEST_NEO4J_URI          = "bolt://127.0.0.1:17687"
-    GRAPHRAG_TEST_NEO4J_USERNAME     = "neo4j"
-    GRAPHRAG_TEST_NEO4J_PASSWORD     = $password
-    GRAPHRAG_TEST_NEO4J_DATABASE     = "neo4j"
-}
-$previous = @{}
-foreach ($key in $settings.Keys) {
-    $previous[$key] = [Environment]::GetEnvironmentVariable($key, "Process")
-}
-
-try {
-    foreach ($key in $settings.Keys) {
-        [Environment]::SetEnvironmentVariable($key, $settings[$key], "Process")
-    }
-    docker run --rm -d --name $container -p 127.0.0.1:17687:7687 -e NEO4J_AUTH neo4j:5.26.34-community
-    if ($LASTEXITCODE -ne 0) { throw "Could not start the disposable Neo4j container." }
-
-    $ready = $false
-    for ($attempt = 0; $attempt -lt 30; $attempt++) {
-        python -c "import os; from neo4j import GraphDatabase; driver = GraphDatabase.driver(os.environ['GRAPHRAG_TEST_NEO4J_URI'], auth=(os.environ['GRAPHRAG_TEST_NEO4J_USERNAME'], os.environ['GRAPHRAG_TEST_NEO4J_PASSWORD']), connection_timeout=2); driver.verify_connectivity(); driver.close()" 2>$null
-        if ($LASTEXITCODE -eq 0) {
-            $ready = $true
-            break
-        }
-        Start-Sleep -Seconds 2
-    }
-    if (-not $ready) { throw "Neo4j did not become ready." }
-
-    python -m pytest tests/integration
-    if ($LASTEXITCODE -ne 0) { throw "Neo4j integration tests failed." }
-} finally {
-    try {
-        $matchingContainers = docker container ls -a --filter "name=$container" --format '{{.Names}}'
-        if ($LASTEXITCODE -ne 0) {
-            Write-Warning "Could not verify cleanup for $container. Docker container lookup failed."
-        } elseif ($matchingContainers -contains $container) {
-            docker stop -t 60 $container
-            if ($LASTEXITCODE -ne 0) { Write-Warning "Could not stop $container." }
-        }
-    } catch {
-        Write-Warning "Docker cleanup failed for $container. $($_.Exception.Message)"
-    } finally {
-        foreach ($key in $settings.Keys) {
-            [Environment]::SetEnvironmentVariable($key, $previous[$key], "Process")
-        }
-    }
-}
+```text
+python scripts/run_neo4j_integration.py
+python scripts/run_neo4j_integration.py --mode unconstrained
 ```
+
+The first command runs all constrained live integration tests. The second runs the tests that require a constraint-free instance in the retrieval integration module. Ingestion tests initialize constraints, so the unconstrained run selects retrieval only. Add `-k EXPRESSION` to focus a run. Use `--retrieval` for constrained retrieval only or `--profile` to print the existing retrieval profiles.
+
+```text
+python scripts/run_neo4j_integration.py -k replay
+python scripts/run_neo4j_integration.py --retrieval -k entity_resolution
+python scripts/run_neo4j_integration.py --profile -k entity_resolution
+python scripts/run_neo4j_integration.py --mode unconstrained --profile -k entity_resolution
+```
+
+Every integration test needs exactly one of `neo4j_live` or `neo4j_offline`. Add `neo4j_unconstrained` to live tests in `tests/integration/test_graph_retriever_neo4j.py` that require no constraints. The runner checks these markers before filtering, then deselects offline helpers and opposite-mode tests. A successful run verifies that at least one live test was selected, every selected test and its teardown passed without skips, and the disposable project was removed. Runs without a nonblank keyword also require live coverage from every expected module for the target. Register new live modules in `FULL_LIVE_MODULES` in the runner.
+
+The runner refuses remote contexts and requires `DOCKER_HOST` to be unset. Pytest and Neo4j communicate over a private Compose network with no published ports. The runner uses generated credentials and a project-scoped data volume. The development database, its volume, and application environment files are separate. Administrators with Docker access can inspect the disposable container environment during the run.
+
+The runner first pulls the pinned Neo4j image if it is missing, with a five-minute deadline. The daemon keeps this shared image for later runs. The test image build and test-container startup each have their own five-minute deadline. Starting Neo4j from the local image and waiting for its authenticated health check share a separate 90-second deadline. Neo4j is probed every two seconds during startup and every five minutes once healthy, which reduces interference with profiling. Pytest has 20 minutes. The test container uses Docker's `local` logging driver. The runner prints test output, including profiling, after the test container exits. Docker metadata calls have a 10-second timeout, and resource removal commands have 45 seconds. The runner defers Ctrl+C and, on POSIX, SIGTERM sent to the runner during cleanup. Cleanup stops the test container before taking down Neo4j and checks for the project's test-image tag.
+
+After an interrupted image build, database startup, or test-container startup, the runner makes a second cleanup sweep after two seconds. Docker may still finish an interrupted request after both sweeps. The runner prints the Docker context, project name, and test image tag for manual recovery.
+
+1. Replace `CONTEXT`, `PROJECT`, and `IMAGE_TAG` with the exact values printed by the runner. List the project's resources, including stopped containers.
+
+   ```text
+   docker --context "CONTEXT" container ls --all --filter "label=com.docker.compose.project=PROJECT"
+   docker --context "CONTEXT" network ls --filter "label=com.docker.compose.project=PROJECT"
+   docker --context "CONTEXT" volume ls --filter "label=com.docker.compose.project=PROJECT"
+   docker --context "CONTEXT" image ls --filter "reference=IMAGE_TAG"
+   ```
+
+2. Remove the test container named `PROJECT-tests` first, then any remaining containers listed for the project. Remove the listed networks and volumes after the containers are gone. Replace each placeholder below with a matching ID or name from step 1 and run each command only for resources found there. Remove the test image by its exact printed tag.
+
+   ```text
+   docker --context "CONTEXT" container rm --force --volumes "CONTAINER_ID"
+   docker --context "CONTEXT" network rm "NETWORK_ID"
+   docker --context "CONTEXT" volume rm "VOLUME_NAME"
+   docker --context "CONTEXT" image rm "IMAGE_TAG"
+   ```
+
+3. Repeat the inventory after the interrupted Docker request has had time to finish, even if the first inventory was empty. Remove any late resources in the same order and verify that all four lists are empty.
+
+Exit code `0` means verification and cleanup succeeded. The runner preserves nonzero pytest exit codes, including `4` for pytest usage errors such as a failed integration marker audit and `5` when no tests match. For failures without a nonzero pytest status, general runner and verification errors return `1`, timeouts return `124`, and Ctrl+C returns `130`. On POSIX, SIGTERM sent to the runner during the project lifecycle triggers cleanup and returns `143` when cancellation determines the exit status. CI supervisors should allow the runner time to finish cleanup before force-stopping it. The manual test-only settings above remain available for dedicated external test databases.

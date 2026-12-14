@@ -318,6 +318,7 @@ def _summary(nodes, nodes_created, edges, edges_created):
     "primary_error_type", [None, ValueError, DriverError, Neo4jError],
     ids=["cleanup-only", "ValueError", "DriverError", "Neo4jError"],
 )
+@pytest.mark.neo4j_offline
 def test_cleanup_verifies_all_identities_and_sanitizes_failures(
     synthetic_connection_settings, monkeypatch, caplog, primary_error_type,
 ):
@@ -370,11 +371,13 @@ def test_cleanup_verifies_all_identities_and_sanitizes_failures(
     assert note_canary not in reported
 
 
+@pytest.mark.neo4j_offline
 def test_cli_rejects_missing_staged_package(tmp_path, synthetic_connection_settings):
     _run_cli(tmp_path, exit_code=1, stderr="Isolated CLI setup verification failed.\n")
 
 
 @pytest.mark.parametrize("uri", ["bolt://user:fake-secret@localhost", "bolt://localhost?token=fake-secret"])
+@pytest.mark.neo4j_offline
 def test_isolated_uri_rejects_credentials_without_reporting_them(monkeypatch, uri):
     monkeypatch.setenv("GRAPHRAG_TEST_NEO4J_URI", uri)
     with pytest.raises(pytest.fail.Exception) as failure:
@@ -382,6 +385,7 @@ def test_isolated_uri_rejects_credentials_without_reporting_them(monkeypatch, ur
     assert str(failure.value) == "Use a bare Neo4j endpoint for the isolated test URI."
 
 
+@pytest.mark.neo4j_offline
 def test_cli_timeout_reaps_child_without_reporting_its_output(tmp_path, monkeypatch, synthetic_connection_settings):
     process = None
     popen = subprocess.Popen
@@ -404,6 +408,7 @@ def test_cli_timeout_reaps_child_without_reporting_its_output(tmp_path, monkeypa
     assert process is not None and process.returncode is not None
 
 
+@pytest.mark.neo4j_live
 def test_cli_import_replays_and_preserves_unrelated_graph(cli_workspace):
     dataset = generate_initial_dataset(load_synthetic_data_config(cli_workspace / "synthetic_data.yml"))
     nodes = _expected_nodes(dataset)
@@ -433,6 +438,7 @@ def test_cli_import_replays_and_preserves_unrelated_graph(cli_workspace):
         assert _assert_graph(session, sentinels, [sentinel_edge]) == sentinel_ids
 
 
+@pytest.mark.neo4j_live
 def test_cli_reports_partial_commit_and_recovers_on_replay(cli_workspace):
     config_path = cli_workspace / "recovery.yml"
     config_path.write_text(

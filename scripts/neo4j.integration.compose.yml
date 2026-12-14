@@ -1,0 +1,39 @@
+services:
+  neo4j:
+    image: neo4j:5.26.34-community
+    environment:
+      NEO4J_AUTH: neo4j/${GRAPHRAG_TEST_NEO4J_PASSWORD:?Set a disposable Neo4j password}
+    volumes:
+      - neo4j-test-data:/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - cypher-shell -a bolt://127.0.0.1:7687 -d neo4j -u neo4j -p "$${NEO4J_AUTH#*/}" 'RETURN 1' >/dev/null 2>&1
+      start_period: 90s
+      start_interval: 2s
+      interval: 5m
+      timeout: 5s
+      retries: 3
+
+  tests:
+    build:
+      context: ..
+      dockerfile: scripts/neo4j.integration.Dockerfile
+    init: true
+    logging:
+      driver: local
+    environment:
+      GRAPHRAG_RUN_NEO4J_INTEGRATION: "1"
+      GRAPHRAG_TEST_NEO4J_ISOLATED: "1"
+      GRAPHRAG_TEST_NEO4J_URI: bolt://neo4j:7687
+      GRAPHRAG_TEST_NEO4J_USERNAME: neo4j
+      GRAPHRAG_TEST_NEO4J_PASSWORD: ${GRAPHRAG_TEST_NEO4J_PASSWORD:?Set a disposable Neo4j password}
+      GRAPHRAG_TEST_NEO4J_DATABASE: neo4j
+      PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+
+networks:
+  default:
+    internal: true
+
+volumes:
+  neo4j-test-data:

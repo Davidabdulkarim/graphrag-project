@@ -1,9 +1,12 @@
 """Tests for CLI dispatch, Neo4j setup, and synthetic import."""
 
 import ast
+import builtins
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from datetime import date
 import logging
+from io import BytesIO, TextIOWrapper
 from pathlib import Path
 import sys
 from threading import Event
@@ -14,8 +17,319 @@ import neo4j
 import pytest
 from pydantic import SecretStr
 
-from graphrag import cli
-from graphrag import ingestion
+from graphrag import cli, chatbot, ingestion, llm, qa_evidence, qa_tools, retrieval_models as rm
+from graphrag.config import LLMSettings
+from graphrag.llm.contracts import Exchange, ModelStep, ToolCall
+
+
+@pytest.mark.parametrize("args, status", [([], 1), (["--allow-paid", "--confirm-gemini-free-tier"], 2)])
+def test_chat_rejects_bad_usage_before_resources(monkeypatch, capsys, args, status):
+    monkeypatch.setattr(sys, "argv", ["graphrag", "chat", *args])
+    monkeypatch.setattr(cli, "open_provider", lambda **kw: pytest.fail("Unexpected provider"))
+    monkeypatch.setattr(cli, "get_settings", lambda: pytest.fail("Unexpected settings access"))
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+    assert error.value.code == status
+    assert capsys.readouterr().err
+
+
+@pytest.mark.parametrize("budget", ["0", "1", "21"])
+def test_chat_rejects_out_of_range_request_budget_before_resources(monkeypatch, capsys, budget):
+    monkeypatch.setattr(sys, "argv", ["graphrag", "chat", "--live", "--max-requests", budget])
+    monkeypatch.setattr(cli, "open_provider", lambda **kw: pytest.fail("Unexpected provider"))
+    monkeypatch.setattr(cli, "get_settings", lambda: pytest.fail("Unexpected settings access"))
+    monkeypatch.setattr(cli.GraphDatabase, "driver", lambda *a, **kw: pytest.fail("Unexpected database driver"))
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+    assert error.value.code == 2
+    assert capsys.readouterr().err.endswith("Maximum requests must be an integer from 2 through 20.\n")
+
+
+@pytest.mark.parametrize(("provider", "paid", "free", "model", "key", "expected"), [
+    ("openai", False, False, None, None, "--allow-paid"),
+    ("gemini", False, False, None, None, "--confirm-gemini-free-tier"),
+    ("gemini", True, False, None, None, "--allow-paid applies only to OpenAI"),
+    ("openai", True, True, None, None, "--confirm-gemini-free-tier applies only to Gemini"),
+    ("openai", True, False, None, None, "OPENAI_API_KEY is required"),
+    ("gemini", False, True, None, None, "GEMINI_API_KEY is required"),
+    ("openai", True, False, None, "private key", "OPENAI_API_KEY must be"),
+    ("gemini", False, True, None, "private key", "GEMINI_API_KEY must be"),
+    ("openai", True, False, "private model", None, "LLM_MODEL must be"),
+    ("gemini", False, True, "gemini-private", None, "Free Tier allowlist"),
+    ("openai", True, False, "gemini-private", None, "Set or clear it for OpenAI"),
+    ("private", False, False, None, None, "LLM_PROVIDER must be"),
+])
+def test_chat_reports_only_vetted_configuration_errors(
+    monkeypatch, tmp_path, capsys, provider, paid, free, model, key, expected,
+):
+    config = tmp_path / "config.yml"
+    config.write_text("{}", encoding="utf-8")
+    for name in ("LLM_MODEL", "OPENAI_API_KEY", "GEMINI_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LLM_PROVIDER", provider)
+    if model:
+        monkeypatch.setenv("LLM_MODEL", model)
+    if key:
+        monkeypatch.setenv(f"{provider.upper()}_API_KEY", key)
+    monkeypatch.setattr(cli, "open_provider", lambda **kw: llm.open_provider(
+        config_path=config, env_file=tmp_path / "missing.env", **kw,
+    ))
+    monkeypatch.setattr(cli, "get_settings", lambda: pytest.fail("Unexpected database setup"))
+    assert cli._chat(live=True, allow_paid=paid, confirm_gemini_free_tier=free, max_requests=2) == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert expected in output.err and "private" not in output.err
+
+
+def test_chat_provider_rejection_never_loads_database_settings(monkeypatch, capsys):
+    @contextmanager
+    def reject(**kwargs):
+        assert kwargs["live"] and kwargs["allow_paid"] and not kwargs["confirm_gemini_free_tier"]
+        raise ValueError("secret-configuration")
+        yield
+
+    monkeypatch.setattr(cli, "open_provider", reject)
+    monkeypatch.setattr(cli, "get_settings", lambda: pytest.fail("Unexpected settings access"))
+    assert cli._chat(live=True, allow_paid=True, confirm_gemini_free_tier=False, max_requests=20) == 1
+    assert "secret-configuration" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("provider", "authorization"), [
+    ("gemini", "--confirm-gemini-free-tier"),
+    ("openai", "--allow-paid"),
+])
+def test_chat_reports_the_selected_provider_extra_when_sdk_cannot_load(monkeypatch, capsys, provider, authorization):
+    original_import = builtins.__import__
+
+    def import_without_sdk(name, globals=None, locals=None, fromlist=(), level=0):
+        if level == 1 and name == provider and globals is vars(llm):
+            raise ImportError("private importer details")
+        return original_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.delenv("OPENAI_LOG", raising=False)
+    monkeypatch.setattr(builtins, "__import__", import_without_sdk)
+    settings = LLMSettings(provider, "test-model", SecretStr("test-key"))
+    monkeypatch.setattr(llm, "load_llm_settings", lambda **_: settings)
+    monkeypatch.setattr(cli, "get_settings", lambda: pytest.fail("Unexpected settings access"))
+    monkeypatch.setattr(sys, "argv", ["graphrag", "chat", "--live", authorization])
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+    assert error.value.code == 1
+    assert capsys.readouterr().err == (
+        f'The selected model provider SDK could not be loaded. Install the provider extra with '
+        f'python -m pip install -e ".[{provider}]"\n'
+    )
+
+
+@pytest.mark.parametrize("stop, code", [
+    ("eof", 0), ("interrupt", 130), ("interrupt_cleanup", 130), ("quit", 0), ("budget", 0), ("minimum_budget", 0),
+    ("session_exit", 0),
+    ("session_interrupt", 130), ("session_type_error", 1),
+])
+def test_chat_closes_resources_and_reset_preserves_requests(monkeypatch, capsys, caplog, stop, code):
+    events = []
+    double_failure = stop in ("session_interrupt", "session_type_error")
+    identifier = "EMP-000001"
+    employee = rm.EmployeeSummary(identifier, "Ada", "Ng", "Engineer")
+    identity = rm.EntityIdentity("Employee", identifier)
+    candidate = rm.EntityCandidate(identity, employee, rm.EntityMatchBasis.EXACT_ID)
+    tool = "get_employee_skills"
+
+    class ScriptedChat(Exchange):
+        def _request(self, tools, result, timeout):
+            events.append("request")
+            if result is None:
+                return ModelStep(ToolCall("read", tool, {"reference_kind": "id", "reference": identifier}))
+            reference = result.payload["records"][0]["evidence_ref"]
+            return ModelStep(ToolCall("done", "submit_answer", {
+                "status": "answered", "statements": [{"text": "Ada is recorded.", "evidence_refs": [reference]}],
+                "excerpt_refs": [],
+            }))
+
+    @contextmanager
+    def session(**kwargs):
+        assert stop in ("budget", "minimum_budget", "session_exit", "session_interrupt", "session_type_error")
+        assert kwargs == {"database": "test-db"}
+        events.append("session")
+        try:
+            yield object()
+        except (KeyboardInterrupt, TypeError):
+            if double_failure:
+                raise TypeError("Private session cleanup diagnostic")
+            raise
+        if stop == "session_exit":
+            raise OSError("credential in session cleanup failure")
+
+    def skills(_, business_id):
+        events.append("read")
+        assert business_id == identifier
+        if double_failure:
+            failure = KeyboardInterrupt if stop == "session_interrupt" else TypeError
+            raise failure("Private session body diagnostic")
+        return rm.EmployeeSkillsResult(rm.LookupStatus.FOUND, employee)
+
+    label, _, description = chatbot.tools._RETRIEVAL[tool]
+    monkeypatch.setitem(chatbot.tools._RETRIEVAL, tool, (label, skills, description))
+    monkeypatch.setattr(chatbot.graph, "resolve_entity", lambda *a, **k: rm.EntityResolutionResult(
+        rm.EntityResolutionStatus.FOUND, (candidate,),
+    ))
+
+    @contextmanager
+    def provider(**kwargs):
+        events.append("provider")
+        try:
+            yield SimpleNamespace(open_exchange=lambda *args: ScriptedChat())
+        finally:
+            events.append("provider closed")
+
+    @contextmanager
+    def driver(*args, **kwargs):
+        assert kwargs == {"auth": ("neo4j", "fake"), "connection_timeout": 2.0,
+                          "connection_acquisition_timeout": 3.0, "max_transaction_retry_time": 0.0}
+        events.append("driver")
+        try:
+            yield SimpleNamespace(session=session)
+        finally:
+            events.append("driver closed")
+            if stop == "interrupt_cleanup":
+                raise RuntimeError("credential in cleanup failure")
+
+    replies = iter({"eof": [EOFError()], "interrupt": [KeyboardInterrupt()],
+                    "interrupt_cleanup": [KeyboardInterrupt()], "quit": ["/quit"],
+                    "budget": ["Skills of EMP-000001?", "/reset", "For the same employee, which skills?"],
+                    "minimum_budget": ["Skills of EMP-000001?"],
+                    "session_exit": ["Skills of EMP-000001?", "/quit"],
+                    "session_interrupt": ["Skills of EMP-000001?"],
+                    "session_type_error": ["Skills of EMP-000001?"]}[stop])
+
+    def input_reply(prompt):
+        reply = next(replies)
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(cli, "open_provider", provider)
+    monkeypatch.setattr(cli, "get_settings", lambda: SimpleNamespace(
+        neo4j_uri="bolt://unused", neo4j_username="neo4j", neo4j_password=SecretStr("fake"),
+        neo4j_database="test-db",
+    ))
+    monkeypatch.setattr(cli.GraphDatabase, "driver", driver)
+    monkeypatch.setattr("builtins.input", input_reply)
+    if stop in ("minimum_budget", "quit"):
+        budget = "2" if stop == "minimum_budget" else "20"
+        monkeypatch.setattr(sys, "argv", ["graphrag", "chat", "--live", "--allow-paid", "--max-requests", budget])
+        with pytest.raises(SystemExit) as error:
+            cli.main()
+        assert error.value.code == code
+    else:
+        assert cli._chat(live=True, allow_paid=True, confirm_gemini_free_tier=False, max_requests=4) == code
+    assert events[:2] == ["provider", "driver"] and events[-2:] == ["driver closed", "provider closed"]
+    request_counts = {"budget": 3, "minimum_budget": 2, "session_exit": 1}
+    assert events.count("request") == request_counts.get(stop, int(double_failure))
+    if stop in ("budget", "minimum_budget"):
+        output = capsys.readouterr()
+        assert "No skills recorded." in output.out
+        if stop == "budget":
+            assert "invalid tool exchange" in output.err
+        assert "insufficient request budget" in output.err
+        assert events.count("session") == events.count("read") == 1
+    elif stop == "session_exit":
+        output = capsys.readouterr()
+        assert output.out == ""
+        assert output.err.strip() == "The graph session could not be opened or closed."
+        assert events.count("session") == events.count("read") == 1
+    elif double_failure:
+        output = capsys.readouterr()
+        assert output.out == ""
+        assert output.err.strip() == ("Chat failed." if stop == "session_type_error" else "")
+        record, = (record for record in caplog.records if record.name == "graphrag.chatbot")
+        assert record.getMessage() == "Graph session cleanup failed while handling another error."
+        assert record.exc_info is None
+        assert events.count("session") == events.count("read") == 1
+    else:
+        assert "credential in cleanup failure" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("encoding", ["cp1252", "utf-8"])
+def test_chat_output_handles_relationship_excerpt_and_unicode_prompt(monkeypatch, encoding):
+    employee = rm.EntityIdentity("Employee", "EMP-000001")
+    project = rm.EntityIdentity("Project", "PRJ-000001")
+    staffing = rm.ProjectStaffingResult(
+        rm.LookupStatus.FOUND, rm.ProjectSummary(project.business_id, "Platform", "active"),
+        assignments=(rm.ProjectAssignment(
+            rm.EmployeeSummary(employee.business_id, "Ada", "Ng", "Engineer"), "Engineer", 50, None, None,
+            rm.EdgeEvidence(employee, "WORKS_ON", project),
+        ),),
+    )
+    ledger = qa_evidence.EvidenceLedger()
+    call = ToolCall("staffing", "get_project_staffing", {"reference_kind": "id", "reference": project.business_id})
+    staged = ledger.stage_result(call, qa_evidence.prepare_evidence(staffing))
+    ledger.mark_submitted(staged)
+    ledger.mark_delivered(staged)
+    relationship = staged.result.payload["records"][1]["evidence_ref"]
+    terminal = ToolCall("end", "submit_answer", {
+        "status": "answered", "statements": [], "excerpt_refs": [relationship],
+    })
+    excerpt = qa_tools.render_submission(qa_tools.validate_submission(
+        terminal, ledger, context=qa_tools.TerminalContext(qa_tools.TerminalMode.EXCERPTS),
+    ))
+    assert "→" in excerpt
+    replies = iter(["first question", "確認", "second question", "/quit"])
+    asked = []
+
+    def input_reply(prompt):
+        sys.stdout.write(prompt + "\n")
+        return next(replies)
+
+    def ask(question, reply):
+        asked.append(question)
+        if len(asked) == 1:
+            assert reply("確認: ") == "確認"
+            return excerpt
+        return "- Café 確認"
+
+    monkeypatch.setattr(cli, "Chat", lambda *a, **k: SimpleNamespace(remaining_requests=20, ask=ask))
+    monkeypatch.setattr(cli, "open_provider", lambda **k: nullcontext(object()))
+    monkeypatch.setattr(cli, "get_settings", lambda: SimpleNamespace(
+        neo4j_uri="bolt://unused", neo4j_username="neo4j", neo4j_password=SecretStr("fake"),
+    ))
+    monkeypatch.setattr(cli.GraphDatabase, "driver", lambda *a, **k: nullcontext(object()))
+    monkeypatch.setattr("builtins.input", input_reply)
+    with TextIOWrapper(BytesIO(), encoding=encoding, errors="strict", write_through=True) as stream:
+        with monkeypatch.context() as local:
+            local.setattr(sys, "stdout", stream)
+            assert cli._chat(live=True, allow_paid=True, confirm_gemini_free_tier=False, max_requests=20) == 0
+        output = stream.buffer.getvalue().decode(encoding)
+        assert stream.encoding == encoding and stream.errors == "strict"
+    assert asked == ["first question", "second question"]
+    assert "WORKS_ON" in output and "Café" in output
+    arrow, prompt = ("→", "確認") if encoding == "utf-8" else (r"\u2192", r"\u78ba\u8a8d")
+    assert arrow in output and output.count(prompt) == 2
+
+
+@pytest.mark.parametrize("command", ["/cancel", "/reset", "/quit", None])
+def test_scope_clarification_keeps_cli_interrupt_commands(monkeypatch, capsys, command):
+    replies = iter(["What skills do they have?", command, "/quit"])
+
+    def input_reply(prompt):
+        reply = next(replies)
+        if reply is None:
+            raise EOFError
+        return reply
+
+    def unexpected_work(*args, **kwargs):
+        pytest.fail("A scope clarification must not open a graph session or provider exchange.")
+
+    monkeypatch.setattr(cli, "open_provider", lambda **k: nullcontext(SimpleNamespace(open_exchange=unexpected_work)))
+    monkeypatch.setattr(cli, "get_settings", lambda: SimpleNamespace(
+        neo4j_uri="bolt://unused", neo4j_username="neo4j", neo4j_password=SecretStr("fake"),
+    ))
+    monkeypatch.setattr(cli.GraphDatabase, "driver", lambda *a, **k: nullcontext(
+        SimpleNamespace(session=unexpected_work),
+    ))
+    monkeypatch.setattr("builtins.input", input_reply)
+    assert cli._chat(live=True, allow_paid=True, confirm_gemini_free_tier=False, max_requests=20) == 0
+    assert not capsys.readouterr().err
 
 
 def test_check_database_queries_configured_database(monkeypatch, capsys):

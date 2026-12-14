@@ -35,6 +35,8 @@ from graphrag.synthetic_data.schema import (
 from graphrag.synthetic_data.config import EntityCounts, SyntheticDataConfig
 from graphrag.synthetic_data.generator import SyntheticDataset, generate_initial_dataset
 
+pytestmark = pytest.mark.neo4j_live
+
 REQUIRED_ENV = (
     "GRAPHRAG_TEST_NEO4J_ISOLATED",
     "GRAPHRAG_TEST_NEO4J_URI",
