@@ -94,6 +94,51 @@ def adapter(tmp_path, monkeypatch):
     return httpx, create
 
 
+def test_gemini_startup_hides_invalid_http_client_setting(adapter, monkeypatch, caplog):
+    _, create = adapter
+    marker = "private-client-marker"
+    monkeypatch.setenv("GOOGLE_GENAI_HTTP_CLIENT", marker)
+    with caplog.at_level(logging.WARNING), create("gemini", lambda _: pytest.fail("unexpected request")):
+        pass
+    assert marker not in caplog.text
+
+
+@pytest.mark.parametrize("provider,sdk,origin", [
+    ("openai", "openai", "openai._client"),
+    ("gemini", "google.genai", "google_genai._api_client"),
+])
+def test_interrupted_sdk_initialization_closes_transport_and_restores_logging(
+    adapter, monkeypatch, caplog, provider, sdk, origin,
+):
+    httpx, create = adapter
+    pytest.importorskip(sdk)
+    module = import_module(f"graphrag.llm.{provider}")
+    logger = logging.getLogger(origin)
+    closed = []
+
+    class Transport(httpx.MockTransport):
+        def close(self):
+            closed.append(True)
+            super().close()
+
+    def interrupt(**_):
+        logger.warning("private-init-marker")
+        raise KeyboardInterrupt
+
+    if provider == "openai":
+        monkeypatch.setattr(module, "OpenAI", interrupt)
+    else:
+        monkeypatch.setattr(module.genai, "Client", interrupt)
+    transport = Transport(lambda _: pytest.fail("unexpected request"))
+    with caplog.at_level(logging.WARNING, logger=origin):
+        with pytest.raises(KeyboardInterrupt), create(provider, None, transport=transport):
+            pytest.fail("interrupted provider was opened")
+        logger.warning("outside-init-marker")
+    assert closed == [True]
+    assert "private-init-marker" not in caplog.text
+    assert "outside-init-marker" in caplog.text
+
+
 def _gemini_part(name=RETRIEVE.name, call_id="call-1", args=None):
     function_call = {"name": name, "args": args if args is not None else {"reference": "EMP-1"}}
     if call_id is not None:

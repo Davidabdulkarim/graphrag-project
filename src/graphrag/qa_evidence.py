@@ -35,7 +35,7 @@ _ISSUE_COLLECTIONS = {
     rm.IssueCode.MISSING_DEPARTMENT_LEADER: "leader",
     rm.IssueCode.MISSING_DEPARTMENT_OFFICE: "offices",
     rm.IssueCode.MISSING_MANAGER: "manager",
-    rm.IssueCode.MISSING_MANAGER_ASSIGNMENT: "assignments",
+    rm.IssueCode.MISSING_MANAGER_ASSIGNMENT: "manager",
     rm.IssueCode.MISSING_OWNER: "owner",
     rm.IssueCode.MISSING_REQUIREMENTS: "requirements",
     rm.IssueCode.MISSING_TECHNOLOGIES_USED: "technologies",
@@ -675,14 +675,13 @@ def _caveat_text(
             caveats.append(f"{label} omissions: {truncated}")
     if clipped:
         caveats.append("text clipped")
-    if collections is not None and (relevant_rejections := collections & rejected):
+    relevant_rejections = rejected if collections is None else collections & rejected
+    if relevant_rejections:
         caveats.append(f"source rejected records: {', '.join(sorted(relevant_rejections))}")
     issues = ", ".join(
         f"{issue['code']} ({issue['count']})" for issue in metadata["issues"]
-        if collections is None or (
-            _issue_matches(issue["code"], collections)
-            and not _confirmed_absence(issue["code"], metadata["confirmed_empty"])
-        )
+        if (collections is None or _issue_matches(issue["code"], collections))
+        and not _confirmed_absence(issue["code"], metadata["confirmed_empty"])
     )
     if issues:
         caveats.append(f"retrieval issues: {issues}")

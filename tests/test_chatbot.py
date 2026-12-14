@@ -1101,10 +1101,28 @@ def test_summary_preserves_each_confirmed_absence_on_selected_anchor(harness, mo
     ref = harness.exchanges[0].steps[1][1].payload["records"][0]["evidence_ref"]
     assert_complete_evidence(output)
     assert output.count(f"[{ref}] anchor:") == 1
+    assert "missing_requirements" not in output
     for collection in collections:
         message = (f"No active employees qualified for {label} {identifier} based on recorded skills."
                    if collection == "candidates" else f"No {collection} recorded for {label} {identifier}.")
         assert output.count(f"{message} [{ref}]") == 1
+
+
+def test_summary_identifies_rejected_collection_without_claiming_absence(harness):
+    harness.operations[CONTEXT].side_effect = None
+    harness.operations[CONTEXT].return_value = rm.ProjectContextResult(
+        rm.LookupStatus.FOUND, candidate(PROJECT).summary,
+        issues=(rm.DataIssue(rm.IssueCode.MALFORMED_PROPERTIES, 1),),
+        rejected_collections=frozenset({"technologies"}),
+    )
+    chat = harness.chat([
+        retrieve(PROJECT.business_id, name=CONTEXT), lambda _, data, __: terminal(result=data, excerpts=True),
+    ])
+    output = chat.ask("Summarize PRJ-000001", unexpected_reply)
+    assert output.startswith("Partial answer")
+    assert "source rejected records: technologies" in output
+    assert "No technologies recorded" not in output
+    assert "No requirements recorded" in output
 
 
 @pytest.mark.parametrize("partial", [False, True])
@@ -1930,6 +1948,35 @@ def test_third_retrieval_cannot_hide_unread_comparison_operand(harness, monkeypa
     assert "budget prevented" in chat.ask("Compare EMP-000001 and EMP-000002", unexpected_reply)
 
 
+@pytest.mark.parametrize("additional,partial", [(None, True), (GRACE, False), (KATHERINE, True)])
+def test_comparison_requires_shared_operation(harness, additional, partial):
+    def finish(declarations, result, _):
+        assert ("Current mode is excerpts" in declarations[-1].description) is partial
+        return terminal(result=result, excerpts=partial)
+
+    question = "Compare EMP-000001 and EMP-000002"
+    calls = [retrieve(ADA.business_id), retrieve(GRACE.business_id, name=PROJECTS, call_id="projects")]
+    if additional is not None:
+        calls.append(retrieve(additional.business_id, call_id="skills"))
+    if additional == KATHERINE:
+        question += " and EMP-000003"
+    chat = harness.chat([*calls, finish])
+    output = chat.ask(question, unexpected_reply)
+    assert output.startswith("Partial answer") is partial
+    assert "No assignments recorded" in output and "No skills recorded" in output
+
+
+def test_project_comparison_requires_shared_operation(harness):
+    harness.operations[STAFFING].side_effect = None
+    harness.operations[STAFFING].return_value = complete_staffing(PROJECT, ADA)
+    chat = harness.chat([
+        retrieve(PROJECT.business_id, name=STAFFING), retrieve("PRJ-000002", name=CONTEXT, call_id="context"),
+        lambda decl, result, _: terminal(result=result, excerpts="Current mode is excerpts" in decl[-1].description),
+    ])
+    output = chat.ask("Compare PRJ-000001 and PRJ-000002", unexpected_reply)
+    assert output.startswith("Partial answer")
+
+
 def test_citing_one_of_two_completed_comparison_subjects_grants_no_implicit_focus(harness):
     def finish(declarations, result, _):
         assert "Current mode is normal" in declarations[-1].description
@@ -2476,6 +2523,31 @@ def test_missing_assignment_diagnostic_prevents_claiming_full_group_coverage(har
     chat = harness.chat([retrieve(PROJECT.business_id, name=STAFFING), finish], max_requests=2)
     output = chat.ask("Who works on PRJ-000001, and what skills are recorded?", unexpected_reply)
     assert output == chatbot._INSUFFICIENT
+
+
+@pytest.mark.parametrize("broad,truncated,rejected", [
+    (False, False, False), (True, False, False), (False, True, False), (False, False, True),
+])
+def test_manager_assignment_diagnostic_scope(harness, broad, truncated, rejected):
+    staffing = complete_staffing(PROJECT, ADA, GRACE)
+    harness.operations[STAFFING].side_effect = None
+    harness.operations[STAFFING].return_value = replace(
+        staffing, assignments=staffing.assignments[1:], truncated=truncated,
+        rejected_collections=frozenset({"assignments"}) if rejected else frozenset(),
+        issues=(rm.DataIssue(rm.IssueCode.MISSING_MANAGER_ASSIGNMENT, 1),),
+    )
+
+    def finish(declarations, result, _):
+        assert bool(result.payload["issues"]) is broad
+        partial = "Current mode is excerpts" in declarations[-1].description
+        assignment = next(row for row in result.payload["records"] if row["collection"] == "assignments")
+        return terminal(citation=assignment["evidence_ref"], excerpts=partial)
+
+    chat = harness.chat([retrieve(PROJECT.business_id, name=STAFFING), finish])
+    output = chat.ask("Staffing for PRJ-000001" if broad else "Who works on PRJ-000001?", unexpected_reply)
+    assert output.startswith("Partial answer") is (broad or truncated or rejected)
+    assert ("missing_manager_assignment" in output) is broad
+    assert "WORKS_ON" in output and GRACE.business_id in output
 
 
 @pytest.mark.parametrize("assignments_only", [False, True])

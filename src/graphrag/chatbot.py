@@ -862,17 +862,27 @@ def _read_covers(read: _CompletedRead, collections: frozenset[str] | None) -> bo
 
 def _uncovered_work(question: _Question, available: set[str]) -> tuple[_Work, ...]:
     pending = []
+    comparisons: dict[str, list[tuple[_Work, set[str]]]] = {}
     for work, matches, scope in _match_work(question, available):
         collections = _citation_collections(work)
-        complete = any(
-            _read_covers(read, collections) and (not work.group_skills or read.members_known)
+        complete = {
+            read.tool
             for read in (question.completed[call_id] for call_id in matches)
-        )
+            if _read_covers(read, collections) and (not work.group_skills or read.members_known)
+        }
         waiting = scope is not None and any(
             key == scope and work.tool in (None, tool) for tool, key in question.pending_reads
         )
         if not complete or waiting:
             pending.append(work)
+        elif work.comparison_operand is not None:
+            label = question.completed[matches[0]].anchor.label
+            comparisons.setdefault(label, []).append((work, complete))
+    # Different entity types have disjoint tools. Within each type require
+    # one complete operation shared by every resolved comparison operand.
+    for group in comparisons.values():
+        if not set.intersection(*(operations for _, operations in group)):
+            pending.extend(work for work, _ in group)
     return tuple(dict.fromkeys(pending))
 
 

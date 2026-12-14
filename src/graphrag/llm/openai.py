@@ -67,6 +67,7 @@ def _validate_response_status(envelope: dict[str, Any]) -> None:
 
 
 class _OpenAIProvider:
+    @quiet_sdk_logs()
     def __init__(
         self, settings: LLMSettings, transport: httpx.BaseTransport | None = None,
         *, _authorization: object | None = None,
@@ -85,13 +86,14 @@ class _OpenAIProvider:
                 max_retries=0,
                 http_client=http_client,
             )
-        except Exception:
+        except BaseException:
             http_client.close()
             raise
 
     def open_exchange(self, instructions: str, user_context: str) -> Exchange:
         return _OpenAIExchange(self._client, self._model, instructions, user_context)
 
+    @quiet_sdk_logs()
     def close(self) -> None:
         self._client.close()
 

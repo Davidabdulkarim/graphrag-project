@@ -167,6 +167,7 @@ def _decode_response(
 
 
 class _GeminiProvider:
+    @quiet_sdk_logs()
     def __init__(
         self, settings: LLMSettings, transport: httpx.BaseTransport | None = None,
         *, _authorization: object | None = None,
@@ -205,6 +206,7 @@ class _GeminiProvider:
     def open_exchange(self, instructions: str, user_context: str) -> Exchange:
         return _GeminiExchange(self._client, self._http_client, self._model, instructions, user_context)
 
+    @quiet_sdk_logs()
     def close(self) -> None:
         try:
             self._client.close()
