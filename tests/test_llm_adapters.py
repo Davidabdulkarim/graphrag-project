@@ -265,6 +265,7 @@ from unittest.mock import patch
 
 import httpx
 from pydantic import SecretStr
+from graphrag.chatbot import provider_diagnostic
 from graphrag.config import LLMSettings
 from graphrag.llm import open_provider
 from graphrag.llm.contracts import ProviderError
@@ -299,8 +300,9 @@ with patch("graphrag.llm.load_llm_settings", return_value=settings):
             assert logging_state() == before
     except ProviderError as error:
         assert mode in ("debug", "info")
-        assert error.category == "configuration"
+        assert error.category == "openai_logging"
         assert "Clear OPENAI_LOG" in str(error)
+        assert provider_diagnostic(error) == "Clear OPENAI_LOG before opening the OpenAI provider."
         assert "openai" not in sys.modules
     else:
         assert "openai" in sys.modules

@@ -34,6 +34,7 @@ _ISSUE_COLLECTIONS = {
     rm.IssueCode.MISSING_DEPARTMENT: "department",
     rm.IssueCode.MISSING_DEPARTMENT_LEADER: "leader",
     rm.IssueCode.MISSING_DEPARTMENT_OFFICE: "offices",
+    rm.IssueCode.MISSING_MANAGER: "manager",
     rm.IssueCode.MISSING_MANAGER_ASSIGNMENT: "assignments",
     rm.IssueCode.MISSING_OWNER: "owner",
     rm.IssueCode.MISSING_REQUIREMENTS: "requirements",

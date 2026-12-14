@@ -120,6 +120,12 @@ _FAILURES = {
     "refusal": "The model provider declined the request.",
     "incomplete": "The model response was incomplete.",
     "protocol": "The model returned an invalid tool exchange.",
+    "openai_logging": "Clear OPENAI_LOG before opening the OpenAI provider.",
+    "sdk_unavailable": "The selected model provider SDK could not be loaded.",
+}
+_SDK_INSTALL_COMMANDS = {
+    "gemini": 'python -m pip install -e ".[gemini]"',
+    "openai": 'python -m pip install -e ".[openai]"',
 }
 
 
@@ -128,7 +134,10 @@ class ChatError(RuntimeError):
 
 
 def provider_diagnostic(error: ProviderError) -> str:
-    return _FAILURES.get(error.category, "The model provider could not complete the request.")
+    message = _FAILURES.get(error.category, "The model provider could not complete the request.")
+    if error.category == "sdk_unavailable" and (command := _SDK_INSTALL_COMMANDS.get(error.provider)):
+        return f"{message} Install the provider extra with {command}"
+    return message
 
 
 class _WorkLimit(Exception):
@@ -409,32 +418,33 @@ def _scope_clause(text: str) -> _Scope | None:
     # Parentheses are accepted only as an explicit reference annotation.
     annotation = re.fullmatch(r'(.+?)\s+\(([^()]*)\)', operands)
     assertions = ()
+    label = None
     if annotation:
-        primary = _scope_operands(annotation[1])
+        subjects = _scope_operands(annotation[1])
         aliases = _scope_operands(annotation[2])
-        if len(primary) != 1 or not aliases or not all(isinstance(item, _Target) for item in aliases):
+        if len(subjects) != 1 or not aliases or not all(isinstance(item, _Target) for item in aliases):
             return None
-        subjects = primary
+        root, = subjects
+        if isinstance(root, str):
+            label = aliases[0].label
+            if label == "Department":
+                return None
+            root = _Target(label, "full_name", root)
+        constraints = tuple(dict.fromkeys(_target_key(item) for item in (root, *aliases)))
+        if len({item.label for item in constraints}) != 1 or sum(item.kind == "id" for item in constraints) > 1:
+            return None
+        if len(constraints) > 1:
+            assertions = ((root, *aliases),)
     else:
         subjects = _scope_operands(operands)
     if not subjects:
         return None
     work = []
     for subject in subjects:
-        items = _topic_work(subject, topic) if topic is not None else (_Work(subject),)
+        items = _topic_work(subject, topic, label=label) if topic is not None else (_Work(subject, label=label),)
         if not items:
             return None
         work.extend(items)
-    if annotation:
-        root, = subjects
-        if isinstance(root, str):
-            root = _Target(work[0].label or aliases[0].label, "full_name", root)
-            work = [replace(item, label=root.label) for item in work]
-        constraints = tuple(dict.fromkeys(_target_key(item) for item in (root, *aliases)))
-        if len({item.label for item in constraints}) != 1 or sum(item.kind == "id" for item in constraints) > 1:
-            return None
-        if len(constraints) > 1:
-            assertions = ((root, *aliases),)
     return _Scope(tuple(work), assertions=assertions)
 
 

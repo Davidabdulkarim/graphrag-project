@@ -32,23 +32,23 @@ def open_provider(
         live=live, allow_paid=allow_paid, confirm_gemini_free_tier=confirm_gemini_free_tier,
         config_path=config_path, env_file=env_file,
     )
+    # The pinned OpenAI SDK configures application logging on its first import.
+    if (
+        settings.provider == "openai" and "openai" not in sys.modules
+        and os.environ.get("OPENAI_LOG") in {"debug", "info"}
+    ):
+        raise ProviderError(
+            "openai_logging",
+            hint="Clear OPENAI_LOG before opening the OpenAI provider.",
+        )
     try:
         if settings.provider == "gemini":
-            from .gemini import _GeminiProvider
-
-            provider = _GeminiProvider(settings, transport, _authorization=_FACTORY_AUTHORIZATION)
+            from .gemini import _GeminiProvider as provider_class
         else:
-            # The pinned SDK configures application logging on its first import.
-            if "openai" not in sys.modules and os.environ.get("OPENAI_LOG") in {"debug", "info"}:
-                raise ProviderError(
-                    "configuration",
-                    hint="Clear OPENAI_LOG before opening the OpenAI provider.",
-                )
-            from .openai import _OpenAIProvider
-
-            provider = _OpenAIProvider(settings, transport, _authorization=_FACTORY_AUTHORIZATION)
+            from .openai import _OpenAIProvider as provider_class
     except ImportError:
-        raise ProviderError("sdk_unavailable") from None
+        raise ProviderError("sdk_unavailable", provider=settings.provider) from None
+    provider = provider_class(settings, transport, _authorization=_FACTORY_AUTHORIZATION)
     try:
         yield provider
     finally:

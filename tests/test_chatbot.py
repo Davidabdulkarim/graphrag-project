@@ -353,6 +353,9 @@ def test_scope_recognizes_entire_operand_groups_and_clauses(text, expected):
     ("Show skill requirements for PRJ-000001", {(CONTEXT, False)}),
     ("Show recorded skill coverage for PRJ-000001", {("get_recorded_skill_coverage", False)}),
     ("Show projects for DEP-000001", {("get_department_organization", False)}),
+    ("Projects for Ada Ng", None),
+    ("Projects for Operations (DEP-000001)", None),
+    ("Explain Operations (DEP-000001)", None),
     ("Show skills for PRJ-000001", None),
     ("Show reports for PRJ-000001", None),
     ("Show skills for EMP-000001 and dependencies", None),
@@ -629,6 +632,29 @@ def test_annotation_conflict_between_clauses_requires_no_graph_lookup(harness):
         chat.ask(question, harness.reply(question))
     assert not harness.exchanges
     harness.resolve.assert_not_called()
+
+
+@pytest.mark.parametrize("matches", [True, False])
+def test_annotated_bare_name_disambiguates_projects_with_identity_verification(harness, matches):
+    question = "Projects for Ada Ng (EMP-000001)"
+    if matches:
+        chat = harness.chat([
+            retrieve("Ada Ng", name=PROJECTS, kind="full_name"),
+            lambda _, result, __: terminal(result=result),
+        ])
+        assert chat.ask(question, harness.reply("1")).startswith("- Recorded fact")
+        assert len(harness.notes) == 1 and f"Ada Ng ({ADA.business_id})" in harness.notes[0]
+        harness.operations[PROJECTS].assert_called_once_with(harness, ADA.business_id)
+    else:
+        harness.resolve.side_effect = None
+        harness.resolve.return_value = rm.EntityResolutionResult(FOUND, (candidate(GRACE),))
+        chat = harness.chat()
+        with pytest.raises(chatbot.ChatError, match="clarify the intended target"):
+            chat.ask(question, harness.reply(question))
+        assert not harness.exchanges
+        assert len(harness.notes) == 1 and "Restate the full request" in harness.notes[0]
+        harness.operations[PROJECTS].assert_not_called()
+    harness.resolve.assert_any_call(harness, "Employee", "Ada Ng", match_by="full_name")
 
 
 @pytest.mark.parametrize("resolved", [ADA, GRACE])
@@ -1615,6 +1641,30 @@ def test_missing_assignment_diagnostic_prevents_claiming_full_group_coverage(har
     chat = harness.chat([retrieve(PROJECT.business_id, name=STAFFING), finish], max_requests=2)
     output = chat.ask("Who works on PRJ-000001, and what skills are recorded?", unexpected_reply)
     assert output.startswith("Partial answer\n") and "budget prevented" not in output
+
+
+def test_missing_project_manager_keeps_staffing_partial(harness):
+    staff_project(harness, ADA)
+    staffing = harness.operations[STAFFING]
+    department = rm.EntityIdentity("Department", "DEP-000001")
+    staffing.return_value = replace(
+        staffing.return_value,
+        owner=rm.ProjectOwnership(
+            rm.DepartmentSummary(department.business_id, "Operations"),
+            rm.EdgeEvidence(department, "OWNS", PROJECT),
+        ),
+        issues=(rm.DataIssue(rm.IssueCode.MISSING_MANAGER, 1),),
+    )
+
+    def finish(declarations, result, _):
+        assert "Current mode is excerpts" in declarations[-1].description
+        assignment = next(row for row in result.payload["records"] if row["collection"] == "assignments")
+        return terminal(citation=assignment["evidence_ref"], excerpts=True)
+
+    chat = harness.chat([retrieve(PROJECT.business_id, name=STAFFING), finish])
+    output = chat.ask("Staffing for PRJ-000001", unexpected_reply)
+    assert output.startswith("Partial answer\n")
+    assert "WORKS_ON" in output and "missing_manager (1)" in output
 
 
 def test_duplicate_of_incomplete_read_does_not_invent_a_budget_cutoff(harness):

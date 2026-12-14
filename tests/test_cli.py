@@ -1,6 +1,7 @@
 """Tests for CLI dispatch, Neo4j setup, and synthetic import."""
 
 import ast
+import builtins
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from datetime import date
@@ -16,7 +17,8 @@ import neo4j
 import pytest
 from pydantic import SecretStr
 
-from graphrag import cli, chatbot, ingestion, qa_evidence, qa_tools, retrieval_models as rm
+from graphrag import cli, chatbot, ingestion, llm, qa_evidence, qa_tools, retrieval_models as rm
+from graphrag.config import LLMSettings
 from graphrag.llm.contracts import Exchange, ModelStep, ToolCall
 
 
@@ -54,6 +56,33 @@ def test_chat_provider_rejection_never_loads_database_settings(monkeypatch, caps
     monkeypatch.setattr(cli, "get_settings", lambda: pytest.fail("Unexpected settings access"))
     assert cli._chat(live=True, allow_paid=True, confirm_gemini_free_tier=False, max_requests=20) == 1
     assert "secret-configuration" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("provider", "authorization"), [
+    ("gemini", "--confirm-gemini-free-tier"),
+    ("openai", "--allow-paid"),
+])
+def test_chat_reports_the_selected_provider_extra_when_sdk_cannot_load(monkeypatch, capsys, provider, authorization):
+    original_import = builtins.__import__
+
+    def import_without_sdk(name, globals=None, locals=None, fromlist=(), level=0):
+        if level == 1 and name == provider and globals is vars(llm):
+            raise ImportError("private importer details")
+        return original_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.delenv("OPENAI_LOG", raising=False)
+    monkeypatch.setattr(builtins, "__import__", import_without_sdk)
+    settings = LLMSettings(provider, "test-model", SecretStr("test-key"))
+    monkeypatch.setattr(llm, "load_llm_settings", lambda **_: settings)
+    monkeypatch.setattr(cli, "get_settings", lambda: pytest.fail("Unexpected settings access"))
+    monkeypatch.setattr(sys, "argv", ["graphrag", "chat", "--live", authorization])
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+    assert error.value.code == 1
+    assert capsys.readouterr().err == (
+        f'The selected model provider SDK could not be loaded. Install the provider extra with '
+        f'python -m pip install -e ".[{provider}]"\n'
+    )
 
 
 @pytest.mark.parametrize("stop, code", [

@@ -18,8 +18,9 @@ _MAX_TOOL_SCHEMA_DEPTH = 10
 class ProviderError(RuntimeError):
     """A controlled provider failure suitable for an application diagnostic."""
 
-    def __init__(self, category: str, *, hint: str | None = None):
+    def __init__(self, category: str, *, hint: str | None = None, provider: str | None = None):
         self.category = category
+        self.provider = provider
         message = f"Model request failed ({category})."
         super().__init__(f"{message} {hint}" if hint else message)
 
