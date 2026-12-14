@@ -10,7 +10,7 @@ from threading import Lock
 
 from neo4j import GraphDatabase, Session
 
-from graphrag.chatbot import MAX_PROCESS_REQUESTS, Chat, ChatError, provider_diagnostic
+from graphrag.chatbot import MAX_PROCESS_REQUESTS, MIN_QUESTION_REQUESTS, Chat, ChatError, provider_diagnostic
 from graphrag.config import Settings, get_settings
 from graphrag.constraints import initialize_constraints
 from graphrag.ingestion import DatasetIngestionError, IngestionSummary, ingest_dataset
@@ -238,7 +238,9 @@ def _import_synthetic(synthetic_config: str | None, batch_size: int) -> int:
 
 
 _BATCH_SIZE_ERROR = "Batch size must be a positive integer."
-_REQUEST_COUNT_ERROR = f"Maximum requests must be an integer from 1 through {MAX_PROCESS_REQUESTS}."
+_REQUEST_COUNT_ERROR = (
+    f"Maximum requests must be an integer from {MIN_QUESTION_REQUESTS} through {MAX_PROCESS_REQUESTS}."
+)
 
 
 class _ChatCommand(Exception):
@@ -289,7 +291,7 @@ def _chat(*, live: bool, allow_paid: bool, confirm_gemini_free_tier: bool, max_r
 
                 stage = "Chat failed."
                 chat = Chat(provider, session, max_requests=max_requests)
-                while chat.remaining_requests >= 2:
+                while chat.remaining_requests >= MIN_QUESTION_REQUESTS:
                     try:
                         question = _chat_input("Question (/cancel, /reset, /quit): ")
                         if question.strip():
@@ -350,7 +352,7 @@ def _request_count(value: str) -> int:
         count = int(value)
     except ValueError:
         raise argparse.ArgumentTypeError(_REQUEST_COUNT_ERROR) from None
-    if not 1 <= count <= MAX_PROCESS_REQUESTS:
+    if not MIN_QUESTION_REQUESTS <= count <= MAX_PROCESS_REQUESTS:
         raise argparse.ArgumentTypeError(_REQUEST_COUNT_ERROR)
     return count
 
@@ -369,8 +371,11 @@ def main() -> None:
     billing = chat.add_mutually_exclusive_group()
     billing.add_argument("--allow-paid", action="store_true", help="Authorize OpenAI charges")
     billing.add_argument("--confirm-gemini-free-tier", action="store_true", help="Confirm the Gemini key's Free Tier project")
-    chat.add_argument("--max-requests", type=_request_count, default=MAX_PROCESS_REQUESTS, metavar="N",
-                      help="Limit attempted model requests for this chat (default: 20)")
+    chat.add_argument(
+        "--max-requests", type=_request_count, default=MAX_PROCESS_REQUESTS, metavar="N",
+        help=f"Limit attempted model requests for this chat ({MIN_QUESTION_REQUESTS} to {MAX_PROCESS_REQUESTS}, "
+        f"default: {MAX_PROCESS_REQUESTS})",
+    )
     importer = commands.add_parser(
         "import-synthetic", help="Generate and import Dataset 1", allow_abbrev=False,
     )

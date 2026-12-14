@@ -1716,6 +1716,46 @@ def test_blocked_selected_name_does_not_consume_other_required_work(harness, mon
     harness.operations[PROJECTS].assert_not_called()
 
 
+@pytest.mark.parametrize("has_office", [False, True])
+def test_employee_organization_requires_department_and_base_office(harness, monkeypatch, has_office):
+    tool = "get_employee_organization"
+    department = rm.EntityIdentity("Department", "DEP-000001")
+    office = rm.EntityIdentity("Office", "OFF-000001")
+    result = rm.EmployeeOrganizationResult(
+        rm.LookupStatus.FOUND, candidate(ADA).summary,
+        department=rm.EmployeeDepartment(
+            rm.DepartmentSummary(department.business_id, "Engineering"),
+            rm.EdgeEvidence(ADA, "WORKS_IN", department),
+        ),
+        office=rm.EmployeeBaseOffice(
+            rm.OfficeSummary(office.business_id, "Headquarters", "Stockholm", "Sweden"),
+            rm.EdgeEvidence(ADA, "BASED_AT", office),
+        ) if has_office else None,
+        issues=() if has_office else (rm.DataIssue(rm.IssueCode.MISSING_BASE_OFFICE, 1),),
+    )
+    label, _, description = chatbot.tools._RETRIEVAL[tool]
+    operation = Mock(return_value=result)
+    monkeypatch.setitem(chatbot.tools._RETRIEVAL, tool, (label, operation, description))
+
+    def finish(declarations, result, _):
+        refs = {row["collection"]: row["evidence_ref"] for row in result.payload["records"]}
+        mode = "normal" if has_office else "excerpts"
+        assert f"Current mode is {mode}." in declarations[0].description
+        answer = terminal(citation=refs["department"], excerpts=not has_office)
+        if has_office:
+            answer.arguments["statements"][0]["evidence_refs"].append(refs["office"])
+        return answer
+
+    chat = harness.chat([retrieve(ADA.business_id, name=tool), finish], max_requests=2)
+    output = chat.ask("Organization for EMP-000001", unexpected_reply)
+    if has_office:
+        assert output.startswith("- Recorded fact [E.")
+    else:
+        assert output.startswith("Partial answer\n")
+        assert "Engineering" in output and "budget prevented" not in output
+    operation.assert_called_once_with(harness, ADA.business_id)
+
+
 def test_incomplete_department_at_request_limit_does_not_report_false_cutoff(harness, monkeypatch):
     dept_id = "DEP-000001"
     tool = "get_department_organization"

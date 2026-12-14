@@ -20,8 +20,7 @@ from graphrag import cli, chatbot, ingestion, qa_evidence, qa_tools, retrieval_m
 from graphrag.llm.contracts import Exchange, ModelStep, ToolCall
 
 
-@pytest.mark.parametrize("args, status", [([], 1), (["--max-requests", "21"], 2),
-                                          (["--allow-paid", "--confirm-gemini-free-tier"], 2)])
+@pytest.mark.parametrize("args, status", [([], 1), (["--allow-paid", "--confirm-gemini-free-tier"], 2)])
 def test_chat_rejects_bad_usage_before_resources(monkeypatch, capsys, args, status):
     monkeypatch.setattr(sys, "argv", ["graphrag", "chat", *args])
     monkeypatch.setattr(cli, "open_provider", lambda **kw: pytest.fail("Unexpected provider"))
@@ -30,6 +29,18 @@ def test_chat_rejects_bad_usage_before_resources(monkeypatch, capsys, args, stat
         cli.main()
     assert error.value.code == status
     assert capsys.readouterr().err
+
+
+@pytest.mark.parametrize("budget", ["0", "1", "21"])
+def test_chat_rejects_out_of_range_request_budget_before_resources(monkeypatch, capsys, budget):
+    monkeypatch.setattr(sys, "argv", ["graphrag", "chat", "--live", "--max-requests", budget])
+    monkeypatch.setattr(cli, "open_provider", lambda **kw: pytest.fail("Unexpected provider"))
+    monkeypatch.setattr(cli, "get_settings", lambda: pytest.fail("Unexpected settings access"))
+    monkeypatch.setattr(cli.GraphDatabase, "driver", lambda *a, **kw: pytest.fail("Unexpected database driver"))
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+    assert error.value.code == 2
+    assert capsys.readouterr().err.endswith("Maximum requests must be an integer from 2 through 20.\n")
 
 
 def test_chat_provider_rejection_never_loads_database_settings(monkeypatch, capsys):
@@ -46,7 +57,8 @@ def test_chat_provider_rejection_never_loads_database_settings(monkeypatch, caps
 
 
 @pytest.mark.parametrize("stop, code", [
-    ("eof", 0), ("interrupt", 130), ("interrupt_cleanup", 130), ("quit", 0), ("budget", 0), ("session_exit", 0),
+    ("eof", 0), ("interrupt", 130), ("interrupt_cleanup", 130), ("quit", 0), ("budget", 0), ("minimum_budget", 0),
+    ("session_exit", 0),
     ("session_interrupt", 130), ("session_type_error", 1),
 ])
 def test_chat_closes_resources_and_reset_preserves_requests(monkeypatch, capsys, caplog, stop, code):
@@ -71,7 +83,7 @@ def test_chat_closes_resources_and_reset_preserves_requests(monkeypatch, capsys,
 
     @contextmanager
     def session(**kwargs):
-        assert stop in ("budget", "session_exit", "session_interrupt", "session_type_error")
+        assert stop in ("budget", "minimum_budget", "session_exit", "session_interrupt", "session_type_error")
         assert kwargs == {"database": "test-db"}
         events.append("session")
         try:
@@ -120,6 +132,7 @@ def test_chat_closes_resources_and_reset_preserves_requests(monkeypatch, capsys,
     replies = iter({"eof": [EOFError()], "interrupt": [KeyboardInterrupt()],
                     "interrupt_cleanup": [KeyboardInterrupt()], "quit": ["/quit"],
                     "budget": ["Skills of EMP-000001?", "/reset", "For the same employee, which skills?"],
+                    "minimum_budget": ["Skills of EMP-000001?"],
                     "session_exit": ["Skills of EMP-000001?", "/quit"],
                     "session_interrupt": ["Skills of EMP-000001?"],
                     "session_type_error": ["Skills of EMP-000001?"]}[stop])
@@ -137,13 +150,22 @@ def test_chat_closes_resources_and_reset_preserves_requests(monkeypatch, capsys,
     ))
     monkeypatch.setattr(cli.GraphDatabase, "driver", driver)
     monkeypatch.setattr("builtins.input", input_reply)
-    assert cli._chat(live=True, allow_paid=True, confirm_gemini_free_tier=False, max_requests=4) == code
+    if stop in ("minimum_budget", "quit"):
+        budget = "2" if stop == "minimum_budget" else "20"
+        monkeypatch.setattr(sys, "argv", ["graphrag", "chat", "--live", "--allow-paid", "--max-requests", budget])
+        with pytest.raises(SystemExit) as error:
+            cli.main()
+        assert error.value.code == code
+    else:
+        assert cli._chat(live=True, allow_paid=True, confirm_gemini_free_tier=False, max_requests=4) == code
     assert events[:2] == ["provider", "driver"] and events[-2:] == ["driver closed", "provider closed"]
-    assert events.count("request") == {"budget": 3, "session_exit": 1}.get(stop, int(double_failure))
-    if stop == "budget":
+    request_counts = {"budget": 3, "minimum_budget": 2, "session_exit": 1}
+    assert events.count("request") == request_counts.get(stop, int(double_failure))
+    if stop in ("budget", "minimum_budget"):
         output = capsys.readouterr()
         assert "Ada is recorded." in output.out
-        assert "requested retrieval target was not authorized" in output.err
+        if stop == "budget":
+            assert "requested retrieval target was not authorized" in output.err
         assert "insufficient request budget" in output.err
         assert events.count("session") == events.count("read") == 1
     elif stop == "session_exit":

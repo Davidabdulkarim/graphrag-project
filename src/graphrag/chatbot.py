@@ -25,6 +25,7 @@ from graphrag.qa_evidence import (
 _LOGGER = logging.getLogger(__name__)
 
 MAX_PROCESS_REQUESTS = 20
+MIN_QUESTION_REQUESTS = 2
 MAX_QUESTION_REQUESTS = 4
 MAX_RETRIEVALS = 3
 MAX_RESOLUTIONS = 4
@@ -1658,7 +1659,7 @@ class Chat:
         """Answer one logical question. The input callback may interrupt a pending clarification."""
         if not _valid_text(text, MAX_QUESTION_BYTES):
             raise ChatError("Enter a nonblank question of at most 2 KiB in UTF-8.")
-        if self.remaining_requests < 2:
+        if self.remaining_requests < MIN_QUESTION_REQUESTS:
             raise ChatError("There is insufficient request budget for retrieval and delivery.")
         question = _Question(self._clock() + ACTIVE_SECONDS)
         try:
@@ -1712,7 +1713,7 @@ class Chat:
             else:
                 raise ChatError(_CLARIFY)
         revision = _Revision(text)
-        while min(self.remaining_requests, MAX_QUESTION_REQUESTS - question.requests) >= 2:
+        while min(self.remaining_requests, MAX_QUESTION_REQUESTS - question.requests) >= MIN_QUESTION_REQUESTS:
             self._time_left(question)
             result = self._exchange(question, revision, reply)
             if isinstance(result, str):
@@ -1910,7 +1911,7 @@ class Chat:
                     return _INSUFFICIENT
             else:
                 staged_read = call.id
-                complete = not staged.omitted_collections
+                complete = not staged.topic_omissions
                 read = question.completed[call.id]
                 collection = _GROUP_COLLECTIONS.get(read.tool)
                 members = frozenset(
