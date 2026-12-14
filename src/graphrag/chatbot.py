@@ -18,7 +18,7 @@ from graphrag.llm.contracts import (
     MAX_TIMEOUT_SECONDS, SUBMIT_ANSWER, Provider, ProviderError, ToolCall, validate_tool_arguments,
 )
 from graphrag.qa_evidence import (
-    EvidenceLedger, EvidenceLimit, EvidenceProjectionError, RetrievalResult, StagedEvidence, display_text,
+    EvidenceLedger, EvidenceLimit, EvidenceProjectionError, EvidenceView, RetrievalResult, StagedEvidence, display_text,
     prepare_evidence,
 )
 
@@ -48,7 +48,7 @@ _NON_NAME_WORDS = frozenset(
     "about skills projects staffing reports technologies context organization related".split()
 )
 _TOPIC = (r"recorded skill coverage|skill requirements|skills|projects|technologies|"
-          r"(?:direct )?reports|staffing|context|organization|dependencies")
+          r"management chain|(?:direct )?reports|staffing|context|organization|dependencies")
 _TOPICS = rf"(?:{_TOPIC})(?:\s+and\s+(?:{_TOPIC}))*"
 _TOPIC_CLAUSE = re.compile(rf"(?:show |list )?(?:the )?({_TOPICS}) (?:for|of) (.+)", re.I)
 _POSSESSIVE_CLAUSE = re.compile(rf"(?:show |list )?(.+?)['’]s ({_TOPICS})", re.I)
@@ -64,6 +64,7 @@ _TOPIC_TO_TOOL = {
         "skills": _EMPLOYEE_SKILLS, "projects": "get_employee_projects",
         "technologies": "get_employee_technologies", "reports": "get_direct_reports",
         "direct reports": "get_direct_reports", "organization": "get_employee_organization",
+        "management chain": "get_management_chain",
     },
     "Project": {
         "staffing": "get_project_staffing", "dependencies": "get_project_dependencies",
@@ -76,6 +77,13 @@ _TOPIC_COLLECTIONS = {
     ("Project", "skill requirements"): frozenset({"requirements"}),
     ("Project", "technologies"): frozenset({"technologies"}),
     ("Department", "projects"): frozenset({"projects"}),
+}
+_SINGLE_COLLECTION_TOOLS = {
+    _EMPLOYEE_SKILLS: frozenset({"skills"}),
+    "get_employee_projects": frozenset({"assignments"}),
+    "get_employee_technologies": frozenset({"technologies"}),
+    "get_direct_reports": frozenset({"reports"}),
+    "get_management_chain": frozenset({"hops"}),
 }
 _GROUP_COLLECTIONS = {"get_project_staffing": "assignments", "get_direct_reports": "reports"}
 _STOP_NOTICES = {
@@ -264,7 +272,6 @@ class _Question:
     reused_names: dict[tuple[_Target, str], _ReusedName] = field(default_factory=dict)
     origins: dict[str, set[str]] = field(default_factory=dict)
     omissions: bool = False
-    projection_omissions: bool = False
 
     def commit_binding(self, proposed: "_Question") -> None:
         self.cache = proposed.cache
@@ -279,7 +286,6 @@ class _Question:
 
     def restart_exchange(self, correction: _Target) -> None:
         self.omissions = self.ledger.has_delivered_evidence
-        self.projection_omissions = False
         self.ledger = EvidenceLedger(spent_bytes=self.ledger.spent_bytes)
         for reuse in self.reused_names.values():
             anchor = self.completed[reuse.read_id].anchor
@@ -748,9 +754,72 @@ def _uncovered_work(question: _Question, available: set[str]) -> tuple[_Work, ..
 def _requested_reads(question: _Question, available: set[str]) -> dict[str, frozenset[str] | None]:
     requested_reads: dict[str, frozenset[str] | None] = {}
     for work, matches, _ in _match_work(question, available):
+        # A profile from a single-topic tool identifies the subject but does not establish that topic.
+        collections = work.collections if work.collections is not None else _SINGLE_COLLECTION_TOOLS.get(work.tool)
         for read_id in matches:
-            requested_reads[read_id] = _merge_collections(requested_reads.get(read_id, frozenset()), work.collections)
+            requested_reads[read_id] = _merge_collections(requested_reads.get(read_id, frozenset()), collections)
     return requested_reads
+
+
+def _requested_evidence(
+    question: _Question, requested_reads: dict[str, frozenset[str] | None],
+) -> Iterator[tuple[str, frozenset[str] | None, EvidenceView]]:
+    for read_id, read in question.completed.items():
+        if read_id not in requested_reads:
+            continue
+        collections = requested_reads[read_id]
+        evidence = question.ledger.delivered_evidence(read_id, anchor=read.anchor, collections=collections)
+        if evidence is not None:
+            yield read_id, collections, evidence
+
+
+def _empty_excerpts(evidence: EvidenceView, *, subject: rm.EntityIdentity | None = None) -> tuple[str, ...]:
+    who = f" for {display_text(subject.label)} {display_text(subject.business_id)}" if subject is not None else ""
+    return tuple(
+        f"No {collection.replace('_', ' ')} recorded{who}. [{evidence.anchor_ref}]"
+        for collection in evidence.empty_collections
+    )
+
+
+def _scope_model_answer(
+    question: _Question, answer: tools.ValidatedSubmission, requested_reads: dict[str, frozenset[str] | None],
+) -> tools.ValidatedSubmission:
+    if answer.status != tools.TerminalStatus.ANSWERED:
+        return answer
+
+    relevant: dict[str, tuple[str, ...]] = {}
+    fact_subjects: dict[str, rm.EntityIdentity] = {}
+    anchor_subjects: dict[str, rm.EntityIdentity] = {}
+    for read_id, collections, evidence in _requested_evidence(question, requested_reads):
+        subject = question.completed[read_id].anchor
+        excerpts = question.ledger.excerpts(evidence.citations, collections=collections)
+        relevant.update((ref, (line,)) for ref, line in zip(evidence.citations, excerpts, strict=True))
+        fact_subjects.update(dict.fromkeys(evidence.citations, subject))
+        if evidence.anchor_ref is not None:
+            anchor_subjects[evidence.anchor_ref] = subject
+            if empty := _empty_excerpts(evidence, subject=subject):
+                relevant[evidence.anchor_ref] = relevant.get(evidence.anchor_ref, ()) + empty
+                fact_subjects[evidence.anchor_ref] = subject
+    if not relevant:
+        return tools.ValidatedSubmission(tools.TerminalStatus.INSUFFICIENT_EVIDENCE, answer.mode)
+
+    if answer.mode == tools.TerminalMode.NORMAL:
+        statements = []
+        for statement in answer.statements:
+            supporting_subjects = {fact_subjects[ref] for ref in statement.evidence_refs if ref in fact_subjects}
+            if all(
+                ref in fact_subjects or anchor_subjects.get(ref) in supporting_subjects
+                for ref in statement.evidence_refs
+            ):
+                statements.append(statement)
+        if not statements:
+            return tools.ValidatedSubmission(tools.TerminalStatus.INSUFFICIENT_EVIDENCE, answer.mode)
+        return replace(answer, statements=tuple(statements))
+
+    chosen = set(answer.excerpt_refs).intersection(relevant)
+    # A model selection made entirely outside the requested scope cannot displace the relevant evidence.
+    references = tuple(ref for ref in relevant if not chosen or ref in chosen)
+    return replace(answer, excerpts=tuple(line for ref in references for line in relevant[ref]), excerpt_refs=references)
 
 
 def _render_delivered_answer(
@@ -760,19 +829,15 @@ def _render_delivered_answer(
     sections: dict[rm.EntityIdentity, list[str]] = {}
     headings: dict[rm.EntityIdentity, str] = {}
     cited = []
-    for read_id, read in question.completed.items():
-        if read_id not in requested_reads:
+    supported = False
+    for read_id, collections, evidence in _requested_evidence(question, requested_reads):
+        if not (evidence.citations or evidence.empty_collections or evidence.missing_collections):
             continue
-        collections = requested_reads[read_id]
-        evidence = question.ledger.delivered_evidence(read_id, anchor=read.anchor, collections=collections)
-        if evidence is None or not (evidence.citations or evidence.empty_collections or evidence.missing_collections):
-            continue
+        supported |= bool(evidence.citations or evidence.empty_collections)
+        read = question.completed[read_id]
         lines = sections.setdefault(read.anchor, [])
         lines.extend(question.ledger.excerpts(evidence.citations, collections=collections))
-        lines.extend(
-            f"No {collection.replace('_', ' ')} recorded. [{evidence.anchor_ref}]"
-            for collection in evidence.empty_collections
-        )
+        lines.extend(_empty_excerpts(evidence))
         for collection in evidence.missing_collections:
             topic = collection.replace("_", " ")
             if evidence.anchor_ref is None:
@@ -784,7 +849,7 @@ def _render_delivered_answer(
             cited.append(evidence.anchor_ref)
         if read_id in reused_reads and evidence.display_name is not None:
             headings[read.anchor] = evidence.display_name
-    if not cited:
+    if not supported:
         answer = tools.ValidatedSubmission(tools.TerminalStatus.INSUFFICIENT_EVIDENCE, context.mode)
         return tools.render_submission(answer), answer
 
@@ -1686,11 +1751,10 @@ class Chat:
             planned = staged_binding or question
             uncovered = _uncovered_work(planned, available)
             pending_employee = planned.pending_employee
-            requested_reads = _requested_reads(planned, available) if planned.reused_names else None
-            projection_omissions = (
-                question.projection_omissions if requested_reads is None
-                else any(not _read_covers(planned.completed[read_id], selection)
-                         for read_id, selection in requested_reads.items())
+            requested_reads = _requested_reads(planned, available)
+            projection_omissions = any(
+                not _read_covers(planned.completed[read_id], selection)
+                for read_id, selection in requested_reads.items()
             )
             context = tools.TerminalContext.from_omission_relevance(
                 database_finalizing or question.omissions or bool(uncovered) or pending_employee is not None
@@ -1728,9 +1792,10 @@ class Chat:
             staged_read = None
             staged_binding = None
             if answer is not None:
-                if requested_reads is not None:
+                if question.reused_names:
                     output, answer = _render_delivered_answer(question, requested_reads=requested_reads, context=context)
                 else:
+                    answer = _scope_model_answer(question, answer, requested_reads)
                     output = tools.render_submission(answer)
                 if database_finalizing:
                     self._time_left(question)
@@ -1845,10 +1910,7 @@ class Chat:
                     return _INSUFFICIENT
             else:
                 staged_read = call.id
-                # Without an application-verified relevance decision, omissions are uncertain.
                 complete = not staged.omitted_collections
-                if not complete:
-                    question.projection_omissions = True
                 read = question.completed[call.id]
                 collection = _GROUP_COLLECTIONS.get(read.tool)
                 members = frozenset(

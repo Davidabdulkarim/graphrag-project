@@ -216,8 +216,11 @@ def test_chat_delivers_first_rows_during_native_terminal_request(adapter, monkey
             return
         output = chat.ask(question, lambda _: pytest.fail("Unexpected prompt"))
     if database_recovery:
-        assert output.startswith(f"Partial answer\n- [{references[0]}]")
-        assert output.endswith("A database read failed, so some requested information is unavailable.")
+        assert output.splitlines() == [
+            "Partial answer",
+            f"- No skills recorded for Employee {identity.business_id}. [{references[0]}]",
+            "A database read failed, so some requested information is unavailable.",
+        ]
         assert chat.focus == () and len(requests) == 3 and reads == [failed_name]
     else:
         assert output == f"- Ada is recorded as an Engineer. [{references[0]}]"

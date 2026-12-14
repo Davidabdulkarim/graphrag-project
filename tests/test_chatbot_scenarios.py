@@ -360,8 +360,8 @@ def test_partial_answer_survives_database_failure(
         harness.operations[successful_tool].assert_not_called()
     else:
         output = chat.ask(question, unexpected_reply)
-        assert output.startswith("Partial answer\n- [E.")
-        assert ADA.business_id in output
+        collection = "skills" if successful_tool == SKILLS else "assignments"
+        assert output.startswith(f"Partial answer\n- No {collection} recorded for Employee {ADA.business_id}. [E.")
         assert output.endswith("A database read failed, so some requested information is unavailable.")
         assert "Simulated temporary database failure" not in output
         harness.operations[successful_tool].assert_called_once()

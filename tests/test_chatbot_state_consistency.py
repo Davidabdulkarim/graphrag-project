@@ -251,14 +251,14 @@ def test_changed_skills_are_read_fresh(
         return rows
 
     def first_answer(_, result, __):
-        verify(result, before)
+        rows = verify(result, before)
 
         saved["citations"] = [
             row["evidence_ref"]
             for row in result.payload["records"]
         ]
 
-        return terminal(result=result)
+        return terminal(citation=rows[0]["evidence_ref"]) if rows else terminal(result=result)
 
     def second_answer(_, result, __):
         rows = verify(result, after)
@@ -789,26 +789,31 @@ def test_changed_project_relationships_are_read_fresh(
         }
 
         assert len(rows) == len(expected)
+        return rows
 
     def first_answer(_, result, __):
-        verify(result, before)
+        rows = verify(result, before)
 
         saved["citations"] = [
             row["evidence_ref"]
             for row in result.payload["records"]
         ]
 
-        return terminal(result=result)
+        return terminal(citation=rows[0]["evidence_ref"]) if rows else terminal(result=result)
 
     def second_answer(_, result, __):
-        verify(result, after)
+        rows = verify(result, after)
 
         ledger = observed_questions[-1].ledger
 
         for reference in saved["citations"]:
             assert not ledger.has_citation(reference)
 
-        return terminal(result=result)
+        if not rows:
+            return terminal(result=result)
+        answer = terminal(citation=rows[0]["evidence_ref"])
+        answer.arguments["statements"][0]["evidence_refs"] = [row["evidence_ref"] for row in rows]
+        return answer
 
     chat = harness.chat(
         [
@@ -841,7 +846,7 @@ def test_changed_project_relationships_are_read_fresh(
     ].call_count == 2
 
     assert harness.resolve.call_count == 2
-    assert chat.focus == (ADA,)
+    assert chat.focus == ((ADA, *after) if len(after) == 1 else (ADA,))
     assert not harness.session_open
 
 # ==================================================
