@@ -376,22 +376,21 @@ class _FoundRead:
     binding: _Question
 
 
-def _scope_parts(text: str) -> tuple[str, ...]:
-    """Split only at top-level list or clause separators."""
-    parts = []
+def _scope_spans(text: str) -> Iterator[tuple[int, int]]:
+    """Keep offsets so candidate clauses retain their original punctuation."""
     start = 0
     for token in _SCOPE_PART.finditer(text):
         if token[0][0] not in '"(':
-            piece = text[start:token.start()].strip()
-            if piece or token[0] == ",":
-                parts.append(piece)
+            if text[start:token.start()].strip() or token[0] == ",":
+                yield start, token.start()
             start = token.end()
-    return (*parts, text[start:].strip())
+    yield start, len(text)
 
 
 def _scope_operands(text: str) -> tuple[_Target | str, ...]:
     operands = []
-    for part in _scope_parts(text):
+    for start, end in _scope_spans(text):
+        part = text[start:end].strip()
         if match := _TYPED_NAME.fullmatch(part):
             operands.append(_Target(match[1].title(), "full_name", match[2]))
         elif _DATASET_ID.fullmatch(part):
@@ -411,6 +410,8 @@ def _merge_collections(left: frozenset[str] | None, right: frozenset[str] | None
 def _topic_work(operand: _Target | str, topic: str, *, label=None) -> tuple[_Work, ...]:
     topics = set(re.split(r"\s+and\s+", topic.casefold()))
     if isinstance(operand, _Target):
+        if label is not None and operand.label != label:
+            return ()
         label = operand.label
     group = topics >= {"staffing", "skills"}
     if group:
@@ -444,6 +445,8 @@ def _topic_work(operand: _Target | str, topic: str, *, label=None) -> tuple[_Wor
 
 def _scope_clause(text: str) -> _Scope | None:
     topic = None
+    label = None
+    dependent = False
     assignments_only = False
     if match := _TOPIC_CLAUSE.fullmatch(text):
         topic, operands = match.groups()
@@ -454,25 +457,22 @@ def _scope_clause(text: str) -> _Scope | None:
         operands = have or recorded or context
     elif match := re.fullmatch(r"(?:explain|summarize) (.+)", text, re.I):
         operands = match[1]
-    elif match := re.fullmatch(r"who (works on|reports to) (.+)|where does (.+) work", text, re.I):
-        relation, subject, employment = match.groups()
-        operands = subject or employment
-        if relation:
-            assignments_only = relation.casefold() == "works on"
-            topic = "staffing" if assignments_only else "reports"
-        else:
-            subjects = _scope_operands(operands)
-            if not subjects or any(isinstance(item, _Target) and item.label != "Employee" for item in subjects):
-                return None
-            return _Scope(tuple(
-                _Work(item, "get_employee_organization", label="Employee") for item in subjects
-            ))
+    elif match := re.fullmatch(
+        r"who (works on|reports to) (.+?)(?:,? and (what skills are recorded|what skills do they have))?", text, re.I,
+    ):
+        relation, operands, follow_up = match.groups()
+        dependent = follow_up is not None
+        assignments_only = relation.casefold() == "works on"
+        topic = "staffing" if assignments_only else "reports"
+    elif match := re.fullmatch(r"where does (.+) work", text, re.I):
+        operands = match[1]
+        topic = "organization"
+        label = "Employee"
     else:
         return None
     # Parentheses are accepted only as an explicit reference annotation.
     annotation = re.fullmatch(r'(.+?)\s+\(([^()]*)\)', operands)
     assertions = ()
-    label = None
     if annotation:
         subjects = _scope_operands(annotation[1])
         aliases = _scope_operands(annotation[2])
@@ -480,7 +480,7 @@ def _scope_clause(text: str) -> _Scope | None:
             return None
         root, = subjects
         if isinstance(root, str):
-            label = aliases[0].label
+            label = label or aliases[0].label
             if label == "Department":
                 return None
             root = _Target(label, "full_name", root)
@@ -491,7 +491,7 @@ def _scope_clause(text: str) -> _Scope | None:
             assertions = ((root, *aliases),)
     else:
         subjects = _scope_operands(operands)
-    if not subjects:
+    if not subjects or (dependent and len(subjects) != 1):
         return None
     work = []
     for subject in subjects:
@@ -500,8 +500,55 @@ def _scope_clause(text: str) -> _Scope | None:
             return None
         if assignments_only:
             items = tuple(replace(item, collections=_PROJECT_ASSIGNMENTS) for item in items)
+        if dependent:
+            items = tuple(replace(item, group_skills=True) for item in items)
         work.extend(items)
     return _Scope(tuple(work), assertions=assertions, list_requested=text.casefold().startswith("list "))
+
+
+def _coordinated_scope(body: str) -> _Scope | None:
+    spans = tuple(_scope_spans(body))
+    parts = [body[start:end].strip() for start, end in spans]
+    if not all(parts):
+        return None
+    commas = {i for i in range(1, len(spans)) if "," in body[spans[i - 1][1]:spans[i][0]]}
+    operands = {i for i, part in enumerate(parts) if _scope_operands(part)}
+    topics = {i for i, part in enumerate(parts) if re.fullmatch(_TOPIC, part, re.I)}
+    # A comma before an operand may be part of a list ("A, B, and C").
+    # Only prefer it as a clause boundary if it is isolated.
+    boundaries = {i for i in commas if i not in operands or (i - 1 not in commas and i + 1 not in commas)}
+    # Work backwards so every possible boundary has a fully parsed remainder.
+    # None marks a suffix with conflicting assignments of topics to targets.
+    suffixes: dict[int, _Scope | None] = {len(spans): _Scope(())}
+    for start in reversed(range(len(spans))):
+        best = None
+        priority = -1
+        for end in reversed(suffixes):
+            candidate = body[spans[start][0]:spans[end - 1][1]].strip()
+            clause = _scope_clause(candidate)
+            if clause is None:
+                continue
+            rank = int(end in boundaries)
+            if rank >= priority:
+                rest = suffixes[end]
+                combined = None if rest is None else _Scope(
+                    clause.work + rest.work, assertions=clause.assertions + rest.assertions,
+                    list_requested=clause.list_requested or rest.list_requested,
+                )
+                if rank > priority:
+                    best = combined
+                elif best is not None and (
+                    combined is None or best.assertions != combined.assertions
+                    or best.list_requested != combined.list_requested or set(best.work) != set(combined.work)
+                ):
+                    best = None
+                priority = rank
+            # Only a standalone topic or operand can also extend this clause.
+            if end not in operands and end not in topics:
+                break
+        if priority >= 0:
+            suffixes[start] = best
+    return suffixes.get(0)
 
 
 def _requested_scope(text: str) -> _Scope | None:
@@ -520,60 +567,24 @@ def _requested_scope(text: str) -> _Scope | None:
         excluded = re.fullmatch(
             r"show skills without explaining ((?-i:PRJ-[0-9]{6,}))", rest, re.I,
         )
-        if clause := _FOCUS_CLAUSE.fullmatch(rest):
-            works = _topic_work(_Target(label, "id", ""), clause[1])
-            if works:
-                return _Scope((), focus_work=works, list_requested=rest.casefold().startswith("list "))
-            return None
         if label == "Employee" and excluded:
             return _Scope(
                 (), focus_work=(_Work(_Target(label, "id", ""), _EMPLOYEE_SKILLS),), excluded_project=excluded[1],
             )
-        if label == "Employee":
-            mixed = re.fullmatch(r"show skills and (?:explain|summarize) (.+)", rest, re.I)
-            if mixed:
-                operands = _scope_operands(mixed[1])
-                if len(operands) == 1 and isinstance(operands[0], _Target) and operands[0].label == "Project":
-                    focus_work = (_Work(_Target(label, "id", ""), _EMPLOYEE_SKILLS),)
-                    return _Scope((_Work(operands[0]),), focus_work=focus_work)
+        explicit = ()
+        if label == "Employee" and (mixed := re.fullmatch(r"(.+?) and (?:explain|summarize) (.+)", rest, re.I)):
+            rest, project = mixed.groups()
+            operands = _scope_operands(project)
+            if len(operands) != 1 or not isinstance(operands[0], _Target) or operands[0].label != "Project":
+                return None
+            explicit = (_Work(operands[0]),)
+        if clause := _FOCUS_CLAUSE.fullmatch(rest):
+            works = _topic_work(_Target(label, "id", ""), clause[1])
+            if works:
+                return _Scope(explicit, focus_work=works, list_requested=rest.casefold().startswith("list "))
         return None
 
-    dependent = re.fullmatch(
-        r"who (works on|reports to) (.+?),? and "
-        r"(?:what skills are recorded|what skills do they have)", body, re.I,
-    )
-    if dependent:
-        operands = _scope_operands(dependent[2])
-        label = "Project" if dependent[1].casefold() == "works on" else "Employee"
-        if len(operands) == 1 and isinstance(operands[0], _Target) and operands[0].label == label:
-            parent = _PROJECT_STAFFING if label == "Project" else "get_direct_reports"
-            collections = _PROJECT_ASSIGNMENTS if label == "Project" else None
-            return _Scope((_Work(operands[0], parent, group_skills=True, collections=collections),))
-        return None
-
-    if scope := _scope_clause(body):
-        return scope
-    work = []
-    assertions = []
-    list_requested = False
-    pending = ""
-    for part in _scope_parts(body):
-        if not part:
-            return None
-        if (previous := _scope_clause(pending)) and _scope_clause(part):
-            work.extend(previous.work)
-            assertions.extend(previous.assertions)
-            list_requested |= previous.list_requested
-            pending = part
-        else:
-            pending = f"{pending} and {part}" if pending else part
-    ending = _scope_clause(pending)
-    if ending is None:
-        return None
-    return _Scope(
-        (*work, *ending.work), assertions=(*assertions, *ending.assertions),
-        list_requested=list_requested or ending.list_requested,
-    )
+    return _scope_clause(body) or _coordinated_scope(body)
 
 
 def _authorization_text(text: str) -> str:

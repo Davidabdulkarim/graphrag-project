@@ -525,6 +525,182 @@ def test_scope_keeps_semantic_obligations(text, expected):
         assert {(work.tool, work.group_skills) for work in scope.work} == expected
 
 
+@pytest.mark.parametrize("later", [
+    "projects and technologies for EMP-000002",
+    "list projects and technologies of EMP-000002",
+    "what projects and technologies does EMP-000002 have",
+    "what projects and technologies are recorded for EMP-000002",
+    "EMP-000002's projects and technologies",
+])
+def test_scope_preserves_coordinated_topics_in_any_clause(later):
+    first = "Show skills for EMP-000001"
+    expected = {(ADA.business_id, SKILLS), (GRACE.business_id, PROJECTS),
+                (GRACE.business_id, "get_employee_technologies")}
+    for text in (f"{first} and {later}", f"{later}, and {first}"):
+        scope = chatbot._requested_scope(text)
+        assert scope is not None
+        assert {(item.operand.literal, item.tool) for item in scope.work} == expected
+        assert scope.list_requested == later.startswith("list ")
+
+
+@pytest.mark.parametrize("text,project_target", [
+    ("EMP-000001's skills, and projects and technologies for EMP-000002", GRACE),
+    ("EMP-000001's skills and projects, and technologies for EMP-000002", ADA),
+])
+def test_coordinated_possessive_scope_respects_comma(text, project_target):
+    scope = chatbot._requested_scope(text)
+    assert scope is not None
+    assert {(item.operand.literal, item.tool) for item in scope.work} == {
+        (ADA.business_id, SKILLS), (project_target.business_id, PROJECTS),
+        (GRACE.business_id, "get_employee_technologies"),
+    }
+
+
+def test_coordinated_operand_list_ends_before_possessive_clause():
+    scope = chatbot._requested_scope("Skills for Ada Ng and Grace Hopper, and EMP-000002's projects")
+    assert scope is not None
+    assert [item.operand for item in scope.work if item.tool == SKILLS] == ["Ada Ng", "Grace Hopper"]
+    project, = [item for item in scope.work if item.tool == PROJECTS]
+    assert project.operand.literal == GRACE.business_id
+
+
+def test_coordinated_scope_does_not_split_at_an_oxford_comma():
+    first = "Show skills for EMP-000001, EMP-000002, and EMP-000003"
+    last = "EMP-000002's projects"
+    assert chatbot._requested_scope(f"{first} and {last}") is None
+    scope = chatbot._requested_scope(f"{first}, and {last}")
+    assert scope is not None
+    assert scope.work == chatbot._requested_scope(first).work + chatbot._requested_scope(last).work
+
+
+@pytest.mark.parametrize("text", [
+    "Skills for EMP-000001 and who reports to EMP-000002 and what skills do they have?",
+    "Who reports to EMP-000002 and what skills do they have and skills for EMP-000001?",
+])
+def test_coordinated_scope_binds_follow_up_to_its_group(text):
+    scope = chatbot._requested_scope(text)
+    assert scope is not None
+    assert {(item.operand.literal, item.tool, item.group_skills) for item in scope.work} == {
+        (ADA.business_id, SKILLS, False), (GRACE.business_id, "get_direct_reports", True),
+    }
+
+
+def test_coordinated_clauses_preserve_lists_quoted_names_and_annotations():
+    scope = chatbot._requested_scope(
+        'Show skills for EMP-000001 and EMP-000002, list staffing and skills for project "Research and Development" '
+        '(PRJ-000001) and organization and projects for DEP-000001'
+    )
+    assert scope is not None and scope.list_requested
+    assert [(item.operand.literal, item.tool, item.group_skills) for item in scope.work] == [
+        (ADA.business_id, SKILLS, False), (GRACE.business_id, SKILLS, False),
+        ("Research and Development", STAFFING, True),
+        ("DEP-000001", "get_department_organization", False),
+        ("DEP-000001", "get_department_organization", False),
+    ]
+    assert scope.assertions[0][1].literal == PROJECT.business_id
+    assert {item.collections for item in scope.work[-2:]} == {None, frozenset({"projects"})}
+
+
+@pytest.mark.parametrize("relation, name, parent, anchor", [
+    ("reports to", "Ada Ng", "get_direct_reports", ADA),
+    ("works on", "Platform", STAFFING, PROJECT),
+])
+@pytest.mark.parametrize("suffix", ["what skills do they have", "what skills are recorded"])
+def test_bare_group_name_requires_confirmation_before_membership_read(
+    harness, monkeypatch, relation, name, parent, anchor, suffix,
+):
+    if anchor == PROJECT:
+        staff_project(harness, GRACE)
+        operation = harness.operations[STAFFING]
+    else:
+        label, _, description = chatbot.tools._RETRIEVAL[parent]
+        operation = Mock(return_value=rm.DirectReportsResult(
+            rm.LookupStatus.FOUND, candidate(ADA).summary,
+            (rm.DirectReport(candidate(GRACE).summary, rm.EdgeEvidence(GRACE, "REPORTS_TO", ADA)),),
+        ))
+        monkeypatch.setitem(chatbot.tools._RETRIEVAL, parent, (label, operation, description))
+    harness.resolve.side_effect = [
+        rm.EntityResolutionResult(FOUND, (candidate(identity),)) for identity in (anchor, anchor, GRACE)
+    ]
+
+    def confirm(prompt):
+        assert not harness.session_open
+        if operation.called:
+            assert anchor == ADA and GRACE.business_id in prompt and ADA.business_id not in prompt
+            harness.operations[SKILLS].assert_not_called()
+        else:
+            assert anchor.business_id in prompt and "Restate" not in prompt
+        return "1"
+
+    def follow(_, result, __):
+        member = result.payload["records"][1]["fact"]["edge"]["source"]["entity_ref"]
+        return retrieve(member, kind="entity_ref", call_id="member")
+
+    chat = harness.chat([
+        retrieve(name, kind="full_name", name=parent), follow, lambda _, result, __: terminal(result=result),
+    ])
+    output = chat.ask(f"Who {relation} {name}, and {suffix}?", confirm)
+    assert_complete_evidence(output)
+    assert "No skills recorded" in output and GRACE.business_id in output
+    assert [call.kwargs["match_by"] for call in harness.resolve.call_args_list] == ["full_name", "id", "id"]
+    operation.assert_called_once_with(harness, anchor.business_id)
+    harness.operations[SKILLS].assert_called_once_with(harness, GRACE.business_id)
+
+
+@pytest.mark.parametrize("text", [
+    "Who reports to PRJ-000001 and what skills do they have?",
+    "Who works on employee \"Ada Ng\" and what skills are recorded?",
+    "Who works on Platform (EMP-000001) and what skills are recorded?",
+    "Where does Platform (PRJ-000001) work?",
+    "Who reports to Ada Ng and Grace Hopper, and what skills do they have?",
+    "EMP-000001's skills and projects and technologies for EMP-000002",
+    "Show skills for EMP-000001 and projects and technologies for EMP-000002 and unsupported topic here",
+    "Show skills for EMP-000001 and projects and technologies for PRJ-000001",
+])
+def test_invalid_coordinated_scope_is_rejected_as_a_whole(text):
+    assert chatbot._requested_scope(text) is None
+
+
+@pytest.mark.parametrize("text,tool,group", [
+    ("Where does Ada Ng (EMP-000001) work?", "get_employee_organization", False),
+    ("Who reports to Ada Ng (EMP-000001) and what skills do they have?", "get_direct_reports", True),
+    ("Who works on Platform (PRJ-000001), and what skills are recorded?", STAFFING, True),
+])
+def test_relation_scope_preserves_name_assertions(text, tool, group):
+    scope = chatbot._requested_scope(text)
+    work, = scope.work
+    assert work.tool == tool and work.group_skills == group
+    assert scope.assertions[0][0].literal == work.operand
+    assert scope.assertions[0][1].label == work.label
+
+
+def test_coordinated_focus_topics_keep_explicit_project_separate(harness):
+    chat = harness.chat([
+        retrieve(ADA.business_id), retrieve(ADA.business_id, name=PROJECTS, call_id="projects"),
+        retrieve(PROJECT.business_id, name=CONTEXT, call_id="context"), lambda _, data, __: terminal(result=data),
+    ])
+    chat.focus = (ADA,)
+    output = chat.ask("For the same employee, show skills and projects and explain PRJ-000001", unexpected_reply)
+    assert_complete_evidence(output)
+    assert "No skills recorded" in output and "No assignments recorded" in output and "Platform" in output
+
+
+def test_coordinated_later_clause_reads_each_topic_for_correct_employee(harness, monkeypatch):
+    tool = "get_employee_technologies"
+    label, _, description = chatbot.tools._RETRIEVAL[tool]
+    operation = Mock(return_value=rm.EmployeeTechnologiesResult(rm.LookupStatus.FOUND, candidate(GRACE).summary))
+    monkeypatch.setitem(chatbot.tools._RETRIEVAL, tool, (label, operation, description))
+    chat = harness.chat([
+        retrieve(ADA.business_id), retrieve(GRACE.business_id, name=PROJECTS, call_id="projects"),
+        retrieve(GRACE.business_id, name=tool, call_id="technologies"), lambda _, data, __: terminal(result=data),
+    ])
+    output = chat.ask("Show skills for EMP-000001 and projects and technologies for EMP-000002", unexpected_reply)
+    assert_complete_evidence(output)
+    harness.operations[SKILLS].assert_called_once_with(harness, ADA.business_id)
+    harness.operations[PROJECTS].assert_called_once_with(harness, GRACE.business_id)
+    operation.assert_called_once_with(harness, GRACE.business_id)
+
+
 @pytest.mark.parametrize(("topic", "tool", "collection"), [
     ("projects", PROJECTS, "assignments"),
     ("technologies", "get_employee_technologies", "technologies"),
