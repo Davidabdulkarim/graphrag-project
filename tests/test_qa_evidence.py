@@ -138,6 +138,36 @@ def _keys(value):
             yield from _keys(child)
 
 
+@pytest.mark.parametrize("shortfall", [0, 1])
+def test_scoped_delivery_uses_remaining_question_budget_and_only_registers_selected_facts(shortfall):
+    client = rm.ProjectClient(
+        "C-1", "Client", "Software", "Sweden", edge("Project", "PRJ-1", "DELIVERED_FOR", "Client", "C-1"),
+    )
+    result = rm.ProjectContextResult(
+        FOUND, PROJECT, clients=(client,), requirements=(REQUIREMENT,), clients_truncated=True,
+        issues=(ISSUE, rm.DataIssue(rm.IssueCode.MISSING_TECHNOLOGIES_USED, 1)),
+        rejected_collections=frozenset({"clients"}),
+    )
+    prepared = evidence.prepare_evidence(result)
+    selection = frozenset({"requirements"})
+    baseline = evidence.EvidenceLedger().stage_result(call(), prepared, collections=selection)
+    ledger = evidence.EvidenceLedger(spent_bytes=evidence.MAX_QUESTION_BYTES - baseline.size + shortfall)
+    staged = ledger.stage_result(call(), prepared, collections=selection)
+    payload = staged.result.payload
+    expected = ["anchor"] if shortfall else ["anchor", "requirements"]
+    assert [row["collection"] for row in payload["records"]] == expected
+    assert payload["source_truncated"] == {"requirements": False}
+    assert payload["application_truncated"] == {"anchor": False, "requirements": bool(shortfall)}
+    assert payload["issues"] == [{"code": str(ISSUE.code), "count": ISSUE.count}]
+    assert not staged.diagnostic_omissions and not staged.empty_collections
+    ledger.mark_submitted(staged)
+    ledger.mark_delivered(staged)
+    identities = {ledger.resolve_entity_ref(ref) for ref in staged.entity_references}
+    assert identities == ({REQUIRES.source} if shortfall else {REQUIRES.source, REQUIRES.target})
+    assert not ledger.has_citation(payload["records"][0]["evidence_ref"][:-4] + "0003")
+    assert ledger.remaining_bytes >= 0
+
+
 def test_record_limit_and_round_robin_with_independent_source_flags(monkeypatch):
     monkeypatch.setattr(evidence, "MAX_TOOL_BYTES", 40_000)
     dependency = rm.ProjectDependency(OTHER_PROJECT, edge("Project", "PRJ-1", "DEPENDS_ON", "Project", "PRJ-2"))

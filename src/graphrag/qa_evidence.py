@@ -517,10 +517,25 @@ class EvidenceLedger:
 
     def stage_result(
         self, call: ToolCall, prepared: PreparedEvidence, *, target_corrected: bool = False,
+        collections: frozenset[str] | None = None,
     ) -> StagedEvidence | EvidenceLimit:
         self._check_stage(call)
         metadata = json.loads(prepared._candidate_pool)
         records = metadata.pop("records")
+        omissions = prepared._diagnostic_omissions
+        empty = prepared._empty_collections
+        if collections is not None:
+            # Select from the full validated pool before either delivery budget is applied.
+            allowed = collections | {"anchor"}
+            records = [row for row in records if row["collection"] in allowed]
+            for field in ("source_truncated", "application_truncated"):
+                metadata[field] = {key: value for key, value in metadata[field].items() if key in allowed}
+            metadata["issues"] = [
+                issue for issue in metadata["issues"]
+                if issue["code"] not in _ISSUE_COLLECTIONS or _issue_matches(issue["code"], allowed)
+            ]
+            omissions = omissions & allowed
+            empty = tuple(key for key in empty if key in collections)
         if target_corrected:
             metadata["target_corrected"] = True
         limit = min(MAX_TOOL_BYTES, self.remaining_bytes)
@@ -540,7 +555,7 @@ class EvidenceLedger:
         if len(encoded) > limit:
             raise EvidenceProjectionError("Final evidence exceeds the payload budget.")
         self._staged = StagedEvidence(
-            call.id, call.name, encoded, prepared._diagnostic_omissions, prepared._empty_collections,
+            call.id, call.name, encoded, omissions, empty,
         )
         return self._staged
 

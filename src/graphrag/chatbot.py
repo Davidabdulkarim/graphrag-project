@@ -261,6 +261,7 @@ class _CompletedRead:
     members_known: bool = True
     scope: _Target | None = None
     covered_collections: frozenset[str] = frozenset()
+    answer_collections: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -825,6 +826,16 @@ def _citation_collections(work: _Work) -> frozenset[str] | None:
     return work.collections if work.collections is not None else _SINGLE_COLLECTION_TOOLS.get(work.tool)
 
 
+def _delivery_collections(question: _Question, read: _CompletedRead) -> frozenset[str] | None:
+    selection: frozenset[str] | None = frozenset()
+    for work, operation in _requested_operations(question, question.delivered):
+        if operation == read.tool and _work_subject(question, work) == read.anchor:
+            selection = _merge_collections(selection, _citation_collections(work))
+    if selection == frozenset():
+        raise ChatError("The requested retrieval target was not authorized. " + _CLARIFY)
+    return selection
+
+
 def _requested_reads(question: _Question, available: set[str]) -> dict[str, frozenset[str] | None]:
     requested_reads: dict[str, frozenset[str] | None] = {}
     for work, matches, _ in _match_work(question, available):
@@ -851,9 +862,15 @@ def _answer_requirements(question: _Question) -> dict[_AnswerRequirement, set[st
     for work, matches, _ in _match_work(question, question.delivered):
         collections = _citation_collections(work)
         subject = _work_subject(question, work)
-        for collection in (None,) if collections is None else sorted(collections):
-            requirement = _AnswerRequirement(subject, work.tool, collection, work.comparison_operand)
-            requirements.setdefault(requirement, set()).update(matches)
+        for read_id in matches or (None,):
+            topics = collections
+            if topics is None and read_id is not None:
+                topics = question.completed[read_id].answer_collections
+            for collection in sorted(topics) if topics else (None,):
+                requirement = _AnswerRequirement(subject, work.tool, collection, work.comparison_operand)
+                reads = requirements.setdefault(requirement, set())
+                if read_id is not None:
+                    reads.add(read_id)
     return requirements
 
 
@@ -2021,10 +2038,13 @@ class Chat:
             correction_pending = None
             prepared = prepare_evidence(result.result)
             self._time_left(question)
-            staged = question.ledger.stage_result(call, prepared, target_corrected=corrected)
-            self._time_left(question)
             if replacement is not None:
                 _record_replacement(result.binding, replacement)
+            selection = _delivery_collections(result.binding, result.read)
+            staged = question.ledger.stage_result(
+                call, prepared, target_corrected=corrected, collections=selection,
+            )
+            self._time_left(question)
             question.commit_binding(result.binding)
             question.completed[call.id] = result.read
             if replacement is not None:
@@ -2042,19 +2062,30 @@ class Chat:
                     return _INSUFFICIENT
             else:
                 staged_read = call.id
-                complete = not staged.topic_omissions
+                payload = staged.result.payload
+                view = staged.evidence_view(anchor=result.read.anchor)
+                # The layout provides a source flag for every list, including empty lists.
+                # Singleton facts only participate when actually delivered.
+                list_collections = frozenset(payload["source_truncated"])
+                answer_collections = frozenset()
+                complete = selection is None and not staged.topic_omissions
+                if selection is None and len(list_collections) > 1:
+                    answer_collections = list_collections.union(
+                        row["collection"] for row in payload["records"] if row["collection"] != "anchor"
+                    )
+                    complete = complete and list_collections <= view.covered_collections
                 read = question.completed[call.id]
                 collection = _GROUP_COLLECTIONS.get(read.tool)
                 members = frozenset(
                     rm.EntityIdentity("Employee", row["fact"]["edge"]["source"]["business_id"])
-                    for row in staged.result.payload["records"] if row["collection"] == collection
+                    for row in payload["records"] if row["collection"] == collection
                 ) if collection else frozenset()
                 missing_assignments = collection == "assignments" and any(
                     issue["code"] == rm.IssueCode.MISSING_ASSIGNMENT
-                    for issue in staged.result.payload["issues"]
+                    for issue in payload["issues"]
                 )
                 question.completed[call.id] = replace(
                     read, complete=complete, members=members, members_known=not missing_assignments,
-                    covered_collections=staged.evidence_view(anchor=read.anchor).covered_collections,
+                    covered_collections=view.covered_collections, answer_collections=answer_collections,
                 )
             final_only |= len(question.reads) >= MAX_RETRIEVALS or not question.ledger.remaining_bytes

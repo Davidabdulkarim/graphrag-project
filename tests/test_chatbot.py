@@ -771,7 +771,78 @@ def test_citations_cannot_hide_an_employee_in_the_displayed_answer(harness):
         assert skill in section
 
 
-@pytest.mark.parametrize("topics", ["Skill requirements and technologies", "Context and skill requirements"])
+@pytest.mark.parametrize("tool, anchor", [(STAFFING, PROJECT), (CONTEXT, rm.EntityIdentity("Project", "PRJ-000002"))])
+def test_delivery_requires_matching_operation_and_subject(tool, anchor):
+    target = chatbot._Target("Project", "id", PROJECT.business_id)
+    work = chatbot._Work(target, CONTEXT, collections=frozenset({"technologies"}))
+    question = chatbot._Question(deadline=60, required=(work,))
+    read = chatbot._CompletedRead(tool, anchor, chatbot._Authorization())
+    with pytest.raises(chatbot.ChatError, match="not authorized"):
+        chatbot._delivery_collections(question, read)
+
+
+def test_technology_delivery_excludes_clients_before_budgeting(harness):
+    technologies = tuple(rm.ProjectTechnology(
+        str(i), "Tech", "Languages",
+        rm.EdgeEvidence(PROJECT, "USES_TECHNOLOGY", rm.EntityIdentity("Technology", str(i))),
+    ) for i in range(8))
+    clients = tuple(rm.ProjectClient(
+        str(i), "Client", "Software", "Sweden",
+        rm.EdgeEvidence(PROJECT, "DELIVERED_FOR", rm.EntityIdentity("Client", str(i))),
+    ) for i in range(8))
+    harness.operations[CONTEXT].side_effect = None
+    harness.operations[CONTEXT].return_value = rm.ProjectContextResult(
+        rm.LookupStatus.FOUND, candidate(PROJECT).summary, clients=clients, technologies=technologies,
+    )
+
+    def finish(declarations, result, _):
+        rows = result.payload["records"]
+        assert [row["collection"] for row in rows] == ["anchor"] + ["technologies"] * 8
+        assert "Current mode is normal" in declarations[-1].description
+        return terminal(citation=rows[1]["evidence_ref"])
+
+    chat = harness.chat([retrieve(PROJECT.business_id, name=CONTEXT), finish])
+    output = chat.ask("Show technologies for PRJ-000001", unexpected_reply)
+    assert_complete_evidence(output)
+    assert output.count("USES_TECHNOLOGY") == 8
+
+
+@pytest.mark.parametrize("case", ["prerequisites", "dependents", "empty", "both_empty", "truncated", "rejected", "unknown"])
+def test_dependency_answer_covers_both_directions(harness, monkeypatch, case):
+    tool = "get_project_dependencies"
+    before = rm.EntityIdentity("Project", "PRJ-000002")
+    after = rm.EntityIdentity("Project", "PRJ-000003")
+    prerequisite = rm.ProjectDependency(candidate(before).summary, rm.EdgeEvidence(PROJECT, "DEPENDS_ON", before))
+    dependent = rm.ProjectDependency(candidate(after).summary, rm.EdgeEvidence(after, "DEPENDS_ON", PROJECT))
+    data = rm.ProjectDependenciesResult(
+        rm.LookupStatus.FOUND, candidate(PROJECT).summary,
+        prerequisites=() if case in ("both_empty", "unknown") else (prerequisite,),
+        dependents=(dependent,) if case in ("prerequisites", "dependents") else (),
+        dependents_truncated=case == "truncated",
+        rejected_collections=frozenset({"dependents"}) if case == "rejected" else frozenset(),
+        issues=(rm.DataIssue(rm.IssueCode.INVALID_DEPENDENCY_EDGE, 1),) if case == "unknown" else (),
+    )
+    label, _, description = chatbot.tools._RETRIEVAL[tool]
+    monkeypatch.setitem(chatbot.tools._RETRIEVAL, tool, (label, Mock(return_value=data), description))
+
+    def finish(declarations, result, _):
+        refs = {row["collection"]: row["evidence_ref"] for row in result.payload["records"]}
+        topic = "dependents" if case == "dependents" else "prerequisites"
+        return terminal(citation=refs.get(topic, refs["anchor"]), excerpts=case in ("truncated", "rejected", "unknown"))
+
+    chat = harness.chat([retrieve(PROJECT.business_id, name=tool), finish], max_requests=2)
+    output = chat.ask("Show dependencies for PRJ-000001", unexpected_reply)
+    if case == "unknown":
+        assert output == chatbot._INSUFFICIENT
+        return
+    assert output.startswith("Partial answer") == (case in ("truncated", "rejected"))
+    assert ("No prerequisites recorded" in output) == (case == "both_empty")
+    assert ("No dependents recorded" in output) == (case in ("empty", "both_empty"))
+    assert (before.business_id in output) == (case != "both_empty")
+    assert (after.business_id in output) == (case in ("prerequisites", "dependents"))
+
+
+@pytest.mark.parametrize("topics", ["Skill requirements and technologies", "Context and skill requirements", "Context"])
 def test_terminal_distinguishes_topics_from_the_same_read(harness, topics):
     requirement = rm.SkillRequirement(
         "S-1", "Required skill", "advanced",
@@ -784,6 +855,7 @@ def test_terminal_distinguishes_topics_from_the_same_read(harness, topics):
     harness.operations[CONTEXT].side_effect = None
     harness.operations[CONTEXT].return_value = rm.ProjectContextResult(
         rm.LookupStatus.FOUND, candidate(PROJECT).summary, requirements=(requirement,), technologies=(technology,),
+        details=rm.ProjectDetails("Project description", None, None, None),
     )
 
     def finish(declarations, result, _):
@@ -795,6 +867,8 @@ def test_terminal_distinguishes_topics_from_the_same_read(harness, topics):
     output = chat.ask(f"{topics} for PRJ-000001?", unexpected_reply)
     assert_complete_evidence(output)
     assert output.count("Required skill") == output.count("Recorded technology") == 1
+    assert ("Project description" in output) == topics.startswith("Context")
+    assert ("No clients recorded" in output) == topics.startswith("Context")
     harness.operations[CONTEXT].assert_called_once()
 
 
@@ -905,7 +979,9 @@ def test_partial_answer_filters_collections_and_unrelated_diagnostics(harness, c
 
     def finish(_, result, __):
         refs = {row["collection"]: row["evidence_ref"] for row in result.payload["records"]}
-        answer = terminal(citation=refs["technologies"], excerpts=True)
+        assert set(refs) == {"anchor", "requirements"}
+        assert "technologies" not in result.payload["source_truncated"]
+        answer = terminal(citation=refs["anchor"], excerpts=True)
         if choose_relevant:
             answer.arguments["excerpt_refs"].append(refs["requirements"])
         return answer
@@ -2044,8 +2120,17 @@ def test_missing_project_manager_only_affects_broad_staffing(harness, assignment
 
 
 @pytest.mark.parametrize("question_kind", ["assignments", "with skills", "staffing"])
-@pytest.mark.parametrize("citation", ["owner", "manager", "assignments"])
-def test_project_assignment_questions_scope_terminal_citations(harness, question_kind, citation):
+@pytest.mark.parametrize("citation", ["anchor", "assignments", "manager", "owner"])
+def test_project_assignment_questions_scope_terminal_citations(harness, monkeypatch, question_kind, citation):
+    inject_extra = question_kind != "staffing" and citation in ("manager", "owner")
+    if inject_extra:
+        # Exercise terminal citation checks independently of the delivery filter.
+        original_selection = chatbot._delivery_collections
+
+        def include_staffing(question, read):
+            return None if read.tool == STAFFING else original_selection(question, read)
+
+        monkeypatch.setattr(chatbot, "_delivery_collections", include_staffing)
     staff_project(harness, ADA, GRACE)
     staffing = harness.operations[STAFFING]
     department = rm.EntityIdentity("Department", "DEP-000001")
@@ -2069,7 +2154,12 @@ def test_project_assignment_questions_scope_terminal_citations(harness, question
     def finish(declarations, result, _):
         assert "Current mode is normal" in declarations[-1].description
         original = harness.exchanges[0].steps[1][1]
-        ref = next(row["evidence_ref"] for row in original.payload["records"] if row["collection"] == citation)
+        refs = {row["collection"]: row["evidence_ref"] for row in original.payload["records"]}
+        if question_kind == "staffing" or inject_extra:
+            assert {"owner", "manager"} <= refs.keys()
+        else:
+            assert set(refs) == {"anchor", "assignments"}
+        ref = refs[citation]
         return terminal(citation=ref)
 
     script = [retrieve(PROJECT.business_id, name=STAFFING)]
@@ -2134,8 +2224,8 @@ def test_project_manager_skills_cannot_cover_assignment_member_skills(harness):
     )
 
     def follow_manager(_, result, __):
-        manager = next(row for row in result.payload["records"] if row["collection"] == "manager")
-        return retrieve(manager["fact"]["edge"]["source"]["entity_ref"], kind="entity_ref", call_id="manager")
+        assert "manager" not in {row["collection"] for row in result.payload["records"]}
+        return retrieve(KATHERINE.business_id, call_id="manager")
 
     chat = harness.chat([retrieve(PROJECT.business_id, name=STAFFING), follow_manager])
     with pytest.raises(chatbot.ChatError, match="not authorized"):
@@ -3560,7 +3650,7 @@ def test_reused_answer_checks_project_topics_without_delivered_anchor(harness, m
         rm.LookupStatus.FOUND, summary, requirements=(requirement,) if has_row else (),
     )
     if variation != "long_id":
-        monkeypatch.setattr(qa_evidence, "MAX_TOOL_BYTES", 650 if has_row else 400)
+        monkeypatch.setattr(qa_evidence, "MAX_TOOL_BYTES", 610 if has_row else 400)
 
     def propose_name(_, result, __):
         assert [row["collection"] for row in result.payload["records"]] == (["requirements"] if has_row else [])
