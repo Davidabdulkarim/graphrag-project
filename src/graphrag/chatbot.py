@@ -769,6 +769,37 @@ def _match_work(
         yield work, matches, scope
 
 
+def _requested_operations(question: _Question, available: set[str]) -> Iterator[tuple[_Work, str]]:
+    """Expand requested roots and only the members of delivered group reads."""
+    for work, _, _ in _match_work(question, available):
+        if work.tool is not None:
+            yield work, work.tool
+            continue
+        label = work.operand.label if isinstance(work.operand, _Target) else work.label
+        for kind in (label,) if label else ("Employee", "Project"):
+            for operation in tools.retrieval_operations(kind):
+                yield work, operation
+    if question.pending_employee:
+        for target in question.pending_employee:
+            for operation in question.focus_tools:
+                yield _Work(target, operation), operation
+
+
+def _check_requested_read(question: _Question, tool: str, target: _Target, scope: _Target) -> None:
+    """Match the original request scope or a verified identity bound to it."""
+    subject = _subject(question, target)
+    for work, operation in _requested_operations(question, question.delivered):
+        if operation != tool:
+            continue
+        operand = _work_target(question, work)
+        if isinstance(operand, str):
+            if scope.kind == "full_name" and scope.literal == operand:
+                return
+        elif _read_scope(question, operand) == scope or _subject(question, operand) == subject:
+            return
+    raise ChatError("The requested retrieval target was not authorized. " + _CLARIFY)
+
+
 def _read_covers(read: _CompletedRead, collections: frozenset[str] | None) -> bool:
     return read.complete if collections is None else collections <= read.covered_collections
 
@@ -959,7 +990,7 @@ def _finalize_answer(
     answer = _scope_model_answer(question, answer, requested_reads)
     if answer.status == tools.TerminalStatus.ANSWERED and (
         question.list_requested or len(requirements) > 1 or question.comparison or any(
-            work.group_skills or (work.tool == _PROJECT_STAFFING and work.collections == _PROJECT_ASSIGNMENTS)
+            work.group_skills or _citation_collections(work) is not None
             for work in question.required
         )
     ):
@@ -1331,6 +1362,7 @@ class Chat:
         return result
 
     def _dispatch(self, question: _Question, call: ToolCall, decision: _ReadDecision):
+        _check_requested_read(question, decision.tool, decision.replaces or decision.target, decision.scope)
         target = decision.target
         authorization = decision.authorization
         intent = tools.TargetIntent(decision.tool, target.label, target.kind, target.literal)
@@ -1574,6 +1606,7 @@ class Chat:
         if authorization.choices:
             result = None
         elif authorization.confirm_name:
+            _check_requested_read(question, intent.tool, proposed, scope)
             asserted = _assertion_identity(question, authorization.root)
             if asserted is not None:
                 authorization = replace(authorization, choices=(authorization.root,), confirm_name=False)
@@ -1866,7 +1899,8 @@ class Chat:
             terminal = replace(tools.SUBMIT_ANSWER_TOOL, description=(
                 f"Current mode is {context.mode.value}. {tools.SUBMIT_ANSWER_TOOL.description}"
             ))
-            eligible = tools.RETRIEVAL_TOOLS
+            operations = {operation for _, operation in _requested_operations(planned, available)}
+            eligible = tuple(tool for tool in tools.RETRIEVAL_TOOLS if tool.name in operations)
             if correction_pending is not None:
                 eligible = tuple(tool for tool in eligible if tool.name == revision.tool)
             declarations = (terminal,) if final_only else (*eligible, terminal)
@@ -1878,9 +1912,8 @@ class Chat:
             step = exchange.step(declarations, staged.result if staged else None, timeout=timeout)
             self._time_left(question)
             call = step.call
-            if staged_binding is not None:
-                validate_tool_arguments(call.name, call.arguments, declarations)
-                self._time_left(question)
+            validate_tool_arguments(call.name, call.arguments, declarations)
+            self._time_left(question)
             if staged is not None:
                 question.confirm_delivery(staged, staged_read)
             answer = (

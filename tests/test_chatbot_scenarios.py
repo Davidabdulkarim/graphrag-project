@@ -434,7 +434,7 @@ def test_successive_questions_isolate_evidence(
         unexpected_reply,
     )
 
-    assert first_output.startswith("- Recorded fact")
+    assert_complete_evidence(first_output)
     assert chat.focus == (first,)
 
     if reuse_old_evidence:
@@ -454,7 +454,7 @@ def test_successive_questions_isolate_evidence(
             unexpected_reply,
         )
 
-        assert second_output.startswith("- Recorded fact")
+        assert_complete_evidence(second_output)
         assert chat.focus == (second,)
 
     assert [

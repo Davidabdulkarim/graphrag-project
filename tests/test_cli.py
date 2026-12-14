@@ -45,6 +45,42 @@ def test_chat_rejects_out_of_range_request_budget_before_resources(monkeypatch, 
     assert capsys.readouterr().err.endswith("Maximum requests must be an integer from 2 through 20.\n")
 
 
+@pytest.mark.parametrize(("provider", "paid", "free", "model", "key", "expected"), [
+    ("openai", False, False, None, None, "--allow-paid"),
+    ("gemini", False, False, None, None, "--confirm-gemini-free-tier"),
+    ("gemini", True, False, None, None, "--allow-paid applies only to OpenAI"),
+    ("openai", True, True, None, None, "--confirm-gemini-free-tier applies only to Gemini"),
+    ("openai", True, False, None, None, "OPENAI_API_KEY is required"),
+    ("gemini", False, True, None, None, "GEMINI_API_KEY is required"),
+    ("openai", True, False, None, "private key", "OPENAI_API_KEY must be"),
+    ("gemini", False, True, None, "private key", "GEMINI_API_KEY must be"),
+    ("openai", True, False, "private model", None, "LLM_MODEL must be"),
+    ("gemini", False, True, "gemini-private", None, "Free Tier allowlist"),
+    ("openai", True, False, "gemini-private", None, "Set or clear it for OpenAI"),
+    ("private", False, False, None, None, "LLM_PROVIDER must be"),
+])
+def test_chat_reports_only_vetted_configuration_errors(
+    monkeypatch, tmp_path, capsys, provider, paid, free, model, key, expected,
+):
+    config = tmp_path / "config.yml"
+    config.write_text("{}", encoding="utf-8")
+    for name in ("LLM_MODEL", "OPENAI_API_KEY", "GEMINI_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LLM_PROVIDER", provider)
+    if model:
+        monkeypatch.setenv("LLM_MODEL", model)
+    if key:
+        monkeypatch.setenv(f"{provider.upper()}_API_KEY", key)
+    monkeypatch.setattr(cli, "open_provider", lambda **kw: llm.open_provider(
+        config_path=config, env_file=tmp_path / "missing.env", **kw,
+    ))
+    monkeypatch.setattr(cli, "get_settings", lambda: pytest.fail("Unexpected database setup"))
+    assert cli._chat(live=True, allow_paid=paid, confirm_gemini_free_tier=free, max_requests=2) == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert expected in output.err and "private" not in output.err
+
+
 def test_chat_provider_rejection_never_loads_database_settings(monkeypatch, capsys):
     @contextmanager
     def reject(**kwargs):
@@ -192,9 +228,9 @@ def test_chat_closes_resources_and_reset_preserves_requests(monkeypatch, capsys,
     assert events.count("request") == request_counts.get(stop, int(double_failure))
     if stop in ("budget", "minimum_budget"):
         output = capsys.readouterr()
-        assert "Ada is recorded." in output.out
+        assert "No skills recorded." in output.out
         if stop == "budget":
-            assert "requested retrieval target was not authorized" in output.err
+            assert "invalid tool exchange" in output.err
         assert "insufficient request budget" in output.err
         assert events.count("session") == events.count("read") == 1
     elif stop == "session_exit":

@@ -287,15 +287,15 @@ def test_changed_skills_are_read_fresh(
         ],
     )
 
-    assert chat.ask(
+    assert_complete_evidence(chat.ask(
         "Skills for EMP-000001?",
         unexpected_reply,
-    ).startswith("- Recorded fact")
+    ))
 
-    assert chat.ask(
+    assert_complete_evidence(chat.ask(
         "For the same employee, what skills are recorded?",
         unexpected_reply,
-    ).startswith("- Recorded fact")
+    ))
 
     assert harness.operations[SKILLS].call_count == 2
     assert harness.resolve.call_count == 2
@@ -583,17 +583,17 @@ def test_successive_verified_identity_corrections(
         ],
     )
 
-    assert chat.ask(
+    assert_complete_evidence(chat.ask(
         f"Skills for {first.business_id}?",
         harness.reply(middle.business_id),
-    ).startswith("- Recorded fact")
+    ))
 
     assert chat.focus == (middle,)
 
-    assert chat.ask(
+    assert_complete_evidence(chat.ask(
         f"Skills for {middle.business_id}?",
         harness.reply(last.business_id),
-    ).startswith("- Recorded fact")
+    ))
 
     assert chat.focus == (last,)
 
@@ -703,10 +703,7 @@ def test_combined_budget_boundaries(
     )
 
     if complete:
-        if limit == 1:
-            assert output.startswith("- Recorded fact [E.")
-        else:
-            assert_complete_evidence(output)
+        assert_complete_evidence(output)
         assert "budget prevented" not in output
     else:
         assert output.startswith("Partial answer")
@@ -842,7 +839,7 @@ def test_changed_project_relationships_are_read_fresh(
             unexpected_reply,
         )
 
-        assert output.startswith("- Recorded fact")
+        assert_complete_evidence(output)
         assert "Partial answer" not in output
 
     assert harness.operations[
@@ -1019,17 +1016,17 @@ def test_removed_employee_requires_fresh_identity(
 
     question = f"{subject} for EMP-000001?"
 
-    assert chat.ask(
+    assert_complete_evidence(chat.ask(
         question,
         unexpected_reply,
-    ).startswith("- Recorded fact")
+    ))
 
     assert chat.focus == (ADA,)
 
-    assert chat.ask(
+    assert_complete_evidence(chat.ask(
         question,
         harness.reply(replacement.business_id),
-    ).startswith("- Recorded fact")
+    ))
 
     assert chat.focus == (replacement,)
 
@@ -1132,7 +1129,7 @@ def test_multiple_corrections_in_one_question(
         select,
     )
 
-    assert output.startswith("- Recorded fact")
+    assert_complete_evidence(output)
 
     assert [
         call.args[1]
@@ -1212,7 +1209,7 @@ def test_conflicting_retrieval_identity(
     except chatbot.ChatError:
         pass
     else:
-        assert not output.startswith("- Recorded fact")
+        assert_complete_evidence(not output)
 
     assert returned not in chat.focus
     assert not harness.session_open
@@ -1292,7 +1289,7 @@ def test_conflicting_skill_relationship(
     except chatbot.ChatError:
         pass
     else:
-        assert not output.startswith("- Recorded fact")
+        assert_complete_evidence(not output)
 
     assert other not in chat.focus
     assert not harness.session_open

@@ -23,6 +23,7 @@ from graphrag import graph_retriever as graph, qa_evidence
 from graphrag.llm.contracts import ProviderError
 
 from test_chatbot import (
+    assert_complete_evidence,
     harness,
     observed_questions,
     chatbot,
@@ -171,6 +172,7 @@ def test_only_data_error_with_clean_session_exit_is_classified_for_chat(harness,
     target = chatbot._Target("Employee", "id", ADA.business_id)
     decision = chatbot._ReadDecision(SKILLS, target, chatbot._Authorization(root=target), target)
     question = chatbot._Question(chatbot.ACTIVE_SECONDS + chat._clock())
+    question.required = (chatbot._Work(target, SKILLS),)
     expected = {"resolver": graph.RetrievalError, "data": chatbot._RecoverableDataRead, "cleanup": chatbot.ChatError}
     with pytest.raises(expected[phase]) as raised:
         chat._dispatch(question, retrieve(ADA.business_id), decision)
@@ -499,10 +501,10 @@ def test_database_recovery_respects_status_payload_budget(harness, monkeypatch, 
     chat = harness.chat([retrieve(ADA.business_id), fail_next, finish], max_requests=3)
     if spare_byte < 0:
         with pytest.raises(chatbot.ChatError, match=ERROR_MESSAGE):
-            chat.ask("Skills of EMP-000001?", unexpected_reply)
+            chat.ask(QUESTION, unexpected_reply)
         assert len(harness.exchanges[0].steps) == 2
     else:
-        assert chat.ask("Skills of EMP-000001?", unexpected_reply).startswith("Partial answer")
+        assert chat.ask(QUESTION, unexpected_reply).startswith("Partial answer")
         assert chat.remaining_requests == 0
 
 
@@ -600,7 +602,7 @@ def test_database_recovery_cannot_use_evidence_retired_by_identity_correction(ha
     )
     chat.focus = (ADA,)
     with pytest.raises(chatbot.ChatError, match=ERROR_MESSAGE):
-        chat.ask(MIXED_QUESTION, harness.reply(GRACE.business_id))
+        chat.ask("For the same employee, show skills and projects.", harness.reply(GRACE.business_id))
 
     question = observed_questions[-1]
     assert retired is not None and not question.ledger.has_citation(retired)
@@ -653,7 +655,7 @@ def test_database_failure_differs_from_empty_collection(
 
     output = chat.ask(question, unexpected_reply)
 
-    assert output.startswith("- Recorded fact")
+    assert_complete_evidence(output)
     assert "Partial answer" not in output
     assert ERROR_MESSAGE not in output
     assert PRIVATE_DETAIL not in output
@@ -714,7 +716,7 @@ def test_next_question_recovers_after_database_failure(
         unexpected_reply,
     )
 
-    assert output.startswith("- Recorded fact")
+    assert_complete_evidence(output)
     assert "Partial answer" not in output
     assert PRIVATE_DETAIL not in output
 
@@ -788,7 +790,7 @@ def test_retry_in_new_question_is_deduplicated(
 
     output = chat.ask(question, unexpected_reply)
 
-    assert output.startswith("- Recorded fact")
+    assert_complete_evidence(output)
     assert "Partial answer" not in output
     assert PRIVATE_DETAIL not in output
 

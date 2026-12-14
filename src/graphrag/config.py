@@ -1,6 +1,7 @@
 """Validated application configuration from YAML and environment secrets."""
 
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 import re
 from typing import Any, Literal, TextIO
@@ -15,6 +16,31 @@ ProviderName = Literal["gemini", "openai"]
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 DEFAULT_OPENAI_MODEL = "gpt-5.4-mini"
 _MODEL_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}")
+
+
+class LLMConfigIssue(Enum):
+    """Fixed diagnostics safe to display without including configuration values."""
+
+    FLAG_TYPE = "Model authorization flags must be booleans."
+    LIVE = "Live model requests require --live."
+    PROVIDER = "LLM_PROVIDER must be gemini or openai."
+    OPENAI_AUTH = "OpenAI requires --allow-paid."
+    GEMINI_ONLY = "--confirm-gemini-free-tier applies only to Gemini."
+    OPENAI_ONLY = "--allow-paid applies only to OpenAI."
+    GEMINI_AUTH = "Gemini requires --confirm-gemini-free-tier for the selected key's project."
+    MODEL_ID = "LLM_MODEL must be a nonempty model ID."
+    GEMINI_MODEL = "The Gemini model must be in the configured Free Tier allowlist."
+    OPENAI_MODEL = "LLM_MODEL is a Gemini model. Set or clear it for OpenAI."
+    MISSING_OPENAI_KEY = "OPENAI_API_KEY is required."
+    MISSING_GEMINI_KEY = "GEMINI_API_KEY is required."
+    INVALID_OPENAI_KEY = "OPENAI_API_KEY must be a nonempty API key without whitespace."
+    INVALID_GEMINI_KEY = "GEMINI_API_KEY must be a nonempty API key without whitespace."
+
+
+class LLMConfigurationError(ValueError):
+    def __init__(self, issue: LLMConfigIssue):
+        self.issue = issue
+        super().__init__(issue.value)
 
 
 class ApplicationConfig(BaseModel):
@@ -169,24 +195,24 @@ def load_llm_settings(
 ) -> LLMSettings:
     """Resolve the live provider and require authorization before using its key."""
     if any(type(flag) is not bool for flag in (live, allow_paid, confirm_gemini_free_tier)):
-        raise ValueError("Model authorization flags must be booleans.")
+        raise LLMConfigurationError(LLMConfigIssue.FLAG_TYPE)
     if not live:
-        raise ValueError("Live model requests require --live.")
+        raise LLMConfigurationError(LLMConfigIssue.LIVE)
 
     config = _load_application_config(config_path)
     env_file = Path(env_file) if env_file else PROJECT_ROOT / ".env"
     runtime = _LLMEnvironment(_env_file=env_file, _env_file_encoding="utf-8")
     provider = runtime.llm_provider if runtime.llm_provider is not None else config.llm_provider
     if provider not in ("gemini", "openai"):
-        raise ValueError("LLM_PROVIDER must be gemini or openai.")
+        raise LLMConfigurationError(LLMConfigIssue.PROVIDER)
     if provider == "openai" and not allow_paid:
-        raise ValueError("OpenAI requires --allow-paid.")
+        raise LLMConfigurationError(LLMConfigIssue.OPENAI_AUTH)
     if provider == "openai" and confirm_gemini_free_tier:
-        raise ValueError("--confirm-gemini-free-tier applies only to Gemini.")
+        raise LLMConfigurationError(LLMConfigIssue.GEMINI_ONLY)
     if provider == "gemini" and allow_paid:
-        raise ValueError("--allow-paid applies only to OpenAI.")
+        raise LLMConfigurationError(LLMConfigIssue.OPENAI_ONLY)
     if provider == "gemini" and not confirm_gemini_free_tier:
-        raise ValueError("Gemini requires --confirm-gemini-free-tier for the selected key's project.")
+        raise LLMConfigurationError(LLMConfigIssue.GEMINI_AUTH)
 
     model = runtime.llm_model
     if model is None and provider == config.llm_provider:
@@ -194,24 +220,27 @@ def load_llm_settings(
     if model is None:
         model = DEFAULT_GEMINI_MODEL if provider == "gemini" else config.openai_model
     if not _MODEL_ID.fullmatch(model):
-        raise ValueError("LLM_MODEL must be a nonempty model ID.")
+        raise LLMConfigurationError(LLMConfigIssue.MODEL_ID)
     if provider == "gemini" and (
         not model.startswith("gemini-") or model not in config.gemini_free_models
     ):
-        raise ValueError("The Gemini model must be in the configured Free Tier allowlist.")
+        raise LLMConfigurationError(LLMConfigIssue.GEMINI_MODEL)
     if provider == "openai" and model.lower().startswith("gemini-"):
-        raise ValueError("LLM_MODEL is a Gemini model. Set or clear it for OpenAI.")
+        raise LLMConfigurationError(LLMConfigIssue.OPENAI_MODEL)
 
     key_prefix = f"{provider.upper()}_"
-    key_name = f"{key_prefix}API_KEY"
     key = _ProviderCredential(
         _env_prefix=key_prefix, _env_file=env_file, _env_file_encoding="utf-8"
     ).api_key
     if key is None:
-        raise ValueError(f"{key_name} is required.")
+        raise LLMConfigurationError(
+            LLMConfigIssue.MISSING_OPENAI_KEY if provider == "openai" else LLMConfigIssue.MISSING_GEMINI_KEY
+        )
     value = key.get_secret_value()
     if not value or not value.isascii() or any(not 33 <= ord(char) <= 126 for char in value):
-        raise ValueError(f"{key_name} must be a nonempty API key without whitespace.")
+        raise LLMConfigurationError(
+            LLMConfigIssue.INVALID_OPENAI_KEY if provider == "openai" else LLMConfigIssue.INVALID_GEMINI_KEY
+        )
     return LLMSettings(provider, model, key)
 
 

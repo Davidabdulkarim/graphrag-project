@@ -165,6 +165,11 @@ def test_chat_delivers_first_rows_during_native_terminal_request(adapter, monkey
         body = json.loads(request.content)
         requests.append(body)
         if len(requests) == 1:
+            declarations = body["tools"] if provider == "openai" else body["tools"][0]["functionDeclarations"]
+            expected = {name, "submit_answer"}
+            if database_recovery:
+                expected.add(failed_name)
+            assert {tool["name"] for tool in declarations} == expected
             envelope = (_openai_reply(reasoning, first_part) if provider == "openai" else _gemini_reply(first_part))
             return httpx.Response(200, json=envelope)
         if provider == "openai":
@@ -224,7 +229,10 @@ def test_chat_delivers_first_rows_during_native_terminal_request(adapter, monkey
         ]
         assert chat.focus == () and len(requests) == 3 and reads == [failed_name]
     else:
-        assert output == f"- Ada is recorded as an Engineer. [{references[0]}]"
+        assert output.splitlines() == [
+            f"Employee ({identity.business_id})",
+            f"- No skills recorded. [{references[0]}]",
+        ]
         assert chat.focus == (identity,) and len(requests) == 2
 
 

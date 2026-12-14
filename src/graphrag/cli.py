@@ -11,7 +11,7 @@ from threading import Lock
 from neo4j import GraphDatabase, Session
 
 from graphrag.chatbot import MAX_PROCESS_REQUESTS, MIN_QUESTION_REQUESTS, Chat, ChatError, provider_diagnostic
-from graphrag.config import Settings, get_settings
+from graphrag.config import LLMConfigIssue, LLMConfigurationError, Settings, get_settings
 from graphrag.constraints import initialize_constraints
 from graphrag.ingestion import DatasetIngestionError, IngestionSummary, ingest_dataset
 from graphrag.llm import open_provider
@@ -274,9 +274,14 @@ def _chat(*, live: bool, allow_paid: bool, confirm_gemini_free_tier: bool, max_r
     try:
         with ExitStack() as resources:
             try:
-                provider = resources.enter_context(open_provider(
-                    live=live, allow_paid=allow_paid, confirm_gemini_free_tier=confirm_gemini_free_tier,
-                ))
+                try:
+                    provider = resources.enter_context(open_provider(
+                        live=live, allow_paid=allow_paid, confirm_gemini_free_tier=confirm_gemini_free_tier,
+                    ))
+                except LLMConfigurationError as error:
+                    if isinstance(error.issue, LLMConfigIssue):
+                        return _fail(error.issue.value)
+                    raise
                 stage = "Chat database setup failed. Check the application settings and database availability."
                 settings = get_settings()
                 resources.enter_context(_database_logging())
