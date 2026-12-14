@@ -2151,6 +2151,67 @@ def test_duplicate_cannot_open_an_employee_read_without_a_viable_clarification(h
     assert chat.focus == ((ADA, GRACE) if has_focus else ())
 
 
+@pytest.mark.parametrize("label,topic,tool", [
+    ("Project", "dependencies", "get_project_dependencies"),
+    ("Employee", "skills", SKILLS),
+    ("Department", "projects", "get_department_organization"),
+])
+def test_follow_up_context_retains_related_focus_with_long_ids(harness, monkeypatch, label, topic, tool):
+    employee = rm.EntityIdentity("Employee", "EMP-" + "1" * 252)
+    project = rm.EntityIdentity("Project", "PRJ-" + "2" * 252)
+    department = rm.EntityIdentity("Department", "DEP-" + "3" * 252)
+    target = {"Employee": employee, "Project": project, "Department": department}[label]
+    if label == "Project":
+        result = rm.ProjectDependenciesResult(rm.LookupStatus.FOUND, candidate(project).summary)
+    elif label == "Employee":
+        result = rm.EmployeeSkillsResult(rm.LookupStatus.FOUND, candidate(employee).summary)
+    else:
+        result = rm.DepartmentOrganizationResult(
+            rm.LookupStatus.FOUND, rm.DepartmentSummary(department.business_id, "Operations"),
+        )
+    operation = Mock(return_value=result)
+    monkeypatch.setitem(chatbot.tools._RETRIEVAL, tool, (label, operation, chatbot.tools._RETRIEVAL[tool][2]))
+
+    def follow(*_):
+        focus = json.loads(harness.contexts[-1])["focus"]
+        assert len(json.dumps(focus, ensure_ascii=False).encode()) <= chatbot.MAX_FOCUS_BYTES
+        assert focus == [{"label": label, "business_id": target.business_id}]
+        return retrieve(focus[0]["business_id"], name=tool)
+
+    def finish(_, data, __):
+        return terminal(result=data)
+
+    if label == "Project":
+        assignment = rm.EmployeeProjectAssignment(
+            candidate(project).summary, "Engineer", 25, None, None, rm.EdgeEvidence(employee, "WORKS_ON", project),
+        )
+        harness.operations[PROJECTS].side_effect = None
+        harness.operations[PROJECTS].return_value = rm.EmployeeProjectsResult(
+            rm.LookupStatus.FOUND, candidate(employee).summary, (assignment,),
+        )
+        def cite_assignment(_, data, __):
+            row = next(item for item in data.payload["records"] if item["collection"] == "assignments")
+            return terminal(citation=row["evidence_ref"])
+
+        chat = harness.chat([retrieve(employee.business_id, name=PROJECTS), cite_assignment], [follow, finish])
+        assert_complete_evidence(chat.ask(f"Projects for {employee.business_id}", unexpected_reply))
+        assert chat.focus == (employee, project)
+    else:
+        chat = harness.chat([follow, finish])
+        chat.focus = (project, target)
+    output = chat.ask(f"For the same {label.lower()}, show {topic}", unexpected_reply)
+    assert_complete_evidence(output)
+    operation.assert_called_once_with(harness, target.business_id)
+
+
+def test_follow_up_rejects_focus_that_cannot_fit_after_json_escaping(harness):
+    chat = harness.chat([])
+    chat.focus = (rm.EntityIdentity("Employee", '\\' * 256),)
+    with pytest.raises(chatbot.ChatError, match="clarify"):
+        chat.ask("For the same employee, show skills", unexpected_reply)
+    assert not harness.contexts
+
+
 @pytest.mark.parametrize("route", ["id", "name", "choice_reference", "outside_reference"])
 def test_pending_employee_skills_requires_local_selection_before_read(harness, route):
     staff_project(harness, ADA, KATHERINE)

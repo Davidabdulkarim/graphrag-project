@@ -1333,12 +1333,19 @@ class Chat:
             raise ChatError("The question exceeded its active time limit.")
         return remaining
 
+    def _compatible_focus(self, label: str) -> tuple[rm.EntityIdentity, ...]:
+        return tuple(item for item in self.focus if item.label == label)
+
     def _context(self, text: str, correction: _Target | None) -> str:
+        reference = _BACK_REFERENCE.match(text)
+        candidates = self._compatible_focus(reference[1].title()) if reference else self.focus
         focus = []
-        for identity in self.focus:
+        for identity in candidates:
             item = {"label": identity.label, "business_id": identity.business_id}
             if len(json.dumps([*focus, item], ensure_ascii=False).encode("utf-8")) <= MAX_FOCUS_BYTES:
                 focus.append(item)
+        if reference and candidates and not focus:
+            raise ChatError(_CLARIFY)
         value = {"question": text, "focus": focus}
         if correction is not None:
             value["authorized_correction"] = {"label": correction.label, "business_id": correction.literal}
@@ -1440,7 +1447,7 @@ class Chat:
                 for root in question.roots:
                     if _known_identity(question, root) == identity:
                         return _Authorization(root=root)
-                focus = tuple(_Target(item.label, "id", item.business_id) for item in self.focus if item.label == target.label)
+                focus = tuple(_Target(item.label, "id", item.business_id) for item in self._compatible_focus(target.label))
                 if literal in focus:
                     return _Authorization(choices=focus, focus_choice=True)
         raise ChatError("The requested retrieval target was not authorized. " + _CLARIFY)
@@ -1975,7 +1982,7 @@ class Chat:
             raise ChatError(_CLARIFY)
         if back_reference := _BACK_REFERENCE.match(text):
             label = back_reference[1].title()
-            focus = tuple(item for item in self.focus if item.label == label)
+            focus = self._compatible_focus(label)
             if len(focus) == 1 and all(target.label != label for target in _literal_targets(_authorization_text(text))):
                 root = _Target(focus[0].label, "id", focus[0].business_id)
                 question.roots.add(root)
