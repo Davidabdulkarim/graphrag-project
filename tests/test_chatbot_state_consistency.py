@@ -6,6 +6,7 @@ from test_chatbot import (
     ADA,
     GRACE,
     SKILLS,
+    assert_complete_evidence,
     candidate,
     retrieve,
     terminal,
@@ -140,7 +141,7 @@ def test_same_name_distinct_skill_evidence(harness, reverse):
         unexpected_reply,
     )
 
-    assert output.startswith("- Recorded fact")
+    assert_complete_evidence(output)
     assert "Partial answer" not in output
 
     assert [
@@ -478,7 +479,7 @@ def test_overlapping_project_members(
         unexpected_reply,
     )
 
-    assert output.startswith("- Recorded fact")
+    assert_complete_evidence(output)
 
     assert [
         call.args[1]
@@ -702,7 +703,10 @@ def test_combined_budget_boundaries(
     )
 
     if complete:
-        assert output.startswith("- Recorded fact")
+        if limit == 1:
+            assert output.startswith("- Recorded fact [E.")
+        else:
+            assert_complete_evidence(output)
         assert "budget prevented" not in output
     else:
         assert output.startswith("Partial answer")

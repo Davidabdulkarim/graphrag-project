@@ -14,6 +14,7 @@ from test_chatbot import (
     PROJECT,
     PROJECTS,
     SKILLS,
+    assert_complete_evidence,
     STAFFING,
     candidate,
     retrieve,
@@ -78,7 +79,7 @@ def test_same_name_different_ids(
         unexpected_reply,
     )
 
-    assert output.startswith("- Recorded fact")
+    assert_complete_evidence(output)
 
     assert [
         call.args[1]
@@ -197,7 +198,7 @@ def test_shared_employee_skills_are_retrieved_once(
         unexpected_reply,
     )
 
-    assert output.startswith("- Recorded fact")
+    assert_complete_evidence(output)
 
     harness.operations[SKILLS].assert_called_once_with(
         harness, ADA.business_id
@@ -283,7 +284,7 @@ def test_three_subjects_at_budget_boundary(
         assert output.startswith("Partial answer\n")
         assert "budget prevented" in output
     else:
-        assert output.startswith("- Recorded fact")
+        assert_complete_evidence(output)
         assert "budget prevented" not in output
 
     assert [

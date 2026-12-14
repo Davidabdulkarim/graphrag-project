@@ -598,11 +598,17 @@ class EvidenceLedger:
     def excerpts(
         self, references: tuple[str, ...], *, collections: frozenset[str] | None = None,
     ) -> tuple[str, ...]:
+        return tuple(line for _, line in self.cited_excerpts(references, collections=collections))
+
+    def cited_excerpts(
+        self, references: tuple[str, ...], *, collections: frozenset[str] | None = None,
+    ) -> tuple[tuple[str, str], ...]:
+        """Return formatted records with their reference, in delivery order."""
         if any(ref not in self._citations for ref in references):
             raise EvidenceProjectionError("Excerpt reference is not delivered evidence.")
         selected = set(references)
         return tuple(
-            _excerpt(row, metadata, collections=collections, rejected=rejected)
+            (ref, _excerpt(row, metadata, collections=collections, rejected=rejected))
             for ref, (row, metadata, rejected) in self._citations.items() if ref in selected
         )
 

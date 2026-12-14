@@ -60,6 +60,8 @@ _FOCUS_CLAUSE = re.compile(
     rf"(?:(?:show |list )?(?:the )?|(?:what|which) )({_TOPICS})(?: are recorded)?", re.I,
 )
 _EMPLOYEE_SKILLS = "get_employee_skills"
+_PROJECT_STAFFING = "get_project_staffing"
+_PROJECT_ASSIGNMENTS = frozenset({"assignments"})
 _TOPIC_TO_TOOL = {
     "Employee": {
         "skills": _EMPLOYEE_SKILLS, "projects": "get_employee_projects",
@@ -68,7 +70,7 @@ _TOPIC_TO_TOOL = {
         "management chain": "get_management_chain",
     },
     "Project": {
-        "staffing": "get_project_staffing", "dependencies": "get_project_dependencies",
+        "staffing": _PROJECT_STAFFING, "dependencies": "get_project_dependencies",
         "context": "get_project_context", "technologies": "get_project_context",
         "skill requirements": "get_project_context", "recorded skill coverage": "get_recorded_skill_coverage",
     },
@@ -86,7 +88,7 @@ _SINGLE_COLLECTION_TOOLS = {
     "get_direct_reports": frozenset({"reports"}),
     "get_management_chain": frozenset({"hops"}),
 }
-_GROUP_COLLECTIONS = {"get_project_staffing": "assignments", "get_direct_reports": "reports"}
+_GROUP_COLLECTIONS = {_PROJECT_STAFFING: "assignments", "get_direct_reports": "reports"}
 _STOP_NOTICES = {
     "request": "The remaining request budget prevented completing the question.",
     "retrieval": "The retrieval budget prevented completing the question.",
@@ -173,6 +175,14 @@ class _Work:
     label: tools.AnchorLabel | None = None
     collections: frozenset[str] | None = None
     comparison_operand: int | None = None
+
+
+@dataclass(frozen=True)
+class _AnswerRequirement:
+    subject: rm.EntityIdentity | _Target | str
+    tool: str | None
+    collection: str | None
+    comparison_operand: int | None
 
 
 @dataclass(frozen=True)
@@ -376,22 +386,25 @@ def _topic_work(operand: _Target | str, topic: str, *, label=None) -> tuple[_Wor
     mapping = _TOPIC_TO_TOOL[label]
     if not topics <= mapping.keys():
         return ()
-    by_tool: dict[str, frozenset[str] | None] = {}
+    by_tool: dict[tuple[str, bool], frozenset[str] | None] = {}
     for selected_topic in topics:
         tool = mapping[selected_topic]
         collections = _TOPIC_COLLECTIONS.get((label, selected_topic))
-        by_tool[tool] = _merge_collections(by_tool.get(tool, frozenset()), collections)
+        # A broad request can share a read with an explicitly requested collection.
+        key = tool, collections is None
+        by_tool[key] = _merge_collections(by_tool.get(key, frozenset()), collections)
     return tuple(
         _Work(
-            operand, tool, group_skills=group and tool == "get_project_staffing",
-            label=label if isinstance(operand, str) else None, collections=by_tool[tool],
+            operand, tool, group_skills=group and tool == _PROJECT_STAFFING,
+            label=label if isinstance(operand, str) else None, collections=by_tool[tool, unrestricted],
         )
-        for tool in sorted(by_tool)
+        for tool, unrestricted in sorted(by_tool)
     )
 
 
 def _scope_clause(text: str) -> _Scope | None:
     topic = None
+    assignments_only = False
     if match := _TOPIC_CLAUSE.fullmatch(text):
         topic, operands = match.groups()
     elif match := _POSSESSIVE_CLAUSE.fullmatch(text):
@@ -405,7 +418,8 @@ def _scope_clause(text: str) -> _Scope | None:
         relation, subject, employment = match.groups()
         operands = subject or employment
         if relation:
-            topic = "staffing" if relation.casefold() == "works on" else "reports"
+            assignments_only = relation.casefold() == "works on"
+            topic = "staffing" if assignments_only else "reports"
         else:
             subjects = _scope_operands(operands)
             if not subjects or any(isinstance(item, _Target) and item.label != "Employee" for item in subjects):
@@ -444,6 +458,8 @@ def _scope_clause(text: str) -> _Scope | None:
         items = _topic_work(subject, topic, label=label) if topic is not None else (_Work(subject, label=label),)
         if not items:
             return None
+        if assignments_only:
+            items = tuple(replace(item, collections=_PROJECT_ASSIGNMENTS) for item in items)
         work.extend(items)
     return _Scope(tuple(work), assertions=assertions)
 
@@ -490,8 +506,9 @@ def _requested_scope(text: str) -> _Scope | None:
         operands = _scope_operands(dependent[2])
         label = "Project" if dependent[1].casefold() == "works on" else "Employee"
         if len(operands) == 1 and isinstance(operands[0], _Target) and operands[0].label == label:
-            parent = "get_project_staffing" if label == "Project" else "get_direct_reports"
-            return _Scope((_Work(operands[0], parent, group_skills=True),))
+            parent = _PROJECT_STAFFING if label == "Project" else "get_direct_reports"
+            collections = _PROJECT_ASSIGNMENTS if label == "Project" else None
+            return _Scope((_Work(operands[0], parent, group_skills=True, collections=collections),))
         return None
 
     if scope := _scope_clause(body):
@@ -762,11 +779,15 @@ def _uncovered_work(question: _Question, available: set[str]) -> tuple[_Work, ..
     return tuple(dict.fromkeys(pending))
 
 
+def _citation_collections(work: _Work) -> frozenset[str] | None:
+    # A profile from a single-topic tool identifies the subject but does not establish that topic.
+    return work.collections if work.collections is not None else _SINGLE_COLLECTION_TOOLS.get(work.tool)
+
+
 def _requested_reads(question: _Question, available: set[str]) -> dict[str, frozenset[str] | None]:
     requested_reads: dict[str, frozenset[str] | None] = {}
     for work, matches, _ in _match_work(question, available):
-        # A profile from a single-topic tool identifies the subject but does not establish that topic.
-        collections = work.collections if work.collections is not None else _SINGLE_COLLECTION_TOOLS.get(work.tool)
+        collections = _citation_collections(work)
         for read_id in matches:
             requested_reads[read_id] = _merge_collections(requested_reads.get(read_id, frozenset()), collections)
     return requested_reads
@@ -784,12 +805,20 @@ def _requested_evidence(
             yield read_id, collections, evidence
 
 
-def _empty_excerpts(evidence: EvidenceView, *, subject: rm.EntityIdentity | None = None) -> tuple[str, ...]:
+def _answer_requirements(question: _Question) -> dict[_AnswerRequirement, set[str]]:
+    requirements: dict[_AnswerRequirement, set[str]] = {}
+    for work, matches, _ in _match_work(question, question.delivered):
+        collections = _citation_collections(work)
+        subject = _work_subject(question, work)
+        for collection in (None,) if collections is None else sorted(collections):
+            requirement = _AnswerRequirement(subject, work.tool, collection, work.comparison_operand)
+            requirements.setdefault(requirement, set()).update(matches)
+    return requirements
+
+
+def _empty_excerpt(collection: str, reference: str, *, subject: rm.EntityIdentity | None = None) -> str:
     who = f" for {display_text(subject.label)} {display_text(subject.business_id)}" if subject is not None else ""
-    return tuple(
-        f"No {collection.replace('_', ' ')} recorded{who}. [{evidence.anchor_ref}]"
-        for collection in evidence.empty_collections
-    )
+    return f"No {collection.replace('_', ' ')} recorded{who}. [{reference}]"
 
 
 def _scope_model_answer(
@@ -803,16 +832,20 @@ def _scope_model_answer(
     anchor_subjects: dict[str, rm.EntityIdentity] = {}
     for read_id, collections, evidence in _requested_evidence(question, requested_reads):
         subject = question.completed[read_id].anchor
-        excerpts = question.ledger.excerpts(evidence.citations, collections=collections)
-        relevant.update((ref, (line,)) for ref, line in zip(evidence.citations, excerpts, strict=True))
         fact_subjects.update(dict.fromkeys(evidence.citations, subject))
         if evidence.anchor_ref is not None:
             anchor_subjects[evidence.anchor_ref] = subject
-            if empty := _empty_excerpts(evidence, subject=subject):
-                relevant[evidence.anchor_ref] = relevant.get(evidence.anchor_ref, ()) + empty
+            if evidence.empty_collections:
                 fact_subjects[evidence.anchor_ref] = subject
-    if not relevant:
-        return tools.ValidatedSubmission(tools.TerminalStatus.INSUFFICIENT_EVIDENCE, answer.mode)
+        if answer.mode == tools.TerminalMode.EXCERPTS:
+            excerpts = question.ledger.cited_excerpts(evidence.citations, collections=collections)
+            relevant.update((ref, (line,)) for ref, line in excerpts)
+            if evidence.anchor_ref is not None and evidence.empty_collections:
+                empty = tuple(
+                    _empty_excerpt(collection, evidence.anchor_ref, subject=subject)
+                    for collection in evidence.empty_collections
+                )
+                relevant[evidence.anchor_ref] = relevant.get(evidence.anchor_ref, ()) + empty
 
     if answer.mode == tools.TerminalMode.NORMAL:
         statements = []
@@ -827,6 +860,8 @@ def _scope_model_answer(
             return tools.ValidatedSubmission(tools.TerminalStatus.INSUFFICIENT_EVIDENCE, answer.mode)
         return replace(answer, statements=tuple(statements))
 
+    if not relevant:
+        return tools.ValidatedSubmission(tools.TerminalStatus.INSUFFICIENT_EVIDENCE, answer.mode)
     chosen = set(answer.excerpt_refs).intersection(relevant)
     # A model selection made entirely outside the requested scope cannot displace the relevant evidence.
     references = tuple(ref for ref in relevant if not chosen or ref in chosen)
@@ -834,46 +869,90 @@ def _scope_model_answer(
 
 
 def _render_delivered_answer(
-    question: _Question, *, requested_reads: dict[str, frozenset[str] | None], context: tools.TerminalContext,
+    question: _Question, requirements: dict[_AnswerRequirement, set[str]], context: tools.TerminalContext,
 ) -> tuple[str, tools.ValidatedSubmission]:
+    # Positive rows are keyed by citation. Empty collections share an anchor citation and need separate rows.
+    sections: dict[rm.EntityIdentity, dict[tuple[str, str | None], str]] = {}
+    notices: dict[rm.EntityIdentity, dict[str, str]] = {}
     reused_reads = {reuse.read_id for reuse in question.reused_names.values()}
-    sections: dict[rm.EntityIdentity, list[str]] = {}
     headings: dict[rm.EntityIdentity, str] = {}
-    cited = []
-    supported = False
-    for read_id, collections, evidence in _requested_evidence(question, requested_reads):
-        if not (evidence.citations or evidence.empty_collections or evidence.missing_collections):
-            continue
-        supported |= bool(evidence.citations or evidence.empty_collections)
-        read = question.completed[read_id]
-        lines = sections.setdefault(read.anchor, [])
-        lines.extend(question.ledger.excerpts(evidence.citations, collections=collections))
-        lines.extend(_empty_excerpts(evidence))
-        for collection in evidence.missing_collections:
-            topic = collection.replace("_", " ")
-            if evidence.anchor_ref is None:
-                lines.append(f"No citable evidence for {topic}.")
-            else:
-                lines.append(f"Evidence for {topic} is incomplete. [{evidence.anchor_ref}]")
-        cited.extend(evidence.citations)
-        if evidence.anchor_ref is not None and (evidence.empty_collections or evidence.missing_collections):
-            cited.append(evidence.anchor_ref)
-        if read_id in reused_reads and evidence.display_name is not None:
-            headings[read.anchor] = evidence.display_name
-    if not supported:
-        answer = tools.ValidatedSubmission(tools.TerminalStatus.INSUFFICIENT_EVIDENCE, context.mode)
-        return tools.render_submission(answer), answer
+    expected: dict[_AnswerRequirement, set[tuple[str, str | None]]] = {}
+    flat = context.mode == tools.TerminalMode.EXCERPTS and not reused_reads
+    for requirement, matches in requirements.items():
+        selection = None if requirement.collection is None else frozenset({requirement.collection})
+        items = expected.setdefault(requirement, set())
+        for read_id, collections, evidence in _requested_evidence(question, dict.fromkeys(matches, selection)):
+            subject = question.completed[read_id].anchor
+            lines = sections.setdefault(subject, {})
+            items.update((ref, None) for ref in evidence.citations)
+            for ref, line in question.ledger.cited_excerpts(evidence.citations, collections=collections):
+                if line:
+                    lines.setdefault((ref, None), line)
+            if evidence.anchor_ref is not None:
+                for collection in evidence.empty_collections:
+                    key = evidence.anchor_ref, collection
+                    items.add(key)
+                    line = _empty_excerpt(collection, evidence.anchor_ref, subject=subject if flat else None)
+                    if line:
+                        lines.setdefault(key, line)
+            for collection in evidence.missing_collections:
+                topic = collection.replace("_", " ")
+                notice = f"No citable evidence for {topic}."
+                if evidence.anchor_ref is not None:
+                    notice = f"Evidence for {topic} is incomplete. [{evidence.anchor_ref}]"
+                notices.setdefault(subject, {}).setdefault(collection, notice)
+            if read_id in reused_reads and evidence.display_name is not None:
+                headings[subject] = evidence.display_name
 
+    displayed = set()
     rendered = []
-    for anchor, excerpts in sections.items():
-        heading = f"{display_text(headings.get(anchor, anchor.label))} ({display_text(anchor.business_id)})"
-        rendered.append("\n".join([heading, *(f"- {excerpt}" for excerpt in excerpts)]))
-    output = "\n\n".join(rendered)
-    if context.mode == tools.TerminalMode.EXCERPTS:
+    cited = []
+    for anchor in dict.fromkeys(read.anchor for read in question.completed.values()):
+        lines = sections.get(anchor, {})
+        excerpts = [*lines.values(), *notices.get(anchor, {}).values()]
+        if not excerpts:
+            continue
+        bullets = [f"- {excerpt}" for excerpt in excerpts]
+        if flat:
+            rendered.extend(bullets)
+        else:
+            heading = f"{display_text(headings.get(anchor, anchor.label))} ({display_text(anchor.business_id)})"
+            rendered.append("\n".join([heading, *bullets]))
+        displayed.update(lines)
+        cited.extend(ref for ref, _ in lines)
+
+    incomplete = context.mode == tools.TerminalMode.EXCERPTS or any(
+        not items or not items <= displayed for items in expected.values()
+    )
+    mode = tools.TerminalMode.EXCERPTS if incomplete else tools.TerminalMode.NORMAL
+    if not cited:
+        answer = tools.ValidatedSubmission(tools.TerminalStatus.INSUFFICIENT_EVIDENCE, mode)
+        return tools.render_submission(answer), answer
+    output = ("\n" if flat else "\n\n").join(rendered)
+    if incomplete:
         output = "Partial answer\n" + output
     return output, tools.ValidatedSubmission(
-        tools.TerminalStatus.ANSWERED, context.mode, excerpt_refs=tuple(dict.fromkeys(cited)),
+        tools.TerminalStatus.ANSWERED, mode, excerpt_refs=tuple(dict.fromkeys(cited)),
     )
+
+
+def _finalize_answer(
+    question: _Question, answer: tools.ValidatedSubmission,
+    requested_reads: dict[str, frozenset[str] | None], context: tools.TerminalContext,
+) -> tuple[str, tools.ValidatedSubmission]:
+    requirements = _answer_requirements(question)
+    if question.reused_names:
+        return _render_delivered_answer(question, requirements, context)
+
+    answer = _scope_model_answer(question, answer, requested_reads)
+    if answer.status == tools.TerminalStatus.ANSWERED and (
+        len(requirements) > 1 or question.comparison or any(
+            work.group_skills or (work.tool == _PROJECT_STAFFING and work.collections == _PROJECT_ASSIGNMENTS)
+            for work in question.required
+        )
+    ):
+        return _render_delivered_answer(question, requirements, context)
+    return tools.render_submission(answer), answer
 
 
 def _conflicting_comparison(question: _Question, replaces=None, identity=None) -> bool:
@@ -1652,7 +1731,7 @@ class Chat:
     def _update_focus(self, question: _Question, answer: tools.ValidatedSubmission, *, omissions: bool) -> None:
         if answer.status != tools.TerminalStatus.ANSWERED or question.pending_employee is not None:
             return
-        refs = answer.excerpt_refs or tuple(ref for statement in answer.statements for ref in statement.evidence_refs)
+        refs = (*answer.excerpt_refs, *(ref for statement in answer.statements for ref in statement.evidence_refs))
         identities = {item for item in question.ledger.cited_identities(refs) if item.label in _PREFIXES.values()}
         subjects = {_work_subject(question, work) for work in question.required}
         if not subjects:
@@ -1803,11 +1882,7 @@ class Chat:
             staged_read = None
             staged_binding = None
             if answer is not None:
-                if question.reused_names:
-                    output, answer = _render_delivered_answer(question, requested_reads=requested_reads, context=context)
-                else:
-                    answer = _scope_model_answer(question, answer, requested_reads)
-                    output = tools.render_submission(answer)
+                output, answer = _finalize_answer(question, answer, requested_reads, context)
                 if database_finalizing:
                     self._time_left(question)
                     if answer.status != tools.TerminalStatus.ANSWERED:
