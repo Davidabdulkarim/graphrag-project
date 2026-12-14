@@ -871,6 +871,45 @@ def test_dependency_answer_covers_both_directions(harness, monkeypatch, case):
     assert (after.business_id in output) == (case in ("prerequisites", "dependents"))
 
 
+@pytest.mark.parametrize("question", ["Explain EMP-000001", "Summarize EMP-000001"])
+def test_open_answer_renders_cited_facts_instead_of_model_claims(harness, question):
+    def finish(_, result, __):
+        answer = terminal(result=result)
+        statement = answer.arguments["statements"][0]
+        statement["text"] = "Ada is the CEO."
+        answer.arguments["statements"].append({**statement, "text": "Ada manages all departments."})
+        return answer
+
+    chat = harness.chat([retrieve(ADA.business_id), finish])
+    output = chat.ask(question, unexpected_reply)
+    ref = harness.exchanges[0].steps[1][1].payload["records"][0]["evidence_ref"]
+    assert "CEO" not in output and "manages" not in output
+    assert "Engineer" in output and output.count(f"[{ref}]") == 1
+    assert chat.focus == (ADA,)
+
+
+def test_summary_uses_only_selected_skill_and_preserves_its_evidence_ref(harness):
+    skills = tuple(rm.EmployeeSkill(
+        name, name, "Technical", "expert", 3.0,
+        rm.EdgeEvidence(ADA, "HAS_SKILL", rm.EntityIdentity("Skill", name)),
+    ) for name in ("SQL", "Python"))
+    harness.operations[SKILLS].side_effect = None
+    harness.operations[SKILLS].return_value = rm.EmployeeSkillsResult(rm.LookupStatus.FOUND, candidate(ADA).summary, skills)
+
+    def finish(_, result, __):
+        selected = result.payload["records"][-1]
+        answer = terminal(citation=selected["evidence_ref"])
+        answer.arguments["statements"][0]["text"] = "Ada has no experience with Python."
+        return answer
+
+    chat = harness.chat([retrieve(ADA.business_id), finish])
+    output = chat.ask("Summarize EMP-000001", unexpected_reply)
+    selected = harness.exchanges[0].steps[1][1].payload["records"][-1]
+    assert f'[{selected["evidence_ref"]}]' in output
+    assert "Python" in output and "expert" in output
+    assert "SQL" not in output and "no experience" not in output
+
+
 def test_summary_preserves_uncertainty_about_unconfirmed_empty_lists(harness):
     harness.operations[CONTEXT].side_effect = None
     harness.operations[CONTEXT].return_value = rm.ProjectContextResult(
@@ -1345,7 +1384,8 @@ def test_asserted_menu_variant_uses_one_fresh_check_of_the_displayed_identity(ha
     def choose(prompt):
         assert f'ADA NG ({ADA.business_id})' in prompt
         assert not harness.session_open
-        return harness.reply("3")(prompt)
+        assert KATHERINE.business_id not in prompt
+        return harness.reply("2")(prompt)
 
     chat = harness.chat([
         retrieve("Ada Ng", name=reports, kind="full_name"), proposed,
@@ -1394,7 +1434,8 @@ def test_pending_asserted_selection_is_scoped_across_equivalent_routes(harness, 
         assert f'ADA NG ({ADA.business_id})' in prompt
         # Model exhaustion at the boundary after a known choice has been made.
         monkeypatch.setattr(chatbot, "MAX_RESOLUTIONS", harness.resolve.call_count)
-        return harness.reply("3")(prompt)
+        assert KATHERINE.business_id not in prompt
+        return harness.reply("2")(prompt)
 
     def after_block(declarations, result, _):
         assert result.payload == {"status": "work_limit"}
@@ -2423,7 +2464,8 @@ def test_blocked_selected_name_does_not_consume_other_required_work(harness, mon
     ], max_requests=3 if after_cutoff == "no_room" else 4)
     question = ('Staffing for project "Platform" (PRJ-000001) and skills of employee "Ada Ng" (EMP-000001) '
                 'and projects for employee "Grace Hopper" and projects for DEP-000001')
-    assert chat.ask(question, harness.reply("3")).startswith("Partial answer\n")
+    assert chat.ask(question, harness.reply("1")).startswith("Partial answer\n")
+    assert "Grace Hopper" in harness.notes[0] and KATHERINE.business_id not in harness.notes[0]
     assert len(harness.notes) == 1
     assert harness.resolve.call_count == 3
     assert read_department.call_count == (after_cutoff == "department")
@@ -2861,8 +2903,8 @@ def test_fresh_id_correction_before_delivery_uses_original_call(harness):
     assert len(harness.exchanges) == 1
 
 
-@pytest.mark.parametrize("selection, expected", [("1", GRACE), ("2", ADA)])
-def test_same_label_dependent_read_requires_operation_target_confirmation(harness, monkeypatch, selection, expected):
+@pytest.mark.parametrize("expected", [GRACE, ADA])
+def test_same_label_dependent_read_requires_operation_target_confirmation(harness, monkeypatch, expected):
     name = "get_direct_reports"
     _, _, description = chatbot.tools._RETRIEVAL[name]
     report = rm.DirectReport(candidate(GRACE).summary, rm.EdgeEvidence(GRACE, "REPORTS_TO", ADA))
@@ -2885,8 +2927,9 @@ def test_same_label_dependent_read_requires_operation_target_confirmation(harnes
     def choose(prompt):
         harness.operations[SKILLS].assert_not_called()
         assert harness.resolve.call_count == 1 and not harness.session_open
-        assert ADA.business_id in prompt and GRACE.business_id in prompt
-        return selection
+        excluded = ADA if expected == GRACE else GRACE
+        assert expected.business_id in prompt and excluded.business_id not in prompt
+        return "1"
 
     question = ("Who reports to EMP-000001, and what skills do they have?" if expected == GRACE else
                 "List EMP-000001's direct reports and show EMP-000001's skills.")
@@ -2961,12 +3004,12 @@ def test_selected_uncached_typed_name_requires_a_fresh_exact_id_check(harness, m
     question = 'Staffing of PRJ-000001 and skills of employee "Grace Hopper"?'
     if outcome == "missing_id":
         with pytest.raises(chatbot.ChatError, match="selected target could not be verified"):
-            chat.ask(question, harness.reply("2"))
+            chat.ask(question, harness.reply("1"))
     elif outcome == "oversized_id":
         with pytest.raises(chatbot.ChatError, match="selected target ID exceeds"):
-            chat.ask(question, harness.reply("2"))
+            chat.ask(question, harness.reply("1"))
     else:
-        assert chat.ask(question, harness.reply("2"))
+        assert chat.ask(question, harness.reply("1"))
     references = [(call.args[2], call.kwargs["match_by"]) for call in harness.resolve.call_args_list]
     expected = [(PROJECT.business_id, "id")]
     if outcome != "short_budget":
@@ -3024,8 +3067,8 @@ def test_correction_removes_all_superseded_spellings_from_menu_coverage_and_focu
         if len(harness.notes) == 1:
             return GRACE.business_id
         assert "Ada Ng" not in prompt and "ADA NG" not in prompt
-        assert KATHERINE.business_id in prompt and GRACE.business_id in prompt
-        return "2"
+        assert KATHERINE.business_id not in prompt and GRACE.business_id in prompt
+        return "1"
 
     chat = harness.chat([retrieve("Ada Ng", name=name, kind="full_name"), follow_report, finish], max_requests=3)
     output = chat.ask('Show reports and skills for employee "Ada Ng" (employee "ADA NG")?', reply)
@@ -3192,8 +3235,8 @@ def test_selecting_a_changed_explicit_name_in_a_conflict_menu_restarts_before_re
         if "Replace EMP-000001" in prompt:
             assert GRACE.business_id in prompt
             return "1"
-        assert "Employee Ada Ng" in prompt and KATHERINE.business_id in prompt
-        return "2"
+        assert "Employee Ada Ng" in prompt and KATHERINE.business_id not in prompt
+        return "1"
 
     def corrected(declarations, result, _):
         assert result is None
@@ -4408,6 +4451,49 @@ def test_invalid_questions_consume_no_requests(harness, question):
     with pytest.raises(chatbot.ChatError, match="2 KiB"):
         chat.ask(question, unexpected_reply)
     assert chat.remaining_requests == 20
+
+
+@pytest.mark.parametrize("case", ["oversized", "wrong_label", "mismatched_summary", "comparison", "bare_comparison"])
+def test_candidate_menu_excludes_unusable_choices(harness, case):
+    invalid = {
+        "oversized": candidate(rm.EntityIdentity("Employee", "X" * (chatbot.MAX_ID_BYTES + 1))),
+        "wrong_label": candidate(PROJECT),
+        "mismatched_summary": replace(candidate(ADA), summary=candidate(KATHERINE).summary),
+    }.get(case, candidate(ADA))
+    def resolve(session, label, reference, *, match_by):
+        if match_by == "full_name":
+            return rm.EntityResolutionResult(rm.EntityResolutionStatus.AMBIGUOUS, (invalid, candidate(GRACE)))
+        return harness.resolve_literal(session, label, reference, match_by=match_by)
+
+    harness.resolve.side_effect = resolve
+
+    def choose(prompt):
+        assert invalid.identity.business_id not in prompt
+        assert f"1. Ada Ng ({GRACE.business_id})" in prompt
+        return "1"
+
+    script = [retrieve("Ada Ng", kind="full_name", call_id="name")]
+    question = 'Skills for employee "Ada Ng"'
+    if case == "comparison":
+        question = 'Compare EMP-000001 and employee "Ada Ng"'
+        script.insert(0, retrieve(ADA.business_id))
+    elif case == "bare_comparison":
+        question = "Compare EMP-000001 and Ada Ng"
+        script.append(retrieve(ADA.business_id))
+    chat = harness.chat([*script, lambda _, result, __: terminal(result=result)])
+    assert_complete_evidence(chat.ask(question, choose))
+    harness.operations[SKILLS].assert_any_call(harness, GRACE.business_id)
+
+
+def test_no_eligible_candidates_does_not_prompt_for_arbitrary_replacement(harness):
+    harness.resolve.side_effect = None
+    harness.resolve.return_value = rm.EntityResolutionResult(
+        rm.EntityResolutionStatus.AMBIGUOUS, (candidate(PROJECT), candidate(rm.EntityIdentity("Employee", " "))),
+    )
+    chat = harness.chat([retrieve("Ada Ng", kind="full_name")])
+    with pytest.raises(chatbot.ChatError, match="not authorized"):
+        chat.ask('Skills for employee "Ada Ng"', unexpected_reply)
+    harness.operations[SKILLS].assert_not_called()
 
 
 def test_oversized_resolved_id_never_reaches_specialized_read(harness):

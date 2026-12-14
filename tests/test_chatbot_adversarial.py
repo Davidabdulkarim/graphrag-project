@@ -102,7 +102,7 @@ def test_fresh_resolution_validation(harness, monkeypatch, failure):
         chat.ask(
             'Reports for employee "Ada Ng" (EMP-000001) and '
             'skills for employee "ADA NG" (EMP-000001)',
-            harness.reply("3"),
+            harness.reply("2"),
         )
 
     harness.operations[SKILLS].assert_not_called()
@@ -152,7 +152,7 @@ def test_resolution_budget_consistency(
             "MAX_RESOLUTIONS",
             harness.resolve.call_count,
         )
-        return harness.reply("3")(prompt)
+        return harness.reply("2")(prompt)
 
     def retry(route, index):
         def step(_, result, __):

@@ -793,7 +793,7 @@ def _requested_operations(question: _Question, available: set[str]) -> Iterator[
                 yield _Work(target, operation), operation
 
 
-def _check_requested_read(question: _Question, tool: str, target: _Target, scope: _Target) -> None:
+def _is_requested_read(question: _Question, tool: str, target: _Target, scope: _Target) -> bool:
     """Match the original request scope or a verified identity bound to it."""
     subject = _subject(question, target)
     for work, operation in _requested_operations(question, question.delivered):
@@ -802,10 +802,15 @@ def _check_requested_read(question: _Question, tool: str, target: _Target, scope
         operand = _work_target(question, work)
         if isinstance(operand, str):
             if scope.kind == "full_name" and scope.literal == operand:
-                return
+                return True
         elif _read_scope(question, operand) == scope or _subject(question, operand) == subject:
-            return
-    raise ChatError("The requested retrieval target was not authorized. " + _CLARIFY)
+            return True
+    return False
+
+
+def _check_requested_read(question: _Question, tool: str, target: _Target, scope: _Target) -> None:
+    if not _is_requested_read(question, tool, target, scope):
+        raise ChatError("The requested retrieval target was not authorized. " + _CLARIFY)
 
 
 def _read_covers(read: _CompletedRead, collections: frozenset[str] | None) -> bool:
@@ -920,7 +925,9 @@ def _scope_model_answer(
                 statements.append(statement)
         if not statements:
             return tools.ValidatedSubmission(tools.TerminalStatus.INSUFFICIENT_EVIDENCE, answer.mode)
-        return replace(answer, statements=tuple(statements))
+        if len(statements) == len(answer.statements):
+            return answer
+        return tools.ValidatedSubmission.from_statements(tuple(statements), question.ledger)
 
     if not relevant:
         return tools.ValidatedSubmission(tools.TerminalStatus.INSUFFICIENT_EVIDENCE, answer.mode)
@@ -1034,6 +1041,8 @@ def _conflicting_comparison(question: _Question, replaces=None, identity=None) -
             continue
         seen.add(key)
         target = _work_target(question, work)
+        if isinstance(target, str) and previous is not None and previous.kind == "full_name" and target == previous.literal:
+            target = previous
         if isinstance(target, _Target):
             subject = identity if _target_key(target) == previous else _subject(question, target)
             if isinstance(subject, rm.EntityIdentity):
@@ -1366,9 +1375,12 @@ class Chat:
         except ValueError:
             raise tools.ToolValidationError("Invalid retrieval reference.") from None
         self._time_left(question)
+        if result.status == rm.EntityResolutionStatus.FOUND and (
+            len(result.candidates) != 1 or not tools.candidate_matches(result.candidates[0], label)
+        ):
+            raise tools.ToolValidationError("Invalid resolved identity.")
         if (
-            result.status == rm.EntityResolutionStatus.FOUND and len(result.candidates) == 1
-            and result.candidates[0].identity.label == label
+            result.status == rm.EntityResolutionStatus.FOUND
             and (match_by != "id" or result.candidates[0].identity.business_id == reference)
         ):
             cache[key] = result
@@ -1502,24 +1514,37 @@ class Chat:
             return result
         raise _RecoverableDataRead("The graph read failed.")
 
-    def _clarify(self, question, intent, result, reply, *, target_choices=(), asserted=None):
+    def _clarify(self, question, intent, result, reply, *, target_choices=(), asserted=None, replaces=None):
         candidates = result.candidates if result is not None and result.status in (
             rm.EntityResolutionStatus.FOUND, rm.EntityResolutionStatus.AMBIGUOUS,
             rm.EntitySuggestionsStatus.SUGGESTIONS,
         ) else ()
         choices = []
         for item in candidates:
+            if (
+                not tools.candidate_matches(item, intent.label)
+                or not _valid_text(item.identity.business_id, MAX_ID_BYTES)
+                or _conflicting_comparison(question, replaces, item.identity)
+            ):
+                continue
             display = f"{item.display_name} ({item.identity.business_id})"
             if asserted is not None and item.identity != asserted:
                 display = f"Replace {asserted.business_id} with {display}"
             choices.append((display, _Choice(_Target(item.identity.label, "id", item.identity.business_id), item.identity)))
+        pending_choice = False
         for target in _effective_targets(question, target_choices):
-            if (intent.tool, _read_scope(question, target)) in question.pending_reads:
+            scope = _read_scope(question, target)
+            if not _is_requested_read(question, intent.tool, target, scope):
                 continue
             identity = _choice_identity(question, target)
+            if _pending_read(question, intent.tool, scope, identity) is not None:
+                pending_choice = True
+                continue
             if identity is None and target.kind == "full_name":
                 hint = question.cache.get(target)
                 identity = hint.candidates[0].identity if hint is not None else None
+            if identity is not None and not _valid_text(identity.business_id, MAX_ID_BYTES):
+                continue
             if target.kind == "full_name" and identity is not None:
                 display = f"{target.literal} ({identity.business_id})"
                 # Preserve the shorter display of previously resolved, unasserted roots.
@@ -1528,6 +1553,10 @@ class Chat:
             else:
                 display = identity.business_id if identity is not None else target.literal
             choices.append((f"{target.label} {display}", _Choice(target, identity)))
+        if (target_choices or candidates) and not choices:
+            if pending_choice:
+                raise _WorkLimit(resource="resolver")
+            raise ChatError("The requested retrieval target was not authorized. " + _CLARIFY)
         if choices:
             lines = [f"{index}. {display_text(name)}" for index, (name, _) in enumerate(choices, 1)]
             prompt = "\n".join(["Select the intended target, or enter /cancel.", *lines, "Selection: "])
@@ -1671,9 +1700,10 @@ class Chat:
                 raise _WorkLimit()
             if intent.label != "Department" and question.resolutions >= MAX_RESOLUTIONS:
                 raise _WorkLimit(resource="resolver")
+            previous = authorization.root or proposed
             choice = self._clarify(
                 question, intent, result, reply, target_choices=authorization.choices,
-                asserted=_assertion_identity(question, authorization.root),
+                asserted=_assertion_identity(question, authorization.root), replaces=previous,
             )
             selected = choice.target
             _check_superseded_name(question, selected)
@@ -1681,7 +1711,6 @@ class Chat:
             if (intent.tool, selected_scope) in question.pending_reads:
                 raise _WorkLimit(resource="resolver")
 
-            previous = authorization.root or proposed
             dispatch_target = selected
             if selected.kind == "full_name":
                 identity = choice.identity

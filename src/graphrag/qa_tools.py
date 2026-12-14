@@ -11,7 +11,7 @@ from neo4j import Session
 from graphrag import graph_retriever as retrieval
 from graphrag import retrieval_models as rm
 from graphrag.llm.contracts import SUBMIT_ANSWER, ProviderError, ToolCall, ToolSpec, validate_tool_arguments
-from graphrag.qa_evidence import EvidenceLedger, RetrievalResult, display_text
+from graphrag.qa_evidence import EvidenceLedger, RetrievalResult
 
 AnchorLabel = Literal["Employee", "Project", "Department"]
 ReferenceKind = Literal["id", "full_name", "entity_ref"]
@@ -134,6 +134,17 @@ def suggest_targets(
         raise ToolValidationError("Invalid suggestion reference.") from None
 
 
+def candidate_matches(candidate: rm.EntityCandidate, label: str) -> bool:
+    """Require the displayed profile and the selectable identity to describe the same entity."""
+    identity = candidate.identity
+    if identity.label != label:
+        return False
+    summary = candidate.summary
+    if label == "Employee" and isinstance(summary, rm.EmployeeSummary):
+        return summary.employee_id == identity.business_id
+    return label == "Project" and isinstance(summary, rm.ProjectSummary) and summary.project_id == identity.business_id
+
+
 def confirm_choice(
     tool: str,
     result: rm.EntitySuggestionsResult | rm.EntityResolutionResult,
@@ -148,7 +159,10 @@ def confirm_choice(
         )
         or (result.status == rm.EntityResolutionStatus.FOUND and len(result.candidates) != 1)
         or _RETRIEVAL[tool][0] != selection.label
-        or not any(candidate.identity == selection for candidate in result.candidates)
+        or not any(
+            candidate.identity == selection and candidate_matches(candidate, selection.label)
+            for candidate in result.candidates
+        )
     ):
         raise ToolValidationError("Selection is not an available target.")
     return TargetIntent(tool, selection.label, "id", selection.business_id)
@@ -238,7 +252,7 @@ def dispatch_retrieval(
             raise ToolValidationError("Invalid retrieval reference.") from None
         if resolved.status != rm.EntityResolutionStatus.FOUND:
             return resolved
-        if len(resolved.candidates) != 1 or resolved.candidates[0].identity.label != label:
+        if len(resolved.candidates) != 1 or not candidate_matches(resolved.candidates[0], label):
             raise ToolValidationError("Invalid resolved identity.")
         if kind == "id" and resolved.candidates[0].identity.business_id != reference:
             raise ToolValidationError("Invalid resolved identity.")
@@ -279,6 +293,12 @@ class ValidatedSubmission:
     excerpts: tuple[str, ...] = ()
     excerpt_refs: tuple[str, ...] = ()
 
+    @classmethod
+    def from_statements(cls, statements: tuple[AnswerStatement, ...], evidence: EvidenceLedger) -> "ValidatedSubmission":
+        # Citations select records. The provider's prose has no independent factual validation.
+        refs = tuple(dict.fromkeys(ref for statement in statements for ref in statement.evidence_refs))
+        return cls(TerminalStatus.ANSWERED, TerminalMode.NORMAL, statements, excerpts=evidence.excerpts(refs))
+
 
 def _citations(references: list[str], evidence: EvidenceLedger) -> tuple[str, ...]:
     if (
@@ -318,7 +338,7 @@ def validate_submission(
             AnswerStatement(statement["text"], _citations(statement["evidence_refs"], evidence))
             for statement in statements
         )
-        return ValidatedSubmission(status, mode, statements=validated)
+        return ValidatedSubmission.from_statements(validated, evidence)
 
     if statements or excerpt_refs:
         raise ToolValidationError("A non-answer cannot contain factual output.")
@@ -340,9 +360,9 @@ def render_submission(submission: ValidatedSubmission) -> str:
     if submission.status == TerminalStatus.ANSWERED:
         if submission.mode == TerminalMode.EXCERPTS:
             return render_partial(submission)
-        return "\n".join(
-            f"- {display_text(item.text)} [{', '.join(item.evidence_refs)}]" for item in submission.statements
-        )
+        if not submission.excerpts:
+            raise ToolValidationError("Missing evidence for answer.")
+        return "\n".join(f"- {line}" for line in submission.excerpts)
     return {
         TerminalStatus.INSUFFICIENT_EVIDENCE: "The available evidence is insufficient to answer the question.",
         TerminalStatus.NEEDS_CLARIFICATION: "Please clarify the intended target or request.",

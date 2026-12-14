@@ -1,3 +1,4 @@
+from dataclasses import replace
 from unittest.mock import Mock, call
 
 import pytest
@@ -34,8 +35,22 @@ def _retrieval_call(name=EMPLOYEE_TOOL, kind="id", reference="EMP-1"):
 
 
 def _candidate(label, identifier, basis=rm.EntityMatchBasis.EXACT_ID):
-    summary = EMPLOYEE if label == "Employee" else PROJECT
+    summary = replace(EMPLOYEE, employee_id=identifier) if label == "Employee" else replace(PROJECT, project_id=identifier)
     return rm.EntityCandidate(rm.EntityIdentity(label, identifier), summary, basis)
+
+
+def test_inconsistent_candidate_profile_cannot_authorize_selection_or_dispatch(monkeypatch):
+    candidate = replace(_candidate("Employee", "EMP-1"), summary=replace(EMPLOYEE, employee_id="EMP-2"))
+    result = rm.EntityResolutionResult(rm.EntityResolutionStatus.FOUND, (candidate,))
+    operation = _stub_operation(monkeypatch, EMPLOYEE_TOOL, rm.EmployeeSkillsResult(FOUND, EMPLOYEE))
+    with pytest.raises(tools.ToolValidationError, match="not an available target"):
+        tools.confirm_choice(EMPLOYEE_TOOL, result, candidate.identity)
+    with pytest.raises(tools.ToolValidationError, match="Invalid resolved identity"):
+        tools.dispatch_retrieval(
+            Mock(), _retrieval_call(), intent=tools.TargetIntent(EMPLOYEE_TOOL, "Employee", "id", "EMP-1"),
+            evidence=EvidenceLedger(), resolve=Mock(return_value=result),
+        )
+    operation.assert_not_called()
 
 
 def _retrieval_result(name, identifier):
@@ -415,14 +430,12 @@ def test_one_closed_terminal_schema_and_statement_level_citation_reuse():
     ledger = EvidenceLedger()
     row = _deliver(ledger, rm.EmployeeSkillsResult(FOUND, EMPLOYEE))
     ref = row["evidence_ref"]
-    claims = [_statement("Ada Ng is recorded.", ref), _statement("The job title is Engineer.\x1b", ref)]
+    claims = [_statement("Ada Ng is recorded.", ref), _statement("The job title is CEO.\x1b", ref)]
     validated = tools.validate_submission(
         _submission(statements=claims), ledger, context=tools.TerminalContext(tools.TerminalMode.NORMAL),
     )
     assert [statement.evidence_refs for statement in validated.statements] == [(ref,), (ref,)]
-    assert tools.render_submission(validated) == (
-        f"- Ada Ng is recorded. [{ref}]\n- The job title is Engineer.\\u001b [{ref}]"
-    )
+    assert tools.render_submission(validated) == f"- {ledger.excerpts((ref,))[0]}"
 
 
 @pytest.mark.parametrize(("status", "mode", "clarifies", "unsupported", "valid"), [
