@@ -884,8 +884,67 @@ def test_open_answer_renders_cited_facts_instead_of_model_claims(harness, questi
     output = chat.ask(question, unexpected_reply)
     ref = harness.exchanges[0].steps[1][1].payload["records"][0]["evidence_ref"]
     assert "CEO" not in output and "manages" not in output
-    assert "Engineer" in output and output.count(f"[{ref}]") == 1
+    assert "Engineer" in output and output.count(f"[{ref}] anchor:") == 1
+    assert output.count(f"No skills recorded for Employee {ADA.business_id}. [{ref}]") == 1
     assert chat.focus == (ADA,)
+
+
+@pytest.mark.parametrize("tool,result,collections", [
+    (PROJECTS, rm.EmployeeProjectsResult(rm.LookupStatus.FOUND, candidate(ADA).summary), ("assignments",)),
+    ("get_employee_technologies", rm.EmployeeTechnologiesResult(
+        rm.LookupStatus.FOUND, candidate(ADA).summary,
+    ), ("technologies",)),
+    ("get_direct_reports", rm.DirectReportsResult(rm.LookupStatus.FOUND, candidate(ADA).summary), ("reports",)),
+    ("get_management_chain", rm.ManagementChainResult(
+        rm.LookupStatus.FOUND, replace(candidate(ADA).summary, job_title="CEO"),
+        termination=rm.ChainTermination.REACHED_CEO,
+    ), ("hops",)),
+    (STAFFING, rm.ProjectStaffingResult(rm.LookupStatus.FOUND, candidate(PROJECT).summary), ("assignments",)),
+    ("get_project_dependencies", rm.ProjectDependenciesResult(
+        rm.LookupStatus.FOUND, candidate(PROJECT).summary,
+    ), ("prerequisites", "dependents")),
+    (CONTEXT, rm.ProjectContextResult(
+        rm.LookupStatus.FOUND, candidate(PROJECT).summary,
+        issues=(rm.DataIssue(rm.IssueCode.MISSING_REQUIREMENTS, 1),),
+    ), ("clients", "technologies", "requirements")),
+    ("get_department_organization", rm.DepartmentOrganizationResult(
+        rm.LookupStatus.FOUND, rm.DepartmentSummary("DEP-000001", "Operations"),
+    ), ("members", "offices", "projects")),
+    ("get_recorded_skill_coverage", rm.RecordedSkillCoverageResult(
+        rm.LookupStatus.FOUND, candidate(PROJECT).summary, rm.CoverageAssessment.ASSESSED,
+        (rm.SkillRequirement("S-1", "SQL", "advanced",
+                             rm.EdgeEvidence(PROJECT, "REQUIRES_SKILL", rm.EntityIdentity("Skill", "S-1"))),),
+    ), ("candidates",)),
+])
+def test_summary_preserves_each_confirmed_absence_on_selected_anchor(harness, monkeypatch, tool, result, collections):
+    label, _, description = chatbot.tools._RETRIEVAL[tool]
+    identifier = {"Employee": ADA.business_id, "Project": PROJECT.business_id, "Department": "DEP-000001"}[label]
+    monkeypatch.setitem(chatbot.tools._RETRIEVAL, tool, (label, Mock(return_value=result), description))
+    chat = harness.chat([retrieve(identifier, name=tool), lambda _, data, __: terminal(result=data)])
+    output = chat.ask(f"Summarize {identifier}", unexpected_reply)
+    ref = harness.exchanges[0].steps[1][1].payload["records"][0]["evidence_ref"]
+    assert_complete_evidence(output)
+    assert output.count(f"[{ref}] anchor:") == 1
+    for collection in collections:
+        message = (f"No active employees qualified for {label} {identifier} based on recorded skills."
+                   if collection == "candidates" else f"No {collection} recorded for {label} {identifier}.")
+        assert output.count(f"{message} [{ref}]") == 1
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_summary_keeps_absences_local_to_selected_read(harness, partial):
+    harness.operations[SKILLS].side_effect = None
+    harness.operations[SKILLS].return_value = rm.EmployeeSkillsResult(
+        rm.LookupStatus.FOUND, candidate(ADA).summary, truncated=partial,
+    )
+    chat = harness.chat([
+        retrieve(ADA.business_id), retrieve(ADA.business_id, name=PROJECTS, call_id="projects"),
+        lambda _, data, __: terminal(result=data, excerpts=partial),
+    ])
+    output = chat.ask("Summarize EMP-000001", unexpected_reply)
+    assert output.startswith("Partial answer") == partial
+    assert "No assignments recorded" in output and "No skills recorded" not in output
+    assert harness.exchanges[0].steps[1][1].payload["records"][0]["evidence_ref"] not in output
 
 
 def test_summary_uses_only_selected_skill_and_preserves_its_evidence_ref(harness):
@@ -908,6 +967,21 @@ def test_summary_uses_only_selected_skill_and_preserves_its_evidence_ref(harness
     assert f'[{selected["evidence_ref"]}]' in output
     assert "Python" in output and "expert" in output
     assert "SQL" not in output and "no experience" not in output
+
+
+def test_summary_distinguishes_confirmed_and_incomplete_lists_on_same_anchor(harness):
+    harness.operations[CONTEXT].side_effect = None
+    harness.operations[CONTEXT].return_value = rm.ProjectContextResult(
+        rm.LookupStatus.FOUND, candidate(PROJECT).summary, technologies_truncated=True,
+        rejected_collections=frozenset({"clients"}),
+    )
+    chat = harness.chat([
+        retrieve(PROJECT.business_id, name=CONTEXT), lambda _, data, __: terminal(result=data, excerpts=True),
+    ])
+    output = chat.ask("Summarize PRJ-000001", unexpected_reply)
+    assert output.startswith("Partial answer\n")
+    assert "No requirements recorded" in output
+    assert "No clients recorded" not in output and "No technologies recorded" not in output
 
 
 def test_summary_preserves_uncertainty_about_unconfirmed_empty_lists(harness):

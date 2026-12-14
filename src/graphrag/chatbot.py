@@ -900,22 +900,23 @@ def _scope_model_answer(
     for read_id, collections, evidence in _requested_evidence(question, requested_reads):
         subject = question.completed[read_id].anchor
         fact_subjects.update(dict.fromkeys(evidence.citations, subject))
-        if evidence.anchor_ref is not None:
-            anchor_subjects[evidence.anchor_ref] = subject
-            if evidence.empty_collections:
-                fact_subjects[evidence.anchor_ref] = subject
-        if answer.mode == tools.TerminalMode.EXCERPTS:
-            excerpts = question.ledger.cited_excerpts(evidence.citations, collections=collections)
-            relevant.update((ref, (line,)) for ref, line in excerpts)
-            if evidence.anchor_ref is not None and evidence.empty_collections:
-                empty = tuple(
-                    _empty_excerpt(collection, evidence.anchor_ref, subject=subject)
-                    for collection in evidence.empty_collections
-                )
-                relevant[evidence.anchor_ref] = relevant.get(evidence.anchor_ref, ()) + empty
+        excerpts = question.ledger.cited_excerpts(evidence.citations, collections=collections)
+        relevant.update((ref, (line,)) for ref, line in excerpts)
+        anchor = evidence.anchor_ref
+        if anchor is None:
+            continue
+        anchor_subjects[anchor] = subject
+        # A profile citation can also support several independent, confirmed absences.
+        if evidence.empty_collections:
+            fact_subjects[anchor] = subject
+            empty = tuple(
+                _empty_excerpt(collection, anchor, subject=subject)
+                for collection in evidence.empty_collections
+            )
+            relevant[anchor] = relevant.get(anchor, ()) + empty
 
+    statements = []
     if answer.mode == tools.TerminalMode.NORMAL:
-        statements = []
         for statement in answer.statements:
             supporting_subjects = {fact_subjects[ref] for ref in statement.evidence_refs if ref in fact_subjects}
             if all(
@@ -923,18 +924,18 @@ def _scope_model_answer(
                 for ref in statement.evidence_refs
             ):
                 statements.append(statement)
-        if not statements:
-            return tools.ValidatedSubmission(tools.TerminalStatus.INSUFFICIENT_EVIDENCE, answer.mode)
-        if len(statements) == len(answer.statements):
-            return answer
-        return tools.ValidatedSubmission.from_statements(tuple(statements), question.ledger)
-
-    if not relevant:
+        chosen = {ref for statement in statements for ref in statement.evidence_refs}
+    else:
+        # A selection outside the requested scope cannot displace the relevant evidence.
+        chosen = set(answer.excerpt_refs).intersection(relevant) or set(relevant)
+    references = tuple(ref for ref in relevant if ref in chosen)
+    if not references:
         return tools.ValidatedSubmission(tools.TerminalStatus.INSUFFICIENT_EVIDENCE, answer.mode)
-    chosen = set(answer.excerpt_refs).intersection(relevant)
-    # A model selection made entirely outside the requested scope cannot displace the relevant evidence.
-    references = tuple(ref for ref in relevant if not chosen or ref in chosen)
-    return replace(answer, excerpts=tuple(line for ref in references for line in relevant[ref]), excerpt_refs=references)
+    lines = tuple(line for ref in references for line in relevant[ref])
+    return replace(
+        answer, statements=tuple(statements), excerpts=lines,
+        excerpt_refs=references if answer.mode == tools.TerminalMode.EXCERPTS else (),
+    )
 
 
 def _render_delivered_answer(
