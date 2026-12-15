@@ -60,6 +60,7 @@ class RecordedMatches:
 class ReportingPath:
     employee: rm.EmployeeSummary
     hops: tuple[rm.ManagementHop, ...]
+    truncated: bool = False
 
 
 T = TypeVar("T")

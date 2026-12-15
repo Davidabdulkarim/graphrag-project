@@ -486,6 +486,11 @@ def test_reporting_chain_preserves_direction_and_checks_depth(constrained_graph,
     ) == tuple((prefix + str(i), prefix + str(i + 1)) for i in range(min(depth, 16)))
     ceo = get_management_chain(session, prefix + str(depth))
     assert ceo.hops == () and ceo.termination == ChainTermination.REACHED_CEO
+    if depth == 17:
+        scoped = session.execute_read(
+            retrieval._management_chain, prefix + "0", include=lambda _, key: key != prefix + "17",
+        )
+        assert scoped.hops == result.hops and scoped.termination is None
 
 
 @pytest.mark.parametrize(
@@ -1081,6 +1086,16 @@ def test_project_dependencies_and_project_context_handle_malformed_records(const
         "token", "labels", "id", "name", "status", "description", "priority", "start_date", "end_date",
     }
     assert anchor["id"] == project_id
+
+    _run(constrained_graph, """
+        MATCH (c:Client {client_id: $prefix + 'client-000'})
+        REMOVE c.country SET c.industry = 42
+    """)
+    local = retrieval.get_project_context(session, project_id)
+    assert not local.clients_truncated and local.clients[0].client_id == prefix + "client-001"
+    scoped = session.execute_read(retrieval._project_context, project_id, client_field=lambda *_: False)
+    assert scoped.clients_truncated and scoped.clients[0].client_id == prefix + "client-000"
+    assert scoped.clients[0].industry is scoped.clients[0].country is None
 
 
 @pytest.mark.neo4j_live

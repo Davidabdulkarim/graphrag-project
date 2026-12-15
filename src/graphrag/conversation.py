@@ -86,6 +86,7 @@ class _QuestionAuthority:
         for request, facts in self._facts.items():
             if not authorize(self._context, request, facts, now=now).allowed:
                 raise AccessDenied()
+        return now
 
     def observe(self, result):
         origin = result.provenance
@@ -96,9 +97,9 @@ class _QuestionAuthority:
 
 
 class _EnterpriseReader:
-    def __init__(self, session, context, purpose, authority, clock):
+    def __init__(self, session, context, purpose, authority, clock, classify):
         self._reader = AuthorizedGraphRetriever(
-            session, context=context, source=authority, purpose=purpose, clock=clock,
+            session, context=context, source=authority, purpose=purpose, clock=clock, classify=classify,
         )
         self._authority = authority
 
@@ -157,7 +158,7 @@ class _Turn(chatbot.Chat):
                          context_factory=lambda: context, max_requests=state.remaining)
 
     def _reader(self, session):
-        return _EnterpriseReader(session, self.context, self.purpose, self.authority, self.utc)
+        return _EnterpriseReader(session, self.context, self.purpose, self.authority, self.utc, self.classify)
 
     def _question_scope(self, text):
         match = re.fullmatch(r"(?i:approved summaries for) ((EMP|DEP|PRJ)-[0-9]{6,})[?]?", text.strip())
@@ -175,7 +176,8 @@ class _Turn(chatbot.Chat):
         if self.destination is not None:
             request = DisclosureRequest(self.destination, self.purpose, levels)
             approval = self.approval(self.destination, self.purpose) if self.approval else None
-            if evaluate_disclosure(self.context, request, approval, now=self.utc()) is not DisclosureDecision.ALLOW:
+            now = self.authority.check()
+            if evaluate_disclosure(self.context, request, approval, now=now) is not DisclosureDecision.ALLOW:
                 raise AccessDenied()
 
     def _before_step(self, exchange, declarations, staged):

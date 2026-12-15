@@ -46,7 +46,7 @@ def _project(decision: AuthorizationDecision, result):
     if LABELS[op] == "Project" and result.project.status not in ("active", "planned"):
         raise AccessDenied()
     if op == Op.CHAIN:
-        return ReportingPath(result.employee, result.hops)
+        return ReportingPath(result.employee, result.hops, result.termination == rm.ChainTermination.DEPTH_LIMIT)
     if op == Op.COVERAGE:
         if result.assessment != rm.CoverageAssessment.ASSESSED:
             raise AccessDenied()
@@ -66,11 +66,7 @@ def _project(decision: AuthorizationDecision, result):
             )
             return Staffing(result.project, owner, manager, assignments, result.truncated)
         details = result.details
-        clients = tuple(Client(
-            c.client_id, c.name,
-            c.industry if decision.field("Client", c.client_id, "industry") else None,
-            c.country if decision.field("Client", c.client_id, "country") else None,
-        ) for c in result.clients)
+        clients = tuple(Client(c.client_id, c.name, c.industry, c.country) for c in result.clients)
         return ProjectContext(
             result.project, owner, details.description, details.start_date, details.end_date,
             details.priority if decision.field("Project", key, "priority") else None,
@@ -95,6 +91,8 @@ def _read_anchor(tx, decision):
     op, key = decision.request.operation, decision.request.identifier
     if op == Op.ORGANIZATION:
         result = _READERS[op](tx, key)
+    elif op == Op.CONTEXT:
+        result = _READERS[op](tx, key, include=decision.includes, client_field=decision.field)
     elif op == Op.CHAIN and key != decision.employee:
         result = graph._management_chain(
             tx, key, include=decision.includes, continue_from=(decision.team | decision.hr).__contains__,
@@ -115,9 +113,23 @@ def _read_anchor(tx, decision):
     return _project(decision, result)
 
 
-def _classification(decision, result, summaries):
+def _classification(decision, result, summaries, classify):
     """Conservative whole-product classification, including contextual sensitivity."""
     op = decision.request.operation
+    if op == Op.CONTEXT:
+        level = C.CONFIDENTIAL if summaries or result.clients or result.priority is not None else C.RESTRICTED
+        if result.description is None:
+            return level
+        # Without a trusted classifier, keep free text at the strictest level.
+        if classify is None:
+            return C.HIGHLY_CONFIDENTIAL
+        try:
+            description_level = classify(result.description)
+        except Exception:
+            raise AccessDenied() from None
+        if type(description_level) is not C:
+            raise AccessDenied()
+        return max(level, description_level)
     if summaries or op in (Op.PROJECTS, Op.SKILLS, Op.TECHNOLOGIES, Op.COVERAGE):
         return C.CONFIDENTIAL
     if op in (Op.SUGGEST, Op.RESOLVE):
@@ -132,8 +144,6 @@ def _classification(decision, result, summaries):
         if result.manager and result.manager.employee.employee_id not in decision.facts.directory:
             return C.CONFIDENTIAL
         return C.RESTRICTED
-    if op == Op.CONTEXT:
-        return C.CONFIDENTIAL if result.clients or result.priority is not None else C.RESTRICTED
     if op == Op.ORGANIZATION:
         if decision.request.identifier not in decision.facts.directory:
             return C.CONFIDENTIAL
@@ -153,7 +163,8 @@ class AuthorizedGraphRetriever:
     """One trusted request and purpose. Acquire a fresh snapshot on each attempt."""
 
     def __init__(self, session: Session, *, context: RequestContext, source: AuthoritySource,
-                 purpose: AccessPurpose, clock: Callable[[], datetime]):
+                 purpose: AccessPurpose, clock: Callable[[], datetime],
+                 classify: Callable[[str], C | None] | None = None):
         if (type(context) is not RequestContext or context.mode is not ExecutionMode.ENTERPRISE
                 or type(purpose) is not AccessPurpose):
             raise AccessDenied()
@@ -166,6 +177,7 @@ class AuthorizedGraphRetriever:
         self._source = source
         self._purpose = purpose
         self._clock = clock
+        self._classify = classify
 
     def _run(self, request, work):
         def attempt(tx):
@@ -179,12 +191,19 @@ class AuthorizedGraphRetriever:
             result = work(tx, decision)
             if not authorize(self._context, request, facts, now=self._clock()).allowed:
                 raise AccessDenied()
-            summaries = decision.summaries()
-            provenance = Provenance(request, _classification(decision, result, summaries),
-                                    min(facts.valid_until, self._context.principal.valid_until))
-            return ScopedResult(result, summaries, provenance)
+            return decision, result
 
-        return graph._read(self._session, "Authorized retrieval", attempt)
+        # Classify only the successful read, outside the driver's retry loop.
+        decision, result = graph._read(self._session, "Authorized retrieval", attempt)
+        summaries = decision.summaries()
+        classification = _classification(decision, result, summaries, self._classify)
+        if request.operation == Op.CONTEXT and not authorize(
+            self._context, request, decision.facts, now=self._clock(),
+        ).allowed:
+            raise AccessDenied()
+        provenance = Provenance(request, classification,
+                                min(decision.facts.valid_until, self._context.principal.valid_until))
+        return ScopedResult(result, summaries, provenance)
 
     def _anchor(self, op, key):
         graph._validate_id(key, "business ID")

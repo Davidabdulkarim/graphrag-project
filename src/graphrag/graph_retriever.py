@@ -919,7 +919,10 @@ def _context_requirements(
         )
 
 
-def _project_context(tx: ManagedTransaction, project_id: str, *, include: _Include = _all_items) -> ProjectContextResult:
+def _project_context(
+    tx: ManagedTransaction, project_id: str, *, include: _Include = _all_items,
+    client_field: Callable[[str, str, str], bool] | None = None,
+) -> ProjectContextResult:
     lookup, node = _anchor(tx, _PROJECT_CONTEXT_ANCHOR, project_id, "Project")
     if node is None:
         return ProjectContextResult(lookup)
@@ -932,12 +935,20 @@ def _project_context(tx: ManagedTransaction, project_id: str, *, include: _Inclu
     token = node["token"]
     details = _project_details(node, issues, rejected)
     owner = _project_owner(tx, project_id, token, issues, rejected)
+
+    def client_value(endpoint: _Fields, field: str) -> str | None:
+        if client_field is not None and not client_field("Client", endpoint["id"], field):
+            return None
+        value = endpoint.get(field)
+        return value if _text(value) else None
+
+    required = _CLIENT_FIELDS if client_field is None else ("name",)
     client_edges = _project_context_endpoints(
-        tx, _PROJECT_CLIENTS, token, issues, "Client", _CLIENT_FIELDS, rejected=rejected, collection="clients",
+        tx, _PROJECT_CLIENTS, token, issues, "Client", required, rejected=rejected, collection="clients",
     )
     clients = nsmallest(_RESULT_LIMIT + 1, (
         ProjectClient(
-            endpoint["id"], endpoint["name"], endpoint["industry"], endpoint["country"],
+            endpoint["id"], endpoint["name"], client_value(endpoint, "industry"), client_value(endpoint, "country"),
             _edge("Project", project_id, "DELIVERED_FOR", "Client", endpoint["id"]),
         )
         for endpoint in (edge.endpoint for edge in client_edges) if include("clients", endpoint["id"])
@@ -1063,12 +1074,12 @@ def _management_chain(
         if token in visited:
             termination = ChainTermination.CYCLE
             break
-        if len(hops) == _MANAGEMENT_DEPTH:
-            termination = ChainTermination.DEPTH_LIMIT
-            break
         manager = _employee(manager_node)
         if not include("hops", manager.employee_id):
             termination = None
+            break
+        if len(hops) == _MANAGEMENT_DEPTH:
+            termination = ChainTermination.DEPTH_LIMIT
             break
         hops.append(ManagementHop(
             manager, _edge("Employee", current.employee_id, "REPORTS_TO", "Employee", manager.employee_id),

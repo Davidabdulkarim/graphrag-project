@@ -12,10 +12,11 @@ from graphrag.authorization import (
     AccessDenied, AccessPurpose as Purpose, AuthorizationFacts, AuthorizationRequest,
     AuthorizedGraphRetriever, Operation as Op, authorize,
 )
-from graphrag.authorization.contracts import ApprovedSummary, Assignment, HistoricalSummary, Product
+from graphrag.authorization.contracts import ApprovedSummary, Assignment, HistoricalSummary, InformationClass, Product
 from graphrag.authorization.permissions import CLASSIFICATION, COLLECTIONS, LABELS, RELATION_CLASSES
 from graphrag.authorization.projections import RosterEntry
 from graphrag.constraints import constraint_name
+from graphrag.qa_evidence import prepare_evidence
 from graphrag.identity import (
     AuthenticatedPrincipal, BusinessRole as Role, ExecutionMode, PrincipalId, RequestContext, local_context,
 )
@@ -172,7 +173,7 @@ def data():
     }
 
 
-def reader(pair, rows=None):
+def reader(pair, rows=None, *, classify=None):
     c, f = pair
     source = Mock()
     source.snapshot.return_value = f
@@ -194,7 +195,8 @@ def reader(pair, rows=None):
         return iter(rows.get(query, ()))
 
     tx.run.side_effect = run
-    api = AuthorizedGraphRetriever(session, context=c, source=source, purpose=f.purpose, clock=lambda: NOW)
+    api = AuthorizedGraphRetriever(session, context=c, source=source, purpose=f.purpose, clock=lambda: NOW,
+                                   classify=classify)
     return api, tx, source
 
 
@@ -223,6 +225,43 @@ def test_employee_reads_and_scoped_singletons():
     bob[g._EMPLOYEE_ANCHOR] = [{"node": _employee("Bob")}]
     dm, _, _ = reader(setup_authority("Clara", (E, D), PERSONNEL), bob)
     assert dm.get_employee_organization("Bob").value.office is None
+
+
+def test_context_classification_preserves_floor_and_runs_once_after_retry():
+    api, _, _ = reader(setup_authority())
+    assert api.get_project_context("Atlas").provenance.classification is InformationClass.HIGHLY_CONFIDENTIAL
+    classifier = Mock(return_value=InformationClass.INTERNAL)
+    api, tx, _ = reader(setup_authority(), classify=classifier)
+
+    def retry(callback):
+        callback(tx)
+        return callback(tx)
+
+    api._session.execute_read.side_effect = retry
+    assert api.get_project_context("Atlas").provenance.classification is InformationClass.RESTRICTED
+    classifier.assert_called_once_with("Delivery")
+    manager, _, _ = reader(setup_authority("Bob", (E, P), DELIVERY), classify=classifier)
+    assert manager.get_project_context("Atlas").provenance.classification is InformationClass.CONFIDENTIAL
+
+
+def test_client_field_approvals_before_ranking():
+    context, facts = setup_authority("Bob", (E, P), DELIVERY)
+    rows = data()
+    keys = [f"client-{i:03}" for i in range(101)]
+    approvals = frozenset(("Atlas", key, field) for key in keys for field in ("client_id", "name"))
+    approvals |= {("Atlas", keys[0], "industry"), ("Atlas", keys[1], "country")}
+    rows[g._PROJECT_CLIENTS] = [
+        _related(node("Client", key, industry="Banking" if key == keys[0] else None,
+                      country="SE" if key == keys[1] else 42)) for key in reversed(keys)
+    ]
+    api, _, _ = reader((context, replace(facts, clients=approvals)), rows)
+    result = api.get_project_context("Atlas").value
+    assert result.clients_truncated and [c.client_id for c in result.clients] == keys[:100]
+    assert result.clients[0].industry == "Banking" and result.clients[0].country is None
+    assert result.clients[1].industry is None and result.clients[1].country == "SE"
+    rows[g._PROJECT_CLIENTS][-1]["edge_count"] = 2
+    result = api.get_project_context("Atlas").value
+    assert not result.clients_truncated and [c.client_id for c in result.clients] == keys[1:]
 
 
 def test_project_projections_and_eligibility_before_caps():
@@ -423,6 +462,34 @@ def test_snapshot_refresh_for_discovery_and_self_service():
     assert not tx.run.call_args.kwargs["eligible"]
     assert not api.get_employee_projects("Alice").value.assignments
     assert api.get_employee_skills("Alice").value.skills
+
+
+@pytest.mark.parametrize("extra", ["visible", "hidden", "absent", "cycle"])
+def test_reporting_path_truncation_requires_visible_next_hop(extra):
+    context, facts = setup_authority()
+    managers = [f"Manager-{i}" for i in range(16)]
+    visible = set(managers)
+    if extra == "visible":
+        visible.add("Next")
+    if extra != "absent":
+        managers.append("Alice" if extra == "cycle" else "Next")
+    api, tx, _ = reader((context, replace(facts, directory=facts.directory | visible)))
+    run = tx.run.side_effect
+    path = iter(managers)
+
+    def chain(query, **params):
+        if query != g._REPORTS_TO:
+            return run(query, **params)
+        manager = next(path, None)
+        return [{"node": _employee(manager)}] if manager else []
+
+    tx.run.side_effect = chain
+    response = api.get_management_chain("Alice")
+    assert len(response.value.hops) == 16
+    payload = prepare_evidence(response).payload
+    assert "termination" not in payload
+    assert payload["source_truncated"]["hops"] is (extra == "visible")
+    assert response.value.truncated is (extra == "visible")
 
 
 def test_competing_singletons_and_scoped_chain():

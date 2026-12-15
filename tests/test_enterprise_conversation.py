@@ -178,6 +178,35 @@ def test_no_live_client_and_unknown_content():
     assert all(call.args[0] == "SHOW CONSTRAINTS" for call in tx.run.call_args_list)
 
 
+def test_graph_grant_expires_during_approval():
+    now = NOW
+    expiry = NOW + timedelta(minutes=1)
+    classifier = Mock(return_value=C.INTERNAL)
+
+    def approve(destination, purpose):
+        nonlocal now
+        if source.snapshot.called:
+            now = expiry
+        return APPROVAL
+
+    chat, _, source, _, _ = environment(clock=lambda: now, approval=approve, classify=classifier)
+    source.snapshot.return_value = replace(source.snapshot.return_value, valid_until=expiry)
+    with pytest.raises(ConversationError):
+        chat.ask(f"Context of {PROJECT}?", unexpected, script=script(Op.CONTEXT, PROJECT, DEST))
+    assert now == expiry and chat.remaining_requests == 19
+    assert all("submit_answer" not in call.args[0] for call in classifier.call_args_list)
+
+
+@pytest.mark.parametrize("classification", [None, C.CONFIDENTIAL, C.HIGHLY_CONFIDENTIAL])
+def test_description_blocks_external_processing(classification):
+    classifier = Mock(side_effect=lambda text: classification if text == "Delivery" else C.INTERNAL)
+    chat, *_ = environment(classify=classifier, approval=lambda *_: APPROVAL)
+    with pytest.raises(ConversationError):
+        chat.ask(f"Context of {PROJECT}?", unexpected, script=script(Op.CONTEXT, PROJECT, DEST))
+    classifier.assert_any_call("Delivery")
+    assert chat.remaining_requests == 19
+
+
 def test_approval_is_rechecked_before_followup():
     approval = Mock(side_effect=[APPROVAL, None])
     chat, *_ = environment(approval=approval)

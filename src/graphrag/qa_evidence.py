@@ -319,7 +319,7 @@ def _scoped_layout(response: scoped.ScopedResult):
     request = response.provenance.request
     if isinstance(value, scoped.ReportingPath):
         validate_management_prefix(value.employee, value.hops)
-        singles, groups, flags = {"anchor": value.employee}, {"hops": value.hops}, {"hops": False}
+        singles, groups, flags = {"anchor": value.employee}, {"hops": value.hops}, {"hops": value.truncated}
     elif isinstance(value, scoped.Staffing):
         singles = {"anchor": value.project, "owner": value.owner, "manager": value.manager}
         assignments = tuple((value.project, a) if type(a) is scoped.RosterEntry else a for a in value.assignments)
