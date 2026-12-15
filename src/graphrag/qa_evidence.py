@@ -11,10 +11,15 @@ from typing import Any, Literal
 
 from graphrag.llm.contracts import ToolCall, ToolResult
 from graphrag import retrieval_models as rm
+from graphrag.authorization import projections as scoped
+from graphrag.authorization.contracts import ApprovedSummary, HistoricalSummary, InformationClass, Operation
 from graphrag.retrieval_validation import (
     RetrievalResult,
     RetrievalSemanticError,
     validate_retrieval_semantics,
+    validate_management_prefix,
+    validate_context_edges,
+    validate_staffing_edges,
 )
 
 MAX_RECORDS = 20
@@ -117,6 +122,21 @@ def _dates(start: date | None, end: date | None) -> _JSON:
 
 def _fact(item: object) -> _JSON:
     match item:
+        case (rm.ProjectSummary() as project, scoped.RosterEntry(employee, role)):
+            edge = rm.EdgeEvidence(rm.EntityIdentity("Employee", employee.employee_id), "WORKS_ON",
+                                   rm.EntityIdentity("Project", project.project_id))
+            return {"employee": _summary(employee), "role": role, "edge": _edge(edge)}
+        case scoped.Client(identifier, name, industry, country):
+            return {"identity": _identity(rm.EntityIdentity("Client", identifier)), "name": name,
+                    **{k: v for k, v in (("industry", industry), ("country", country)) if v is not None}}
+        case scoped.ProjectContext() as context:
+            return {"identity": _identity(rm.EntityIdentity("Project", context.project.project_id)),
+                    **{k: v for k, v in (("description", context.description), ("priority", context.priority),
+                                         *_dates(context.start_date, context.end_date).items()) if v is not None}}
+        case ApprovedSummary(product, _, HistoricalSummary(identifier, name, status)):
+            return {"product": product.value, "project_id": identifier, "name": name, "status": status.value}
+        case ApprovedSummary(product, _, value, skill):
+            return {"product": product.value, "value": value, **({"skill_id": skill} if skill else {})}
         case rm.ProjectAssignment(employee, role, allocation, start, end, edge):
             return {"employee": _summary(employee), "role": role, "allocation_percentage": allocation,
                     **_dates(start, end), "edge": _edge(edge)}
@@ -280,15 +300,74 @@ class PreparedEvidence:
         return json.loads(self._encoded)
 
 
-def prepare_evidence(result: RetrievalResult) -> PreparedEvidence:
+_SCOPED_TYPES = {
+    Operation.PROJECTS: rm.EmployeeProjectsResult, Operation.SKILLS: rm.EmployeeSkillsResult,
+    Operation.TECHNOLOGIES: rm.EmployeeTechnologiesResult, Operation.ORGANIZATION: rm.EmployeeOrganizationResult,
+    Operation.REPORTS: rm.DirectReportsResult, Operation.CHAIN: scoped.ReportingPath,
+    Operation.DEPARTMENT: rm.DepartmentOrganizationResult, Operation.STAFFING: scoped.Staffing,
+    Operation.CONTEXT: scoped.ProjectContext, Operation.COVERAGE: scoped.RecordedMatches,
+    Operation.DEPENDENCIES: rm.ProjectDependenciesResult,
+}
+
+
+def _scoped_layout(response: scoped.ScopedResult):
+    value = response.value
+    if (type(response.provenance) is not scoped.Provenance
+            or type(response.provenance.classification) is not InformationClass
+            or type(value) is not _SCOPED_TYPES.get(response.provenance.request.operation)):
+        raise EvidenceProjectionError("Unsupported scoped result.")
+    request = response.provenance.request
+    if isinstance(value, scoped.ReportingPath):
+        validate_management_prefix(value.employee, value.hops)
+        singles, groups, flags = {"anchor": value.employee}, {"hops": value.hops}, {"hops": False}
+    elif isinstance(value, scoped.Staffing):
+        singles = {"anchor": value.project, "owner": value.owner, "manager": value.manager}
+        assignments = tuple((value.project, a) if type(a) is scoped.RosterEntry else a for a in value.assignments)
+        groups, flags = {"assignments": assignments}, {"assignments": value.truncated}
+        if any(type(a) not in (rm.ProjectAssignment, scoped.RosterEntry) or type(a.employee) is not rm.EmployeeSummary
+               for a in value.assignments):
+            raise EvidenceProjectionError("Invalid roster.")
+        validate_staffing_edges(value.project, value.owner, value.manager,
+                                tuple(a for a in value.assignments if type(a) is rm.ProjectAssignment))
+    elif isinstance(value, scoped.ProjectContext):
+        singles = {"anchor": value.project, "details": value, "owner": value.owner}
+        groups = {"clients": value.clients, "technologies": value.technologies, "requirements": value.requirements}
+        flags = {"clients": value.clients_truncated, "technologies": value.technologies_truncated,
+                 "requirements": value.requirements_truncated}
+        if any(type(c) is not scoped.Client for c in value.clients):
+            raise EvidenceProjectionError("Invalid scoped clients.")
+        validate_context_edges(value.project, value.owner, value.technologies, value.requirements)
+    elif isinstance(value, scoped.RecordedMatches):
+        if any(type(c) is not rm.EmployeeSummary for c in value.candidates):
+            raise EvidenceProjectionError("Invalid recorded match.")
+        singles, groups, flags = {"anchor": value.project}, {"candidates": value.candidates}, {"candidates": value.truncated}
+    else:
+        validate_retrieval_semantics(value)
+        singles, groups, flags = _layout(value)
+    identity = _summary(singles["anchor"], anchor=True)["identity"]
+    if (identity["label"], identity["business_id"]) != (request.label, request.identifier):
+        raise EvidenceProjectionError("Invalid scoped anchor.")
+    if response.summaries:
+        if any(type(item) is not ApprovedSummary or item.anchor != request.identifier for item in response.summaries):
+            raise EvidenceProjectionError("Invalid summary anchor.")
+        groups["summaries"] = response.summaries
+        flags["summaries"] = False
+    return singles, groups, flags
+
+
+def prepare_evidence(result: RetrievalResult | scoped.ScopedResult) -> PreparedEvidence:
+    limited = isinstance(result, scoped.ScopedResult)
     try:
-        validate_retrieval_semantics(result)
-    except RetrievalSemanticError:
+        if limited:
+            singletons, collections, source_flags = _scoped_layout(result)
+        else:
+            validate_retrieval_semantics(result)
+            singletons, collections, source_flags = _layout(result)
+    except (RetrievalSemanticError, _UnprojectableIdentity):
         raise EvidenceProjectionError(
             "Retrieval result contains inconsistent semantic evidence."
         ) from None
 
-    singletons, collections, source_flags = _layout(result)
     application_flags = dict.fromkeys((*singletons, *collections), False)
     records = []
     nonempty = set()
@@ -306,11 +385,13 @@ def prepare_evidence(result: RetrievalResult) -> PreparedEvidence:
             "fact": fact, "text_clipped": _clip_text(fact),
         })
     metadata = {
-        "lookup": str(result.lookup),
+        "lookup": str(rm.LookupStatus.FOUND if limited else result.lookup),
         "issues": [{"code": str(issue.code), "count": issue.count} for issue in getattr(result, "issues", ())],
         "source_truncated": source_flags,
         "application_truncated": application_flags,
     }
+    if limited:
+        metadata["scope"] = "authorized_view_only"
     if isinstance(result, rm.ManagementChainResult):
         metadata["termination"] = result.termination.value if result.termination is not None else None
     if isinstance(result, rm.RecordedSkillCoverageResult):
@@ -322,6 +403,9 @@ def prepare_evidence(result: RetrievalResult) -> PreparedEvidence:
     candidate_pool = _encode({**metadata, "records": records})
     for ordinal, row in enumerate(payload["records"], 1):
         row["evidence_ref"] = f"P.{ordinal:04d}"
+    if limited:
+        # A scoped empty collection cannot prove that the underlying graph is empty.
+        return PreparedEvidence(_encode(payload), candidate_pool, frozenset())
     empty_collections = ()
     unscoped_issue = not result.rejected_collections and any(
         issue["code"] not in _ISSUE_COLLECTIONS for issue in metadata["issues"]
@@ -664,6 +748,8 @@ def _caveat_text(
     metadata: _JSON, *, collections: frozenset[str] | None, rejected: frozenset[str], clipped: bool = False,
 ) -> str:
     caveats = []
+    if metadata.get("scope") == "authorized_view_only":
+        caveats.append("authorized view only")
     for field, topics in (("termination", {"hops"}), ("assessment", {"requirements", "candidates"})):
         if metadata.get(field) is not None and (collections is None or topics & collections):
             caveats.append(f"source {field}: {metadata[field]}")

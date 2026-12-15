@@ -1,0 +1,409 @@
+"""Offline WP6.4 integration. No SDK, real credentials or database connections."""
+
+from contextlib import nullcontext
+from dataclasses import replace
+from datetime import timedelta
+from unittest.mock import Mock
+
+import pytest
+
+from graphrag import graph_retriever as g, qa_tools
+from graphrag.authorization.contracts import ApprovedSummary, InformationClass as C, Product
+from graphrag.conversation import EnterpriseConversation, ConversationError
+from graphrag.governance import (
+    DisclosureDecision as Decision, DisclosureRequest, GovernedExchange, OfflineScript, ProviderApproval, ProviderDestination,
+    evaluate_disclosure,
+)
+from graphrag.identity import local_context
+from graphrag.llm.contracts import MAX_REQUEST_BYTES, ProviderError, ToolCall
+from graphrag.qa_evidence import prepare_evidence, EvidenceProjectionError
+from test_authorization import (
+    NOW, END, E, P, D, A, COLLAB, DELIVERY, PERSONNEL, Op, Assignment, setup_authority, data, reader,
+)
+
+EMP = "EMP-000001"
+PROJECT = "PRJ-000001"
+DEPT = "DEP-000001"
+DEST = ProviderDestination("example", "synthetic", "isolated")
+APPROVAL = ProviderApproval(DEST, COLLAB, frozenset({C.INTERNAL, C.RESTRICTED}), NOW, END)
+
+
+def script(operation, key, destination=None, *, kind="id"):
+    return OfflineScript((ToolCall("read", operation.value, {"reference_kind": kind, "reference": key}),), destination)
+
+
+def unexpected(prompt):
+    pytest.fail("Unexpected clarification")
+
+
+def environment(*, roles=(E,), purpose=COLLAB, **options):
+    context, facts = setup_authority(EMP, roles, purpose)
+    facts = replace(facts, directory=facts.directory | {EMP}, departments=frozenset({DEPT}),
+                    current_projects=frozenset({PROJECT}), memberships=frozenset({Assignment(PROJECT, NOW.date(), NOW.date())}),
+                    managed=frozenset({PROJECT}), candidates=frozenset({(PROJECT, "Erik")}),
+                    led=frozenset({DEPT}), owned=frozenset({(DEPT, PROJECT)}),
+                    supervised=frozenset({(DEPT, "Erik")}), clients=frozenset({(PROJECT, "client", "name"),
+                                                                            (PROJECT, "client", "client_id")}))
+    rows = data()
+    for query, records in rows.items():
+        for record in records:
+            for field in ("endpoint", "node"):
+                if field in record:
+                    item = record[field]
+                    item["id"] = {"Alice": EMP, "Atlas": PROJECT, "Engineering": DEPT}.get(item["id"], item["id"])
+    rows[g._REPORTS_TO][0]["node"]["job_title"] = "CEO"
+    rows[g._DEPENDENTS] = []
+    api, tx, source = reader((context, facts), rows)
+    identity = Mock()
+    identity.current_principal.return_value = context.principal
+    params = dict(identity=identity, authority=source, purpose=purpose, clock=lambda: NOW,
+                  session=lambda: nullcontext(api._session), classify=lambda text: C.INTERNAL)
+    params.update(options)
+    return EnterpriseConversation(**params), identity, source, tx, rows
+
+
+@pytest.mark.parametrize("levels,expected", [
+    ((C.INTERNAL,), Decision.ALLOW), ((C.INTERNAL, C.RESTRICTED), Decision.ALLOW),
+    ((C.INTERNAL, C.CONFIDENTIAL), Decision.RESTRICTED), ((C.HIGHLY_CONFIDENTIAL,), Decision.RESTRICTED),
+    ((C.INTERNAL, None), Decision.UNCLASSIFIED), ((), Decision.UNCLASSIFIED), (("C1",), Decision.UNCLASSIFIED),
+])
+def test_external_policy(levels, expected):
+    context, _ = setup_authority()
+    request = DisclosureRequest(DEST, COLLAB, levels)
+    assert evaluate_disclosure(context, request, APPROVAL, now=NOW) is expected
+
+
+def test_binding_and_expiry():
+    context, _ = setup_authority()
+    request = DisclosureRequest(DEST, COLLAB, (C.RESTRICTED,))
+    for approval in (None, replace(APPROVAL, purpose=DELIVERY), replace(APPROVAL, classes=frozenset({C.INTERNAL})),
+                     replace(APPROVAL, valid_from=NOW + timedelta(seconds=1)),
+                     *(replace(APPROVAL, destination=replace(DEST, **{k: "other"}))
+                       for k in ("provider", "model", "deployment"))):
+        assert evaluate_disclosure(context, request, approval, now=NOW) is Decision.NO_APPROVAL
+    assert evaluate_disclosure(context, request, APPROVAL, now=END) is Decision.INVALID
+    assert evaluate_disclosure(local_context(), request, APPROVAL, now=NOW) is Decision.INVALID
+
+
+@pytest.mark.parametrize("operation,topic,key", [
+    (Op.SKILLS, "Skills", EMP), (Op.TECHNOLOGIES, "Technologies", EMP), (Op.PROJECTS, "Projects", EMP),
+    (Op.CHAIN, "Management chain", EMP), (Op.REPORTS, "Direct reports", EMP),
+    (Op.ORGANIZATION, "Organization", EMP), (Op.DEPARTMENT, "Organization", DEPT),
+    (Op.CONTEXT, "Context", PROJECT), (Op.STAFFING, "Staffing", PROJECT),
+    (Op.COVERAGE, "Recorded skill coverage", PROJECT), (Op.DEPENDENCIES, "Dependencies", PROJECT),
+])
+def test_scoped_turns(operation, topic, key, monkeypatch):
+    roles, purpose = ((E, P), DELIVERY) if operation == Op.COVERAGE else (
+        ((E, D), PERSONNEL) if operation == Op.REPORTS else ((E,), COLLAB)
+    )
+    conversation, _, source, tx, rows = environment(roles=roles, purpose=purpose)
+    def forbidden(*args, **kwargs):
+        pytest.fail("Unexpected unfiltered read")
+
+    for name in ("resolve", "suggest", "read"):
+        monkeypatch.setattr(qa_tools.LocalReader, name, forbidden)
+    if operation == Op.DEPENDENCIES:
+        f = source.snapshot.return_value
+        source.snapshot.return_value = replace(f, current_projects=f.current_projects | {"Beacon"},
+            memberships=f.memberships | {Assignment("Beacon", NOW.date(), NOW.date())},
+            dependencies=frozenset({(PROJECT, "Beacon")}))
+    output = conversation.ask(f"{topic} of {key}?", unexpected, script=script(operation, key))
+    assert "authorized view only" in output
+    assert "issuer" not in output and "Banking" not in output
+    assert conversation.remaining_requests == 18
+    assert operation in {call.args[1].operation for call in source.snapshot.call_args_list}
+    if operation == Op.COVERAGE:
+        assert "expert" not in output and "Erik" in output
+
+
+def test_owner_isolation_reset_close_and_budget():
+    conversation, identity, source, tx, _ = environment()
+    other, *_ = environment()
+    assert conversation.conversation_id != other.conversation_id
+    plan = script(Op.SKILLS, EMP)
+    question = f"Skills of {EMP}?"
+    conversation.ask(question, unexpected, script=plan)
+    assert conversation._state.focus and not other._state.focus
+    first = source.snapshot.call_args.args[0].request_id
+    owner = identity.current_principal.return_value
+    identity.current_principal.return_value = replace(owner, identity=replace(owner.identity, issuer="different"))
+    tx.run.reset_mock()
+    for action in (conversation.reset, conversation.close, lambda: conversation.ask(question, unexpected, script=plan)):
+        with pytest.raises(ConversationError):
+            action()
+    tx.run.assert_not_called()
+    assert conversation.remaining_requests == 18 and conversation._state.focus
+    identity.current_principal.return_value = owner
+    conversation.ask("For the same employee, show skills.", unexpected, script=plan)
+    assert first != source.snapshot.call_args.args[0].request_id
+    conversation.reset()
+    assert conversation.remaining_requests == 16 and not conversation._state.focus
+    conversation.close()
+    with pytest.raises(ConversationError):
+        conversation.ask(question, unexpected, script=plan)
+
+
+def test_x1_revoke_before_followup():
+    conversation, _, source, tx, _ = environment()
+    plan = script(Op.CONTEXT, PROJECT)
+    conversation.ask(f"Context of {PROJECT}?", unexpected, script=plan)
+    assert conversation._state.focus
+    source.snapshot.return_value = replace(source.snapshot.return_value, memberships=frozenset())
+    tx.run.reset_mock()
+    with pytest.raises(ConversationError):
+        conversation.ask("For the same project, show context.", unexpected, script=plan)
+    assert conversation.remaining_requests == 18 and not conversation._state.focus
+    tx.run.assert_not_called()
+
+
+def test_x5_local_confidential_read_cannot_be_submitted_externally():
+    conversation, _, _, tx, _ = environment(approval=lambda *_: APPROVAL)
+    with pytest.raises(ConversationError):
+        conversation.ask(f"Staffing of {PROJECT}?", unexpected, script=script(Op.STAFFING, PROJECT, DEST))
+    assert any(call.args[0] == g._ASSIGNMENTS for call in tx.run.call_args_list)
+    assert conversation.remaining_requests == 19 and not conversation._state.focus
+
+
+def test_no_live_client_and_unknown_content():
+    chat, _, _, tx, _ = environment(classify=lambda _: None)
+    for candidate in (Mock(), script(Op.SKILLS, EMP), script(Op.SKILLS, EMP, DEST)):
+        with pytest.raises(ConversationError):
+            chat.ask(f"Skills of {EMP}?", unexpected, script=candidate)
+    assert chat.remaining_requests == 20
+    tx.run.assert_not_called()
+
+
+def test_approval_is_rechecked_before_followup():
+    approval = Mock(side_effect=[APPROVAL, None])
+    chat, *_ = environment(approval=approval)
+    with pytest.raises(ConversationError):
+        chat.ask(f"Context of {PROJECT}?", unexpected, script=script(Op.CONTEXT, PROJECT, DEST))
+    assert approval.call_count == 2 and chat.remaining_requests == 19
+
+
+def test_summary_and_scoped_empty_evidence():
+    c, f = setup_authority("Clara", (E, D), PERSONNEL)
+    summary = ApprovedSummary(Product.WORKLOAD, "Alice", 75)
+    api, _, _ = reader((c, replace(f, products=frozenset({(Product.WORKLOAD, "Alice")}),
+                                  summaries=frozenset({summary}))))
+    result = api.get_employee_projects("Alice")
+    prepared = prepare_evidence(result)
+    assert prepared._empty_collections == ()
+    assert any(r["fact"].get("value") == 75 for r in prepared.payload["records"])
+    with pytest.raises(EvidenceProjectionError):
+        prepare_evidence(replace(result, provenance=None))
+
+
+def test_suggestion_and_explicit_recheck_through_scoped_reader(monkeypatch):
+    chat, _, source, _, rows = environment()
+    scan = g._name_scan_query("Employee", scoped=True)
+    rows[scan] = [{"node": dict(rows[g._EMPLOYEE_ANCHOR][0]["node"],
+                                 name_overflow=False, title_overflow=False, labels_ok=True)}]
+    monkeypatch.setattr(qa_tools.LocalReader, "suggest", unexpected)
+    prompts = []
+
+    def select(prompt):
+        prompts.append(prompt)
+        return "1"
+
+    answer = chat.ask("What skills does Ada have?", select, script=script(Op.SKILLS, "Ada", kind="full_name"))
+    assert len(prompts) == 1 and EMP in prompts[0]
+    assert "sql" in answer
+    requests = [item.args[1] for item in source.snapshot.call_args_list]
+    assert any(r.operation is Op.SUGGEST for r in requests)
+    assert any(r.operation is Op.RESOLVE and r.identifier == EMP for r in requests)
+
+
+def test_approved_summary_only():
+    chat, _, source, _, _ = environment(roles=(E, D), purpose=PERSONNEL)
+    f = source.snapshot.return_value
+    source.snapshot.return_value = replace(
+        f, supervised=f.supervised | {(DEPT, EMP)},
+        products=frozenset({(Product.WORKLOAD, EMP)}),
+        summaries=frozenset({ApprovedSummary(Product.WORKLOAD, EMP, 75)}),
+    )
+    answer = chat.ask(f"Approved summaries for {EMP}?", unexpected, script=script(Op.PROJECTS, EMP))
+    assert "workload" in answer and "75" in answer and PROJECT not in answer
+
+
+def test_overlapping_calls_and_cancellation():
+    chat, *_ = environment()
+    plan = script(Op.SKILLS, EMP)
+
+    def cancel(prompt):
+        for action in (chat.reset, chat.close, lambda: chat.ask("Other", unexpected, script=plan)):
+            with pytest.raises(ConversationError, match="busy"):
+                action()
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        chat.ask("?", cancel, script=plan)
+    assert chat.remaining_requests == 20
+    assert "sql" in chat.ask(f"Skills of {EMP}?", unexpected, script=plan)
+
+
+def test_recheck_during_clarification():
+    chat, identity, _, tx, _ = environment()
+
+    def switch(prompt):
+        identity.current_principal.return_value = setup_authority("Other")[0].principal
+        return f"Skills of {EMP}?"
+
+    with pytest.raises(ConversationError):
+        chat.ask("?", switch, script=script(Op.SKILLS, EMP))
+    tx.run.assert_not_called()
+    assert chat.remaining_requests == 20
+
+
+def test_authority_change_before_delivery():
+    chat, _, source, _, _ = environment()
+    initial = source.snapshot.return_value
+
+    def update(context, request):
+        if request.operation == Op.CONTEXT:
+            source.snapshot.side_effect = None
+            source.snapshot.return_value = replace(initial, memberships=frozenset())
+        return initial
+
+    source.snapshot.side_effect = update
+    with pytest.raises(ConversationError):
+        chat.ask(f"Context of {PROJECT}?", unexpected, script=script(Op.CONTEXT, PROJECT))
+    assert chat.remaining_requests == 19 and not chat._state.focus
+
+
+def test_model_replay_classification_and_approval_expiration():
+    def classify(text):
+        return C.CONFIDENTIAL if "get_project_context" in text else C.INTERNAL
+
+    chat, *_ = environment(classify=classify, approval=lambda *_: APPROVAL)
+    with pytest.raises(ConversationError):
+        chat.ask(f"Context of {PROJECT}?", unexpected, script=script(Op.CONTEXT, PROJECT, DEST))
+    assert chat.remaining_requests == 19
+    now = [NOW]
+    short = replace(APPROVAL, valid_until=NOW + timedelta(seconds=1))
+
+    def approve(destination, purpose):
+        if approve.count:
+            now[0] = short.valid_until
+        approve.count += 1
+        return short
+
+    approve.count = 0
+    chat, *_ = environment(clock=lambda: now[0], approval=approve)
+    with pytest.raises(ConversationError):
+        chat.ask(f"Context of {PROJECT}?", unexpected, script=script(Op.CONTEXT, PROJECT, DEST))
+    assert chat.remaining_requests == 19
+
+
+def test_two_approved_steps_are_still_offline(monkeypatch):
+    chat, _, _, _, _ = environment(approval=lambda *_: APPROVAL)
+    observed = []
+    preflight = GovernedExchange.preflight
+
+    def capture(exchange, *args):
+        preflight(exchange, *args)
+        observed.append(tuple(part.data for part in exchange._history))
+
+    monkeypatch.setattr(GovernedExchange, "preflight", capture)
+    answer = chat.ask(f"Context of {PROJECT}?", unexpected, script=script(Op.CONTEXT, PROJECT, DEST))
+    assert "Delivery" in answer and len(observed) == 2
+    assert observed[1][:len(observed[0])] == observed[0]
+    content = b"".join(observed[1])
+    assert all(value not in content for value in (b"issuer", b"Banking", b"client_id", b"valid_until"))
+
+
+def test_role_change_and_identity_expiry():
+    now = [NOW]
+    chat, identity, _, _, _ = environment(clock=lambda: now[0])
+    original = identity.current_principal.return_value
+    identity.current_principal.return_value = replace(original, roles=frozenset({A}))
+    with pytest.raises(ConversationError):
+        chat.ask(f"Skills of {EMP}?", unexpected, script=script(Op.SKILLS, EMP))
+    assert chat.remaining_requests == 20
+    identity.current_principal.return_value = replace(original, roles=frozenset({A, E}))
+    assert "sql" in chat.ask(f"Skills of {EMP}?", unexpected, script=script(Op.SKILLS, EMP))
+    now[0] = END
+    with pytest.raises(ConversationError):
+        chat.ask(f"Skills of {EMP}?", unexpected, script=script(Op.SKILLS, EMP))
+
+
+@pytest.mark.parametrize("authorized", [True, False])
+def test_exchange_release_on_success_and_denial(monkeypatch, authorized):
+    chat, *_ = environment(approval=lambda *_: APPROVAL if authorized else None)
+    closed = []
+    close = GovernedExchange.close
+
+    def observe(exchange):
+        close(exchange)
+        closed.append(exchange)
+
+    monkeypatch.setattr(GovernedExchange, "close", observe)
+    plan = script(Op.CONTEXT, PROJECT, DEST)
+    if authorized:
+        chat.ask(f"Context of {PROJECT}?", unexpected, script=plan)
+    else:
+        with pytest.raises(ConversationError):
+            chat.ask(f"Context of {PROJECT}?", unexpected, script=plan)
+    assert chat.remaining_requests == (18 if authorized else 20)
+    assert closed and all(not exchange._history and exchange._pending is None for exchange in closed)
+
+
+def test_unclassified_clarification_and_no_approval():
+    chat, *_ = environment(classify=lambda s: None if EMP in s else C.INTERNAL)
+    with pytest.raises(ConversationError):
+        chat.ask("?", lambda _: f"Skills of {EMP}?", script=script(Op.SKILLS, EMP))
+    assert chat.remaining_requests == 20
+
+
+def test_no_extra_resolution_without_followup_and_fresh_focus_read():
+    chat, _, _, tx, _ = environment()
+    plan = script(Op.SKILLS, EMP)
+    for text, expected in ((f"Skills of {EMP}?", 2), (f"Skills of {EMP}?", 2),
+                           ("For the same employee, show skills.", 3)):
+        tx.run.reset_mock()
+        chat.ask(text, unexpected, script=plan)
+        assert sum(call.args[0] == g._EMPLOYEE_ANCHOR for call in tx.run.call_args_list) == expected
+
+
+def test_no_snapshot_reuse_after_reset_or_across_owners():
+    chat, identity, *_ = environment()
+    chat.ask(f"Skills of {EMP}?", unexpected, script=script(Op.SKILLS, EMP))
+    identity.current_principal.return_value = setup_authority("Eva", (A, E))[0].principal
+    with pytest.raises(ConversationError):
+        chat.ask("For the same employee, show skills.", unexpected, script=script(Op.SKILLS, EMP))
+    assert chat.remaining_requests == 18
+
+
+def test_preflight_snapshot_and_size_limit():
+    tools = (qa_tools.RETRIEVAL_TOOLS[0],)
+    exchange = GovernedExchange("instructions", "context", iter(()), lambda _: C.INTERNAL, lambda _: None)
+    exchange.preflight(tools, None, (C.INTERNAL,))
+    changed = (replace(tools[0], description="changed"),)
+    with pytest.raises(ProviderError, match="protocol"):
+        exchange.step(changed)
+    exchange = GovernedExchange("instructions", "context", iter(()), lambda _: C.INTERNAL, unexpected)
+    with pytest.raises(ProviderError, match="request_limit"):
+        exchange.preflight((replace(tools[0], description="X" * MAX_REQUEST_BYTES),), None, (C.INTERNAL,))
+    assert not exchange._history
+
+
+def test_inconsistent_scoped_evidence_is_withheld():
+    api, *_ = reader(setup_authority())
+    response = api.get_project_staffing("Atlas")
+    item = response.value.assignments[0]
+    invalid = replace(item, evidence=replace(item.evidence, relationship_type="MANAGES"))
+    with pytest.raises(EvidenceProjectionError):
+        prepare_evidence(replace(response, value=replace(response.value, assignments=(invalid,))))
+
+
+def test_authority_expires_before_final_output():
+    now = [NOW]
+    def classify(text):
+        if "submit_answer" in text:
+            now[0] = END
+        return C.INTERNAL
+
+    chat, *_ = environment(classify=classify, clock=lambda: now[0])
+    with pytest.raises(ConversationError):
+        chat.ask(f"Skills of {EMP}?", unexpected, script=script(Op.SKILLS, EMP))
+    assert chat.remaining_requests == 18 and not chat._state.focus

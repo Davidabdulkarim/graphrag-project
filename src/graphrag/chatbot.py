@@ -15,6 +15,7 @@ from graphrag import graph_retriever as graph
 from graphrag import qa_tools as tools
 from graphrag import retrieval_models as rm
 from graphrag.identity import IdentityError, IdentityIssue, RequestContext, require_local_chat
+from graphrag.authorization.projections import ScopedResult
 from graphrag.llm.contracts import (
     MAX_TIMEOUT_SECONDS, SUBMIT_ANSWER, Provider, ProviderError, ToolCall, validate_tool_arguments,
 )
@@ -373,7 +374,7 @@ class _Question:
 
 @dataclass(frozen=True)
 class _FoundRead:
-    result: RetrievalResult
+    result: RetrievalResult | ScopedResult
     read: _CompletedRead
     binding: _Question
 
@@ -1462,6 +1463,12 @@ class Chat:
             raise _WorkLimit(resource="resolver")
         question.resolutions += 1
 
+    def _reader(self, session) -> tools.QuestionReader:
+        return tools.LocalReader(session)
+
+    def _before_step(self, exchange, declarations, staged):
+        """Local execution has no enterprise disclosure policy."""
+
     def _resolve(self, question, session, label, reference, *, match_by, fresh=False, cache=None):
         if cache is None:
             cache = question.cache
@@ -1470,7 +1477,7 @@ class Chat:
             return cache[key]
         self._charge_resolution(question)
         try:
-            result = graph.resolve_entity(session, label, reference, match_by=match_by)
+            result = self._reader(session).resolve(label, reference, match_by=match_by)
         except ValueError:
             raise tools.ToolValidationError("Invalid retrieval reference.") from None
         self._time_left(question)
@@ -1564,6 +1571,7 @@ class Chat:
                 try:
                     result = tools.dispatch_retrieval(
                         session, call, intent=intent, evidence=question.ledger, resolve=resolve, before_read=before_read,
+                        reader=self._reader(session),
                     )
                 except graph.RetrievalError as error:
                     if anchor is not None:
@@ -1601,7 +1609,7 @@ class Chat:
             self._time_left(question)
             if anchor is None:
                 return result
-            if result.lookup == rm.LookupStatus.FOUND:
+            if isinstance(result, ScopedResult) or result.lookup == rm.LookupStatus.FOUND:
                 assert binding is not None
                 if authorization.root is not None:
                     binding.roots = binding.roots | {authorization.root}
@@ -1793,7 +1801,7 @@ class Chat:
                 and len("".join(graph._name_tokens(intent.reference))) >= 2):
             with self._graph_session() as session:
                 self._charge_resolution(question)
-                result = tools.suggest_targets(session, intent.label, intent.reference)
+                result = self._reader(session).suggest(intent.label, intent.reference)
         while True:
             self._time_left(question)
             if len(question.reads) >= MAX_RETRIEVALS:
@@ -1913,7 +1921,7 @@ class Chat:
             if isinstance(result, _FoundRead):
                 return result, decision if replacement is not None else None, selected != proposed
 
-            if result.lookup != rm.LookupStatus.NOT_FOUND:
+            if isinstance(result, ScopedResult) or result.lookup != rm.LookupStatus.NOT_FOUND:
                 raise ChatError("The selected target could not be verified. " + _CLARIFY)
 
             # Continue clarification without committing the unsuccessful replacement.
@@ -1954,6 +1962,9 @@ class Chat:
             raise ChatError(error.issue.value) from None
         except Exception:
             raise ChatError(IdentityIssue.UNAVAILABLE.value) from None
+        return self._run_question(context, text, reply)
+
+    def _run_question(self, context, text, reply):
         question = _Question(self._clock() + ACTIVE_SECONDS, context)
         try:
             return self._ask(question, text, reply)
@@ -1970,8 +1981,11 @@ class Chat:
             error.__context__ = None
             raise
 
+    def _question_scope(self, text: str) -> _Scope | None:
+        return _requested_scope(text)
+
     def _ask(self, question: _Question, text: str, reply: Callable[[str], str]) -> str:
-        scope = _requested_scope(text)
+        scope = self._question_scope(text)
         if scope is not None:
             _validate_explicit(_literal_targets(_authorization_text(text)))
         if scope is None or not self._verify_assertions(question, scope):
@@ -1981,7 +1995,7 @@ class Chat:
                 "staffing and skills to read assigned employees' skills, or ask for skill requirements.\nQuestion: ",
                 reply, self._clock() + CLARIFICATION_SECONDS,
             )
-            scope = _requested_scope(text) if _valid_text(text, MAX_QUESTION_BYTES) else None
+            scope = self._question_scope(text) if _valid_text(text, MAX_QUESTION_BYTES) else None
             if scope is not None:
                 _validate_explicit(_literal_targets(_authorization_text(text)))
             if scope is None or not self._verify_assertions(question, scope):
@@ -2063,6 +2077,7 @@ class Chat:
             if correction_pending is not None:
                 eligible = tuple(tool for tool in eligible if tool.name == revision.tool)
             declarations = (terminal,) if final_only else (*eligible, terminal)
+            self._before_step(exchange, declarations, staged)
             timeout = min(MAX_TIMEOUT_SECONDS, self._time_left(question))
             if staged is not None:
                 question.ledger.mark_submitted(staged)

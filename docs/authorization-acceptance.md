@@ -89,3 +89,16 @@ Neither establishes production identity, live database behavior or chat enforcem
 
 The opt-in Neo4j test `test_authorized_discovery_and_staffing_before_limits` exercises
 scoped discovery and roster limits in the isolated constrained fixture.
+
+## WP6.4 verification
+
+[Offline conversation tests](../tests/test_enterprise_conversation.py) exercise the shared chat engine, scoped retrieval with transaction doubles, and an in-memory exchange. These results extend the WP6.3 table.
+
+| Case | Verified offline | Remaining boundary |
+| --- | --- | --- |
+| A1 | A platform role alone cannot read business evidence or another owner's conversation | Operational metrics are outside WP6.4 |
+| A2 | Explicit Employee rights do not transfer ownership across subjects or issuers | Production caller authentication |
+| X1 | A revoked project membership stops a same-project follow-up before the next provider step. Changed authority stops pending delivery | Source freshness and real-time revocation guarantees |
+| X5 | A permitted staffing read with allocation data cannot enter a simulated external follow-up, even with C1/C2 approval | No enterprise SDK transport or processing agreement |
+
+Additional cases cover all thirteen scoped operations, personal and project focus, reset, cancellation, overlap, closure, scoped summaries, partial evidence, input classification, model replay, approval expiry and failed-step accounting.

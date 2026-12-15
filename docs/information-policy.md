@@ -16,6 +16,14 @@ Each cell lists alternative complete grants. **E** is Employee, **P** Project Ma
 
 Apply the strictest applicable restriction to combined content, including prompts, evidence, conversation history and answers. No provider is approved by this document.
 
+### Conversation processing
+
+Only the current owner may continue, reset or close a conversation. A platform role grants no conversation access. Reassess retained focus under the current identity and purpose before reuse. Keep evidence, corrections and exchange history question-local.
+
+[WP6.4](adr/0007-conversation-ownership-and-provider-governance.md) evaluates the entire simulated outbound exchange before every step. A processing approval binds provider, model, deployment, class, purpose and effective interval. The approval must cover every class present. Unclassified content and C3/C4 information are denied external processing. An authorized local read, billing consent or a previous approval cannot substitute for this decision.
+
+In the offline implementation a complete product inherits the highest applicable sensitivity. Detailed assignments, assessments, approved aggregates, named matches, client-bearing context and nonpublic employee records are conservatively handled as C3. A narrow project roster without individual allocations is at least C2. Identity and decision metadata remain internal. No enterprise network transport is enabled.
+
 ## Scopes and accountable sources
 
 | Scope | Authorized population | Accountable owner and source |

@@ -4,7 +4,7 @@ This project builds a Neo4j-backed knowledge graph as the foundation for graph-b
 
 ## Local chat and identity
 
-`graphrag chat` runs in local development mode for synthetic data only. It has no user login or information access filtering. Existing live provider and billing opt-ins still apply. Enterprise chat is disabled.
+`graphrag chat` runs in local development mode for synthetic data only. It has no user login or information access filtering. Existing live provider and billing opt-ins still apply. Enterprise CLI and live enterprise provider communication are disabled.
 
 Python callers now supply a context factory explicitly. Given an existing provider and session factory, construct the local chat with
 
@@ -16,6 +16,16 @@ chat = Chat(provider, session_factory, context_factory=local_context)
 ```
 
 Each logical question gets a fresh internal context. [ADR 0005](docs/adr/0005-identity-and-request-context.md) describes the identity provider contract and the remaining enterprise requirements.
+
+## Offline enterprise conversations
+
+`graphrag.conversation.EnterpriseConversation` connects an owner-bound question to authorized retrieval and scoped evidence. It takes trusted identity, authority, session, clock and text classification dependencies. Only an in-memory `OfflineScript` can drive it. An optional provider destination simulates disclosure checks without opening a connection.
+
+See [ADR 0007](docs/adr/0007-conversation-ownership-and-provider-governance.md) and the [executable synthetic examples](tests/test_enterprise_conversation.py). Run the offline examples with
+
+```powershell
+& .\.venv\Scripts\python.exe -B -m pytest -q tests/test_enterprise_conversation.py
+```
 
 ## Project status
 

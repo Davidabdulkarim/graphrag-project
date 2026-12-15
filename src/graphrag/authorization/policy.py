@@ -175,6 +175,17 @@ class AuthorizationDecision:
         )))
 
 
+def has_purpose_role(roles: frozenset[Role], purpose: Purpose) -> bool:
+    """Necessary business role only. Resource grants still require current facts."""
+    required = {
+        Purpose.COLLABORATION: Role.EMPLOYEE,
+        Purpose.DELIVERY: Role.PROJECT_MANAGER,
+        Purpose.PERSONNEL: Role.DEPARTMENT_MANAGER,
+        Purpose.HR: Role.HR_SPECIALIST,
+    }
+    return type(purpose) is Purpose and required.get(purpose) in roles
+
+
 def authorize(context: RequestContext, request: AuthorizationRequest, facts: AuthorizationFacts,
               *, now: datetime) -> AuthorizationDecision:
     def deny(reason=DenialReason.SCOPE):
@@ -195,13 +206,13 @@ def authorize(context: RequestContext, request: AuthorizationRequest, facts: Aut
         return deny(DenialReason.AUTHORITY)
 
     roles = principal.roles
+    if not has_purpose_role(roles, request.purpose):
+        return deny()
     has_employee_role = Role.EMPLOYEE in roles
     employee = principal.employee_id if has_employee_role else None
-    pm = request.purpose is Purpose.DELIVERY and Role.PROJECT_MANAGER in roles
-    dm = request.purpose is Purpose.PERSONNEL and Role.DEPARTMENT_MANAGER in roles
-    hr = request.purpose is Purpose.HR and Role.HR_SPECIALIST in roles
-    if not (pm or dm or hr or (request.purpose is Purpose.COLLABORATION and has_employee_role)):
-        return deny()
+    pm = request.purpose is Purpose.DELIVERY
+    dm = request.purpose is Purpose.PERSONNEL
+    hr = request.purpose is Purpose.HR
 
     def permitted(label, key):
         return EntityIdentity(label, key) not in facts.restricted

@@ -13,10 +13,14 @@ from graphrag.retrieval_validation import (
     RetrievalSemanticError, validate_management_prefix, validate_retrieval_semantics,
 )
 
-from .contracts import AccessDenied, AccessPurpose, AuthoritySource, AuthorizationRequest, Operation as Op
+from .contracts import (
+    AccessDenied, AccessPurpose, AuthoritySource, AuthorizationRequest, InformationClass as C, Operation as Op,
+)
 from .permissions import LABELS
 from .policy import AuthorizationDecision, authorize
-from .projections import Client, ProjectContext, RecordedMatches, ReportingPath, RosterEntry, ScopedResult, Staffing
+from .projections import (
+    Client, ProjectContext, Provenance, RecordedMatches, ReportingPath, RosterEntry, ScopedResult, Staffing,
+)
 
 
 _READERS = {
@@ -110,6 +114,40 @@ def _read_anchor(tx, decision):
     return _project(decision, result)
 
 
+def _classification(decision, result, summaries):
+    """Conservative whole-product classification, including contextual sensitivity."""
+    op = decision.request.operation
+    if summaries or op in (Op.PROJECTS, Op.SKILLS, Op.TECHNOLOGIES, Op.COVERAGE):
+        return C.CONFIDENTIAL
+    if op in (Op.SUGGEST, Op.RESOLVE):
+        if decision.request.label == "Project":
+            return C.RESTRICTED
+        return (C.INTERNAL if all(c.identity.business_id in decision.facts.directory for c in result.candidates)
+                else C.CONFIDENTIAL)
+    if op == Op.STAFFING:
+        if any(isinstance(a, rm.ProjectAssignment) or a.employee.employee_id not in decision.facts.directory
+               for a in result.assignments):
+            return C.CONFIDENTIAL
+        if result.manager and result.manager.employee.employee_id not in decision.facts.directory:
+            return C.CONFIDENTIAL
+        return C.RESTRICTED
+    if op == Op.CONTEXT:
+        return C.CONFIDENTIAL if result.clients or result.priority is not None else C.RESTRICTED
+    if op == Op.ORGANIZATION:
+        if decision.request.identifier not in decision.facts.directory:
+            return C.CONFIDENTIAL
+        return C.RESTRICTED if result.office else C.INTERNAL
+    if op == Op.DEPARTMENT:
+        return C.RESTRICTED if result.projects else C.INTERNAL
+    if op == Op.DEPENDENCIES:
+        return C.RESTRICTED
+    if op in (Op.REPORTS, Op.CHAIN):
+        employees = ([result.manager, *(item.employee for item in result.reports)] if op == Op.REPORTS
+                     else [result.employee, *(item.manager for item in result.hops)])
+        return C.RESTRICTED if all(e.employee_id in decision.facts.directory for e in employees) else C.CONFIDENTIAL
+    raise AccessDenied()
+
+
 class AuthorizedGraphRetriever:
     """One trusted request and purpose. Acquire a fresh snapshot on each attempt."""
 
@@ -136,7 +174,10 @@ class AuthorizedGraphRetriever:
             result = work(tx, decision)
             if not authorize(self._context, request, facts, now=self._clock()).allowed:
                 raise AccessDenied()
-            return ScopedResult(result, decision.summaries())
+            summaries = decision.summaries()
+            provenance = Provenance(request, _classification(decision, result, summaries),
+                                    min(facts.valid_until, self._context.principal.valid_until))
+            return ScopedResult(result, summaries, provenance)
 
         return graph._read(self._session, "Authorized retrieval", attempt)
 

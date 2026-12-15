@@ -4,7 +4,7 @@ from copy import deepcopy
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Literal
+from typing import Literal, Protocol
 
 from neo4j import Session
 
@@ -12,6 +12,7 @@ from graphrag import graph_retriever as retrieval
 from graphrag import retrieval_models as rm
 from graphrag.llm.contracts import SUBMIT_ANSWER, ProviderError, ToolCall, ToolSpec, validate_tool_arguments
 from graphrag.qa_evidence import EvidenceLedger, RetrievalResult
+from graphrag.authorization.projections import ScopedResult
 
 AnchorLabel = Literal["Employee", "Project", "Department"]
 ReferenceKind = Literal["id", "full_name", "entity_ref"]
@@ -224,16 +225,38 @@ def _validate_retrieval_identity(
         )
 
 
+class QuestionReader(Protocol):
+    def resolve(self, label: str, reference: str, *, match_by: str) -> rm.EntityResolutionResult: ...
+    def suggest(self, label: str, text: str) -> rm.EntitySuggestionsResult: ...
+    def read(self, tool: str, identifier: str) -> RetrievalResult | ScopedResult: ...
+
+
+@dataclass(frozen=True)
+class LocalReader:
+    session: Session
+
+    def resolve(self, label, reference, *, match_by):
+        return retrieval.resolve_entity(self.session, label, reference, match_by=match_by)
+
+    def suggest(self, label, text):
+        return suggest_targets(self.session, label, text)
+
+    def read(self, tool, identifier):
+        return _RETRIEVAL[tool][1](self.session, identifier)
+
+
 def dispatch_retrieval(
     session: Session, call: ToolCall, *, intent: TargetIntent | None, evidence: EvidenceLedger,
     resolve: Callable[..., rm.EntityResolutionResult] | None = None,
     before_read: Callable[[rm.EntityIdentity], None] | None = None,
-) -> RetrievalResult | rm.EntityResolutionResult:
+    reader: QuestionReader | None = None,
+) -> RetrievalResult | rm.EntityResolutionResult | ScopedResult:
     """Dispatch an authorized target or return its unresolved identity result."""
     target = retrieval_target(call)
     if target != intent:
         raise ToolValidationError("The retrieval target is not authorized.")
-    _, operation, _ = _RETRIEVAL[call.name]
+    if reader is None:
+        reader = LocalReader(session)
     label, kind, reference = target.label, target.reference_kind, target.reference
     if kind == "entity_ref":
         identity = evidence.resolve_entity_ref(reference)
@@ -247,7 +270,8 @@ def dispatch_retrieval(
             raise ToolValidationError("Invalid retrieval reference.") from None
     else:
         try:
-            resolved = (resolve or retrieval.resolve_entity)(session, label, reference, match_by=kind)
+            resolved = (resolve(session, label, reference, match_by=kind) if resolve is not None
+                        else reader.resolve(label, reference, match_by=kind))
         except ValueError:
             raise ToolValidationError("Invalid retrieval reference.") from None
         if resolved.status != rm.EntityResolutionStatus.FOUND:
@@ -262,8 +286,15 @@ def dispatch_retrieval(
     if before_read is not None:
         before_read(expected)
 
-    result = operation(session, reference)
-    _validate_retrieval_identity(result, expected)
+    result = reader.read(call.name, reference)
+    if isinstance(result, ScopedResult):
+        source = result.provenance
+        if source is None or (source.request.operation.value, source.request.label, source.request.identifier) != (
+            call.name, expected.label, expected.business_id,
+        ):
+            raise ToolValidationError("Invalid scoped retrieval.")
+    else:
+        _validate_retrieval_identity(result, expected)
     return result
 
 

@@ -232,19 +232,24 @@ def _validate_skill_requirement(
 
 def _validate_project_staffing(result: rm.ProjectStaffingResult) -> None:
     """Validate project ownership, management and assignment evidence."""
-    project = _project_identity(result.project)
+    validate_staffing_edges(result.project, result.owner, result.manager, result.assignments)
 
-    _validate_project_owner(result.owner, project)
 
-    if result.manager is not None:
+def validate_staffing_edges(
+    anchor: rm.ProjectSummary, owner: rm.ProjectOwnership | None,
+    manager: rm.ProjectManagement | None, assignments: tuple[rm.ProjectAssignment, ...],
+) -> None:
+    project = _project_identity(anchor)
+    _validate_project_owner(owner, project)
+    if manager is not None:
         _validate_edge(
-            result.manager.evidence,
-            _employee_identity(result.manager.employee),
+            manager.evidence,
+            _employee_identity(manager.employee),
             "MANAGES",
             project,
         )
 
-    for assignment in result.assignments:
+    for assignment in assignments:
         _validate_edge(
             assignment.evidence,
             _employee_identity(assignment.employee),
@@ -280,7 +285,7 @@ def _validate_project_context(result: rm.ProjectContextResult) -> None:
     """Validate project ownership, clients, technologies and requirements."""
     project = _project_identity(result.project)
 
-    _validate_project_owner(result.owner, project)
+    validate_context_edges(result.project, result.owner, result.technologies, result.requirements)
 
     for client in result.clients:
         _validate_edge(
@@ -290,7 +295,14 @@ def _validate_project_context(result: rm.ProjectContextResult) -> None:
             rm.EntityIdentity("Client", client.client_id),
         )
 
-    for technology in result.technologies:
+
+def validate_context_edges(
+    anchor: rm.ProjectSummary, owner: rm.ProjectOwnership | None,
+    technologies: tuple[rm.ProjectTechnology, ...], requirements: tuple[rm.SkillRequirement, ...],
+) -> None:
+    project = _project_identity(anchor)
+    _validate_project_owner(owner, project)
+    for technology in technologies:
         _validate_edge(
             technology.evidence,
             project,
@@ -298,7 +310,7 @@ def _validate_project_context(result: rm.ProjectContextResult) -> None:
             rm.EntityIdentity("Technology", technology.technology_id),
         )
 
-    for requirement in result.requirements:
+    for requirement in requirements:
         _validate_skill_requirement(requirement, project)
 
 

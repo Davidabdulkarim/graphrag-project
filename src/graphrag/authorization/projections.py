@@ -1,13 +1,13 @@
 """Scoped outputs deliberately have no global completeness or diagnostic fields."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import date, datetime
 from typing import Generic, TypeVar
-from datetime import date
 
 from graphrag import retrieval_models as rm
 from graphrag.synthetic_data.schema import ProjectPriority
 
-from .contracts import ApprovedSummary
+from .contracts import ApprovedSummary, AuthorizationRequest, InformationClass
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,8 +65,16 @@ class ReportingPath:
 T = TypeVar("T")
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class Provenance:
+    request: AuthorizationRequest
+    classification: InformationClass
+    valid_until: datetime
+
+
 @dataclass(frozen=True, slots=True)
 class ScopedResult(Generic[T]):
     """Visible facts only. Absence never establishes global absence."""
     value: T
     summaries: tuple[ApprovedSummary, ...] = ()
+    provenance: Provenance | None = field(default=None, repr=False)
