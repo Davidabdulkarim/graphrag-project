@@ -160,7 +160,12 @@ class GovernedExchange(Exchange):
         if call is None:
             refs = list(self._refs)
             excerpts = "Current mode is excerpts." in tools[-1].description
-            call = ToolCall("terminal", SUBMIT_ANSWER, {
+            call_id = "terminal"
+            suffix = 0
+            while call_id in self._call_ids:
+                suffix += 1
+                call_id = f"terminal-{suffix}"
+            call = ToolCall(call_id, SUBMIT_ANSWER, {
                 "status": "answered" if refs else "insufficient_evidence",
                 "statements": [{"text": "Recorded evidence", "evidence_refs": refs}] if refs and not excerpts else [],
                 "excerpt_refs": refs if excerpts else [],

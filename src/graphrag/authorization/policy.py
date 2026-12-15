@@ -121,9 +121,12 @@ class AuthorizationDecision:
                 return (anchor in self.managed or anchor in self.members) and self.visible("Employee", key)
             return self.visible("Project", key) and (anchor == self.employee or anchor in self.team or key in self.managed)
         if edge == "REPORTS_TO":
-            if op == Op.REPORTS:
-                return self.visible("Employee", key) and (key in self.team or key in self.hr)
-            return self.visible("Employee", key)
+            if not self.visible("Employee", key):
+                return False
+            if key in self.team or key in self.hr:
+                return True
+            # SELF applies to the starting employee of an upward chain.
+            return op == Op.CHAIN and (anchor == self.employee or key in self.facts.directory)
         if edge == "DEPENDS_ON":
             pair = (key, anchor) if collection == "dependents" else (anchor, key)
             return self.visible("Project", key) and pair in self.facts.dependencies

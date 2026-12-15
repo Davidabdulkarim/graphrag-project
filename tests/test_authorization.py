@@ -526,8 +526,30 @@ def test_reporting_path_truncation_requires_visible_next_hop(extra):
     assert response.value.truncated is (extra == "visible")
 
 
+@pytest.mark.parametrize("role,purpose", [(D, PERSONNEL), (H, HR)])
+@pytest.mark.parametrize("scope", ["outside", "published", "inside"])
+def test_non_self_chain_manager_needs_population_or_publication(role, purpose, scope):
+    context, facts = setup_authority("Clara", (E, role), purpose)
+    if scope != "published":
+        facts = replace(facts, directory=facts.directory - {"Clara"})
+    if scope == "inside":
+        if purpose == PERSONNEL:
+            facts = replace(facts, supervised=facts.supervised | {("Engineering", "Clara")})
+        else:
+            facts = replace(facts, hr_population=facts.hr_population | {"Clara"})
+
+    api, _, _ = reader((context, facts))
+    path = api.get_management_chain("Alice").value
+    expected = [] if scope == "outside" else ["Clara"]
+    assert [hop.manager.employee_id for hop in path.hops] == expected
+    assert not path.truncated
+
+
 def test_competing_singletons_and_scoped_chain():
     c, f = setup_authority("Clara", (E, D), PERSONNEL)
+    reports = decide((c, f), Op.REPORTS, "Clara")
+    assert reports.includes("reports", "Alice")
+    assert not reports.includes("reports", "Bob")  # Published but outside the team.
     rows = data()
     rows[g._EMPLOYEE_DEPARTMENT].append(_related(node("Department", "private")))
     api, tx, _ = reader((c, f), rows)

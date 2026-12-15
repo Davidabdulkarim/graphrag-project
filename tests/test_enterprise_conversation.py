@@ -505,6 +505,25 @@ def test_cancel_reply_preserves_focus_and_attempts(selection):
     assert chat.remaining_requests == (17 if selection else 18)
 
 
+def test_automatic_terminal_avoids_scripted_call_ids():
+    chat, *_ = environment()
+    plan = OfflineScript((
+        replace(script(Op.SKILLS, EMP).calls[0], id="terminal"),
+        replace(script(Op.TECHNOLOGIES, EMP).calls[0], id="terminal-1"),
+    ))
+    answer = chat.ask(f"Skills and technologies for {EMP}?", unexpected, script=plan)
+    assert "sql" in answer and "db" in answer and "Partial answer" not in answer
+    assert chat.remaining_requests == 17
+
+
+def test_duplicate_scripted_call_ids_still_rejected():
+    chat, *_ = environment()
+    plan = OfflineScript((script(Op.SKILLS, EMP).calls[0], script(Op.TECHNOLOGIES, EMP).calls[0]))
+    with pytest.raises(ConversationError):
+        chat.ask(f"Skills and technologies for {EMP}?", unexpected, script=plan)
+    assert chat.remaining_requests == 18
+
+
 def test_partial_answer_after_recoverable_read(monkeypatch):
     chat, *_ = environment()
     failure = g.RetrievalError("private", category=g.RetrievalErrorCategory.RECOVERABLE_READ)
