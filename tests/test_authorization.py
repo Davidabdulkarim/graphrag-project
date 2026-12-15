@@ -15,10 +15,12 @@ from graphrag.authorization import (
 from graphrag.authorization.contracts import ApprovedSummary, Assignment, HistoricalSummary, Product
 from graphrag.authorization.permissions import CLASSIFICATION, COLLECTIONS, LABELS, RELATION_CLASSES
 from graphrag.authorization.projections import RosterEntry
+from graphrag.constraints import constraint_name
 from graphrag.identity import (
     AuthenticatedPrincipal, BusinessRole as Role, ExecutionMode, PrincipalId, RequestContext, local_context,
 )
 from graphrag.synthetic_data import schema
+from graphrag.synthetic_data.graph_mapping import ENTITY_ID_FIELDS
 from test_graph_retriever import _assignment, _candidate, _employee, _organization_node, _related, _requirement
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
@@ -177,7 +179,21 @@ def reader(pair, rows=None):
     session, tx = Mock(), Mock()
     session.execute_read.side_effect = lambda callback: callback(tx)
     rows = data() if rows is None else rows
-    tx.run.side_effect = lambda query, **params: iter(rows.get(query, ()))
+
+    def run(query, **params):
+        if query == "SHOW CONSTRAINTS":
+            return Mock(data=lambda: [
+                {
+                    "name": constraint_name(label, property_name),
+                    "type": "UNIQUENESS",
+                    "labelsOrTypes": [label],
+                    "properties": [property_name],
+                }
+                for label, property_name in ENTITY_ID_FIELDS.items()
+            ])
+        return iter(rows.get(query, ()))
+
+    tx.run.side_effect = run
     api = AuthorizedGraphRetriever(session, context=c, source=source, purpose=f.purpose, clock=lambda: NOW)
     return api, tx, source
 
@@ -232,41 +248,63 @@ def test_project_projections_and_eligibility_before_caps():
     assert api.get_project_dependencies("Atlas").value.prerequisites[0].project.project_id == "Beacon"
 
 
-def test_discovery_population_before_scan_and_global_duplicates():
+def test_discovery_population_before_scan_and_duplicate_identity_checks():
     rows = data()
     scan = g._name_scan_query("Employee", scoped=True)
-    name = {"node": dict(_employee("Alice"), name_overflow=False, title_overflow=False, labels_ok=True,
-                         duplicate=False)}
+    name = {"node": dict(_employee("Alice"), name_overflow=False, title_overflow=False, labels_ok=True)}
     rows[scan] = [name]
     api, tx, _ = reader(setup_authority(), rows)
     assert api.suggest_entities("Employee", "Ad").value.candidates[0].identity.business_id == "Alice"
     assert scan.index("IN $eligible") < scan.index("LIMIT")
     assert "Alice" in tx.run.call_args.kwargs["eligible"]
-    assert "MATCH (peer:Employee)" in scan
-    name["node"]["duplicate"] = True
+    assert "MATCH (peer:Employee)" not in scan
     result = api.resolve_entity("Employee", "Ada Ng", match_by="full_name").value
-    assert result.status == rm.EntityResolutionStatus.INDETERMINATE
-    assert not result.candidates
-    name["node"]["duplicate"] = False
+    assert result.status == rm.EntityResolutionStatus.FOUND
+    assert [item.identity.business_id for item in result.candidates] == ["Alice"]
     rows[scan].append({"node": dict(name["node"], first_name="Other")})
-    assert not api.resolve_entity("Employee", "Ada Ng", match_by="full_name").value.candidates
+    duplicate_result = api.resolve_entity("Employee", "Ada Ng", match_by="full_name").value
+    assert duplicate_result.status == rm.EntityResolutionStatus.INDETERMINATE
+    assert not duplicate_result.candidates
     rows[g._EMPLOYEE_ANCHOR] *= 2
     with pytest.raises(AccessDenied):
-        api.get_employee_skills("Alice")
+        api.resolve_entity("Employee", "Alice", match_by="id")
 
 
-def test_project_name_search_keeps_membership_scope_and_rejects_filtered_duplicates():
+def test_project_name_search_keeps_scope_and_rejects_in_scope_duplicates():
     scan = g._name_scan_query("Project", scoped=True)
     assert scan.index("IN $eligible") < scan.index("LIMIT")
     assert scan.index("node.status IN") < scan.index("LIMIT")
-    node = dict(id="Atlas", name="Atlas", status="active", labels_ok=True, name_overflow=False, duplicate=False)
+    assert "MATCH (peer:Project)" not in scan
+    node = dict(id="Atlas", name="Atlas", status="active", labels_ok=True, name_overflow=False)
     api, tx, _ = reader(setup_authority(), {scan: [{"node": node}]})
     assert api.resolve_entity("Project", "Atlas", match_by="full_name").value.status == rm.EntityResolutionStatus.FOUND
     assert tx.run.call_args.kwargs["eligible"] == ["Atlas"]
-    node["duplicate"] = True
+    rows = {scan: [{"node": node}, {"node": dict(node, name="Other")}]}
+    api, _, _ = reader(setup_authority(), rows)
     result = api.suggest_entities("Project", "At").value
     assert result.status == rm.EntitySuggestionsStatus.INDETERMINATE
     assert not result.candidates and not result.issues
+    rows = data()
+    rows[g._PROJECT_ANCHOR] *= 2
+    api, _, _ = reader(setup_authority(), rows)
+    with pytest.raises(AccessDenied):
+        api.resolve_entity("Project", "Atlas", match_by="id")
+
+
+def test_enterprise_retriever_requires_verified_identity_constraints():
+    context, facts = setup_authority()
+    session, tx = Mock(), Mock()
+    session.execute_read.side_effect = lambda callback: callback(tx)
+    tx.run.return_value.data.return_value = []
+    source = Mock()
+
+    with pytest.raises(AccessDenied):
+        AuthorizedGraphRetriever(
+            session, context=context, source=source, purpose=facts.purpose, clock=lambda: NOW,
+        )
+
+    source.snapshot.assert_not_called()
+    tx.run.assert_called_once_with("SHOW CONSTRAINTS")
 
 
 def test_refresh_on_retry_and_expiry():

@@ -13,7 +13,7 @@ from neo4j.exceptions import Neo4jError
 
 from graphrag import graph_retriever as retrieval
 from graphrag import retrieval_models as rm
-from graphrag.authorization import AccessPurpose, AuthorizationFacts, AuthorizedGraphRetriever
+from graphrag.authorization import AccessDenied, AccessPurpose, AuthorizationFacts, AuthorizedGraphRetriever
 from graphrag.identity import AuthenticatedPrincipal, BusinessRole, ExecutionMode, PrincipalId, RequestContext
 from graphrag.synthetic_data.schema import EmploymentStatus
 from graphrag.constraints import initialize_constraints
@@ -99,6 +99,12 @@ def test_authorized_discovery_and_staffing_before_limits(constrained_graph):
                             last_name: 'Ng', job_title: 'Engineer', retrieval_fixture: $prefix})
         CREATE (e)-[:WORKS_ON """ + _ASSIGNMENT + """]->(p)
     """)
+    with pytest.raises(Neo4jError):
+        session.run(
+            "CREATE (:Employee {employee_id: $id, first_name: 'Duplicate', last_name: 'Identity', "
+            "job_title: 'Engineer', retrieval_fixture: $prefix})",
+            id=prefix + "2001", prefix=prefix,
+        ).consume()
     now = datetime(2026, 1, 1, tzinfo=UTC)
     end = now + timedelta(hours=1)
     identity = PrincipalId("integration", prefix)
@@ -119,6 +125,29 @@ def test_authorized_discovery_and_staffing_before_limits(constrained_graph):
     roster = api.get_project_staffing(prefix + "p").value
     assert [row.employee.employee_id for row in roster.assignments] == [prefix + "2001"]
     assert not roster.truncated
+
+
+@pytest.mark.neo4j_live
+@pytest.mark.neo4j_unconstrained
+def test_authorized_retriever_rejects_unconstrained_database(unconstrained_graph):
+    session, prefix = unconstrained_graph
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    end = now + timedelta(hours=1)
+    identity = PrincipalId("integration", prefix)
+    principal = AuthenticatedPrincipal(
+        identity, frozenset({BusinessRole.EMPLOYEE}), now, end, prefix + "employee",
+    )
+    context = RequestContext(ExecutionMode.ENTERPRISE, now, principal)
+    purpose = AccessPurpose.COLLABORATION
+    facts = AuthorizationFacts(
+        identity, purpose, now, end, now.date(), EmploymentStatus.ACTIVE,
+    )
+    source = SimpleNamespace(snapshot=lambda *_: pytest.fail("Authority must not be queried"))
+
+    with pytest.raises(AccessDenied):
+        AuthorizedGraphRetriever(
+            session, context=context, source=source, purpose=purpose, clock=lambda: now,
+        )
 
 
 @contextmanager
@@ -1776,8 +1805,16 @@ def test_scoped_project_name_scan_limit_and_global_duplicates(unconstrained_grap
         CREATE (:Project:Extra {project_id: $prefix + '1', name: 'Other', status: 'completed',
                                 retrieval_fixture: $prefix})
     """)
-    assert search(retrieval._resolve_full_name, "Atlas").status == EntityResolutionStatus.INDETERMINATE
-    assert not search(retrieval._suggest_by_name, "At").candidates
+    resolved_after_peer = search(retrieval._resolve_full_name, "Atlas")
+    suggested_after_peer = search(retrieval._suggest_by_name, "At")
+    assert resolved_after_peer.status == EntityResolutionStatus.FOUND
+    assert resolved_after_peer.candidates[0].identity.business_id == prefix + "1"
+    assert [item.identity for item in suggested_after_peer.candidates] == [
+        resolved_after_peer.candidates[0].identity,
+    ]
+    assert session.execute_read(
+        retrieval._resolve_exact_id, "Project", prefix + "1",
+    ).status == EntityResolutionStatus.INDETERMINATE
 
     _run(unconstrained_graph, """
         MATCH (p:Project {project_id: $prefix + '1001'}) SET p.status = 'active'

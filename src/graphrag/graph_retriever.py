@@ -218,19 +218,12 @@ def _name_scan_query(label: _ResolutionEntityType, *, scoped: bool = False) -> s
         summary = f"status: CASE WHEN status IN [{statuses}] THEN status END"
     identifier = ENTITY_ID_FIELDS[label]
     population = f"WHERE node.{identifier} IN $eligible " if scoped else ""
-    duplicate_check = ""
     if scoped:
         if label == "Project":
             population += "AND node.status IN ['active', 'planned'] "
-        # A filtered-out peer still makes the business ID ambiguous.
-        duplicate_check = (
-            f", EXISTS {{ MATCH (peer:{label}) WHERE peer.{identifier} = node.{identifier} "
-            "AND peer <> node } AS duplicate"
-        )
-        summary += ", duplicate: duplicate"
     return (
         f"MATCH (node:{label}) {population}WITH node LIMIT $row_limit "
-        f"WITH size(labels(node)) = 1 AS labels_ok, {guarded}{duplicate_check} "
+        f"WITH size(labels(node)) = 1 AS labels_ok, {guarded} "
         f"RETURN {{id: CASE WHEN size({identifier}) <= {_MAX_GRAPH_ID_UTF8_BYTES} THEN {identifier} END, "
         f"labels_ok: labels_ok, {names}, name_overflow: {readable} AND ({oversized}), {summary}}} AS node"
     )
@@ -572,7 +565,7 @@ def _find_name_matches(
         if identifier is None:
             issues[IssueCode.MALFORMED_ENDPOINT] += 1
             continue
-        if identity_counts[identifier] > 1 or row.get("duplicate"):
+        if identity_counts[identifier] > 1:
             duplicate_ids.add(identifier)
             continue
         if eligible is not None and entity_type == "Project" and row["status"] not in ("active", "planned"):

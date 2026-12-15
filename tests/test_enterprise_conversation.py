@@ -153,7 +153,8 @@ def test_x1_revoke_before_followup():
     with pytest.raises(ConversationError):
         conversation.ask("For the same project, show context.", unexpected, script=plan)
     assert conversation.remaining_requests == 18 and not conversation._state.focus
-    tx.run.assert_not_called()
+    assert tx.run.call_args_list
+    assert all(call.args[0] == "SHOW CONSTRAINTS" for call in tx.run.call_args_list)
 
 
 def test_x5_local_confidential_read_cannot_be_submitted_externally():
@@ -170,7 +171,8 @@ def test_no_live_client_and_unknown_content():
         with pytest.raises(ConversationError):
             chat.ask(f"Skills of {EMP}?", unexpected, script=candidate)
     assert chat.remaining_requests == 20
-    tx.run.assert_not_called()
+    assert tx.run.call_args_list
+    assert all(call.args[0] == "SHOW CONSTRAINTS" for call in tx.run.call_args_list)
 
 
 def test_approval_is_rechecked_before_followup():
@@ -251,7 +253,8 @@ def test_recheck_during_clarification():
 
     with pytest.raises(ConversationError):
         chat.ask("?", switch, script=script(Op.SKILLS, EMP))
-    tx.run.assert_not_called()
+    assert tx.run.call_args_list
+    assert all(call.args[0] == "SHOW CONSTRAINTS" for call in tx.run.call_args_list)
     assert chat.remaining_requests == 20
 
 

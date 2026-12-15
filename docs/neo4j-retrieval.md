@@ -7,6 +7,10 @@ The synchronous Python API serves the local portfolio application from a complet
 The functions below remain local, unfiltered reads. Trusted application integrations use
 `graphrag.authorization.AuthorizedGraphRetriever` with an enterprise context, an approved
 purpose, a read-only authority source and an aware UTC clock. See [ADR 0006](adr/0006-information-authorization.md).
+The reader verifies the mapped entity uniqueness constraints using read-only schema access
+before authority lookup or graph-data reads. Missing or mismatched constraints fail closed.
+Provision them separately with `initialize_constraints`; do not grant the application DDL
+privileges.
 
 ```python
 from datetime import UTC, datetime
@@ -26,6 +30,9 @@ Staffing, project context, reporting paths and skill matches use narrower projec
 Treat absent values as unavailable within this view. A denied operation or unavailable
 anchor raises `AccessDenied`. Do not retry through the local functions. This interface
 has no built-in authentication or production authority source and is unavailable to chat.
+Constraint verification occurs when a reader is constructed, so reuse the reader for
+operations that share a session rather than rebuilding it for each operation. The database
+role used by enterprise reads must not be able to drop the verified constraints.
 
 ## Python API
 

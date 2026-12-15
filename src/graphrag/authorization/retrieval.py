@@ -8,6 +8,7 @@ from typing import Literal
 from neo4j import Session
 
 from graphrag import graph_retriever as graph, retrieval_models as rm
+from graphrag.constraints import IdentityConstraintsError, verify_identity_constraints
 from graphrag.identity import ExecutionMode, RequestContext
 from graphrag.retrieval_validation import (
     RetrievalSemanticError, validate_management_prefix, validate_retrieval_semantics,
@@ -156,6 +157,10 @@ class AuthorizedGraphRetriever:
         if (type(context) is not RequestContext or context.mode is not ExecutionMode.ENTERPRISE
                 or type(purpose) is not AccessPurpose):
             raise AccessDenied()
+        try:
+            graph._read(session, "Authorization schema verification", verify_identity_constraints)
+        except IdentityConstraintsError:
+            raise AccessDenied() from None
         self._session = session
         self._context = context
         self._source = source

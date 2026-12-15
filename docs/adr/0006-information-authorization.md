@@ -12,6 +12,8 @@ The source is responsible for current, conflict-free facts from the [policy owne
 
 Each managed read attempt obtains a fresh snapshot and rechecks validity before returning. Use a fast, read-only snapshot provider suitable for retries. No cross-request policy cache is maintained. A snapshot cannot promise instantaneous revocation during a transaction. The integration owns freshness and must never reuse results as proof of continuing authority.
 
+Before any authorized retrieval, verify the uniqueness constraints for every mapped entity identity using read-only schema access. Missing or mismatched constraints deny enterprise retrieval before authority lookup or graph-data reads. Provision constraints separately; the enterprise database role must not have permission to remove them. Application-level duplicate identity checks remain defense in depth.
+
 ## Enforcement
 
 | Operation group | Decision and projection |
