@@ -27,6 +27,7 @@ class AuthorizationDecision:
     hr: frozenset[str] = frozenset()
     candidates: frozenset[str] = frozenset()
     led: frozenset[str] = frozenset()
+    has_employee_role: bool = False
 
     @property
     def allowed(self) -> bool:
@@ -38,7 +39,7 @@ class AuthorizationDecision:
             return False
         if label == "Employee":
             return (key in self.team or key in self.hr or
-                    (self.employee is not None and (key == self.employee or key in f.directory)))
+                    (self.has_employee_role and (key == self.employee or key in f.directory)))
         if label == "Project":
             return key in self.members or key in self.managed or key in self.owned
         if label == "Department" and key in self.led:
@@ -46,7 +47,7 @@ class AuthorizationDecision:
         if label == "Client":
             p = self.request.identifier
             return p in self.managed and all((p, key, field) in f.clients for field in ("client_id", "name"))
-        return self.employee is not None and key in {
+        return self.has_employee_role and key in {
             "Department": f.departments, "Office": f.offices, "Technology": f.technologies, "Skill": f.skills,
         }.get(label, ())
 
@@ -56,8 +57,10 @@ class AuthorizationDecision:
         if self.request.label == "Project":
             return self.members | self.managed | self.owned
         ids = self.team | self.hr
+        if self.has_employee_role:
+            ids |= self.facts.directory
         if self.employee:
-            ids = ids | self.facts.directory | {self.employee}
+            ids |= {self.employee}
         return frozenset(key for key in ids if self.visible("Employee", key))
 
     def catalog_link(self, skill: str, technology: str) -> bool:
@@ -192,11 +195,12 @@ def authorize(context: RequestContext, request: AuthorizationRequest, facts: Aut
         return deny(DenialReason.AUTHORITY)
 
     roles = principal.roles
-    employee = principal.employee_id if Role.EMPLOYEE in roles else None
+    has_employee_role = Role.EMPLOYEE in roles
+    employee = principal.employee_id if has_employee_role else None
     pm = request.purpose is Purpose.DELIVERY and Role.PROJECT_MANAGER in roles
     dm = request.purpose is Purpose.PERSONNEL and Role.DEPARTMENT_MANAGER in roles
     hr = request.purpose is Purpose.HR and Role.HR_SPECIALIST in roles
-    if not (pm or dm or hr or (request.purpose is Purpose.COLLABORATION and employee)):
+    if not (pm or dm or hr or (request.purpose is Purpose.COLLABORATION and has_employee_role)):
         return deny()
 
     def permitted(label, key):
@@ -218,6 +222,7 @@ def authorize(context: RequestContext, request: AuthorizationRequest, facts: Aut
     decision = AuthorizationDecision(
         request, None, facts, employee=employee, members=members, managed=managed,
         owned=owned, team=team, hr=population, candidates=candidates, led=led,
+        has_employee_role=has_employee_role,
     )
     if op in (Op.RESOLVE, Op.SUGGEST):
         if request.label not in ("Employee", "Project") or (key is not None and

@@ -381,6 +381,24 @@ def test_requirement_completeness_and_candidate_population():
     assert all(call.args[0] != g._SKILL_CANDIDATES for call in tx.run.call_args_list)
 
 
+def test_employee_without_mapping_can_discover_only_published_directory_entries():
+    context, facts = setup_authority()
+    context = replace(context, principal=replace(context.principal, employee_id=None))
+    facts = replace(facts, restricted=frozenset({rm.EntityIdentity("Employee", "Bob")}))
+    pair = context, facts
+
+    for op in (Op.RESOLVE, Op.SUGGEST):
+        assert decide(pair, op, None).population() == facts.directory - {"Bob"}
+    assert decide(pair, Op.RESOLVE, "Alice").allowed
+    assert not decide(pair, Op.RESOLVE, "Unpublished").allowed
+    directory = decide(pair, Op.ORGANIZATION, "Erik")
+    assert directory.visible("Department", "Engineering")
+    assert directory.visible("Office", "office")
+    assert not directory.visible("Project", "Atlas")
+    for op in (Op.PROJECTS, Op.SKILLS, Op.TECHNOLOGIES, Op.CHAIN):
+        assert not decide(pair, op, "Alice").allowed
+
+
 @pytest.mark.parametrize("role", [P, D, H, A])
 def test_no_implicit_employee_grant(role):
     pair = setup_authority("Alice", (role,))
