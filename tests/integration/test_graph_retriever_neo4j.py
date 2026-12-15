@@ -1,6 +1,7 @@
 """Opt-in live retrieval tests for a dedicated Neo4j instance."""
 
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 import os
 from time import perf_counter, sleep
 from types import SimpleNamespace
@@ -12,6 +13,9 @@ from neo4j.exceptions import Neo4jError
 
 from graphrag import graph_retriever as retrieval
 from graphrag import retrieval_models as rm
+from graphrag.authorization import AccessPurpose, AuthorizationFacts, AuthorizedGraphRetriever
+from graphrag.identity import AuthenticatedPrincipal, BusinessRole, ExecutionMode, PrincipalId, RequestContext
+from graphrag.synthetic_data.schema import EmploymentStatus
 from graphrag.constraints import initialize_constraints
 from graphrag.graph_retriever import get_management_chain, get_project_staffing, get_recorded_skill_coverage
 from graphrag.ingestion import ingest_dataset
@@ -83,6 +87,38 @@ def unconstrained_graph(graph):
 def _run(graph, query, **params):
     session, prefix = graph
     session.run(query, prefix=prefix, **params).consume()
+
+
+@pytest.mark.neo4j_live
+def test_authorized_discovery_and_staffing_before_limits(constrained_graph):
+    session, prefix = constrained_graph
+    _run(constrained_graph, """
+        CREATE (p:Project {project_id: $prefix + 'p', name: 'Atlas', status: 'active', retrieval_fixture: $prefix})
+        WITH p UNWIND range(1000, 2001) AS ordinal
+        CREATE (e:Employee {employee_id: $prefix + toString(ordinal), first_name: 'Ada',
+                            last_name: 'Ng', job_title: 'Engineer', retrieval_fixture: $prefix})
+        CREATE (e)-[:WORKS_ON """ + _ASSIGNMENT + """]->(p)
+    """)
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    end = now + timedelta(hours=1)
+    identity = PrincipalId("integration", prefix)
+    roles = frozenset({BusinessRole.EMPLOYEE, BusinessRole.PROJECT_MANAGER})
+    principal = AuthenticatedPrincipal(identity, roles, now, end, prefix + "2001")
+    purpose = AccessPurpose.DELIVERY
+    projects = frozenset({prefix + "p"})
+    facts = AuthorizationFacts(
+        identity, purpose, now, end, now.date(), EmploymentStatus.ACTIVE,
+        directory=frozenset({prefix + "2001"}), current_projects=projects, managed=projects,
+    )
+    api = AuthorizedGraphRetriever(
+        session, context=RequestContext(ExecutionMode.ENTERPRISE, now, principal),
+        source=SimpleNamespace(snapshot=lambda context, request: facts), purpose=purpose, clock=lambda: now,
+    )
+    names = api.suggest_entities("Employee", "Ada").value
+    assert [row.identity.business_id for row in names.candidates] == [prefix + "2001"]
+    roster = api.get_project_staffing(prefix + "p").value
+    assert [row.employee.employee_id for row in roster.assignments] == [prefix + "2001"]
+    assert not roster.truncated
 
 
 @contextmanager

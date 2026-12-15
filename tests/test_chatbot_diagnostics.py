@@ -106,6 +106,7 @@ def test_employee_items_identity_consistency(monkeypatch):
         graph._employee_project_assignment,
         "name",
         collection="assignments",
+        include=graph._all_items,
     )
 
     assert result[0] == rm.LookupStatus.FOUND

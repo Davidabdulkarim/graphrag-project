@@ -2,6 +2,31 @@
 
 The synchronous Python API serves the local portfolio application from a completed Dataset 1 import. Call retrieval while ingestion is idle. Earlier batches can remain committed after a failed import, and records omitted from a later import can remain stored. A successful read does not certify graph completeness. [Ingestion replay and property ownership](neo4j-ingestion.md#failure-replay-and-property-ownership)
 
+## Authorized Python retrieval
+
+The functions below remain local, unfiltered reads. Trusted application integrations use
+`graphrag.authorization.AuthorizedGraphRetriever` with an enterprise context, an approved
+purpose, a read-only authority source and an aware UTC clock. See [ADR 0006](adr/0006-information-authorization.md).
+
+```python
+from datetime import UTC, datetime
+from graphrag.authorization import AccessPurpose, AuthorizedGraphRetriever
+
+reader = AuthorizedGraphRetriever(
+    session, context=context, source=authority_source,
+    purpose=AccessPurpose.DELIVERY, clock=lambda: datetime.now(UTC),
+)
+result = reader.get_project_staffing("PRJ-000001")
+roster = result.value.assignments
+```
+
+The caller supplies the session once. All thirteen operations retain their business
+arguments. Results contain a scoped `value` and independently authorized `summaries`.
+Staffing, project context, reporting paths and skill matches use narrower projections.
+Treat absent values as unavailable within this view. A denied operation or unavailable
+anchor raises `AccessDenied`. Do not retry through the local functions. This interface
+has no built-in authentication or production authority source and is unavailable to chat.
+
 ## Python API
 
 ```python

@@ -86,14 +86,19 @@ def _validate_employee_technologies(result: rm.EmployeeTechnologiesResult) -> No
 
 def _validate_management_chain(result: rm.ManagementChainResult) -> None:
     """Validate the continuous, acyclic prefix of a reporting chain."""
-    source = _employee_identity(result.employee)
     if not isinstance(result.termination, rm.ChainTermination):
         raise RetrievalSemanticError(
             "Management chain requires a valid termination."
         )
+    validate_management_prefix(result.employee, result.hops)
+
+
+def validate_management_prefix(employee: rm.EmployeeSummary, hops: tuple[rm.ManagementHop, ...]) -> None:
+    """Validate visible hops without making a claim about a restricted continuation."""
+    source = _employee_identity(employee)
     visited = {source}
 
-    for hop in result.hops:
+    for hop in hops:
         target = _employee_identity(hop.manager)
 
         _validate_edge(hop.evidence, source, "REPORTS_TO", target)

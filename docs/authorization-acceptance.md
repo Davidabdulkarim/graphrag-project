@@ -1,6 +1,6 @@
 # Authorization acceptance catalog
 
-These synthetic decisions specify the [WP6.1 policy](information-policy.md) under [ADR 0004](adr/0004-security-architecture.md). They are review examples, not executed tests.
+These synthetic decisions specify the [WP6.1 policy](information-policy.md) under [ADR 0004](adr/0004-security-architecture.md). See [WP6.3 verification](#wp63-verification) for executable coverage.
 
 ## Fixture
 
@@ -61,3 +61,31 @@ All entries await owner confirmation. These defaults constrain the design. Posit
 | D16 | Deny unclassified data | Security governance |
 
 Before activation, owners must identify authoritative systems, freshness windows, the business calendar, retention periods, summary rules and approved provider agreements. This catalog assigns no production entitlements.
+
+## WP6.3 verification
+
+[Offline tests](../tests/test_authorization.py) use typed snapshots and transaction doubles.
+Policy coverage verifies grants. Retrieval coverage also checks projected graph responses.
+Neither establishes production identity, live database behavior or chat enforcement.
+
+| Cases | Coverage | Verification boundary |
+| --- | --- | --- |
+| E1, E2, E3 | Policy and retrieval | Self-service, published placement, restricted office and team projections |
+| P1, P2 | Retrieval and policy | Managed fields and separate membership scope |
+| P3, P4 | Policy and retrieval | Narrow matches and withdrawal of candidate approval |
+| D1 | Policy and retrieval | Personnel scope and department reads |
+| D2 | Policy and retrieval | Owner-supplied workload only. No independent aggregation engine |
+| D3 | Policy | Withdrawal of supervision leaves planning rights |
+| H1, H2 | Policy | Personnel field ceilings, HR purposes and case authority. No HR records API |
+| A1 | Partial | Business reads denied. Platform metrics and conversation administration deferred |
+| A2 | Policy | Independent employee assignment |
+| X1 | Partial | Fresh snapshots and withdrawn memberships. Conversation reuse deferred |
+| X2 | Retrieval | Directed dependency visibility and scoped metadata |
+| X3, X4 | Policy and retrieval | Expiry, restrictions, unknown fields and duplicate identities. Upstream reconciliation deferred |
+| X5 | Deferred | Provider transmission belongs to WP6.4 |
+| X6, X7, X8 | Policy and retrieval | Inclusive dates, historical releases, inactive accounts and current project status |
+| X9 | Policy | Financial fields denied. No ranking operation exists |
+| X10 | Policy | Multiple roles remain purpose-bound |
+
+The opt-in Neo4j test `test_authorized_discovery_and_staffing_before_limits` exercises
+scoped discovery and roster limits in the isolated constrained fixture.
