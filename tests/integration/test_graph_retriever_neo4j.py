@@ -1806,8 +1806,8 @@ def test_scoped_project_name_scan_limit_and_global_duplicates(unconstrained_grap
                          status: CASE i WHEN 1 THEN 'planned' WHEN 1001 THEN 'completed'
                                         WHEN 1002 THEN 'cancelled' ELSE 'active' END})
         """)
-    # Leave room for one duplicate within the 1,000-row cap.
-    eligible = frozenset(prefix + str(i) for i in (*range(1, 998), 1001, 1002))
+    # The authority still lists two projects whose graph status has changed.
+    eligible = frozenset(prefix + str(i) for i in range(1, 1003))
 
     def search(reader, text):
         return session.execute_read(reader, "Project", retrieval._validate_name(text), eligible=eligible)
@@ -1830,7 +1830,9 @@ def test_scoped_project_name_scan_limit_and_global_duplicates(unconstrained_grap
         retrieval._resolve_exact_id, "Project", prefix + "1",
     ).status == EntityResolutionStatus.INDETERMINATE
 
-    eligible = eligible | {prefix + "998"}
+    _run(unconstrained_graph, """
+        MATCH (p:Project {project_id: $prefix + '1001'}) SET p.status = 'active'
+    """)
     assert search(retrieval._resolve_full_name, "Atlas").status == EntityResolutionStatus.SEARCH_LIMIT
     assert search(retrieval._suggest_by_name, "At").status == EntitySuggestionsStatus.SEARCH_LIMIT
 

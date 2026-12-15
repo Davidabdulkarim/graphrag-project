@@ -163,7 +163,18 @@ class _Turn(chatbot.Chat):
     def _question_scope(self, text):
         match = re.fullmatch(r"(?i:approved summaries for) ((EMP|DEP|PRJ)-[0-9]{6,})[?]?", text.strip())
         if not match:
-            return super()._question_scope(text)
+            scope = super()._question_scope(text)
+            if scope is None:
+                return None
+
+            def projected(work):
+                # RecordedMatches exposes only the approved shortlist.
+                if work.tool == Operation.COVERAGE.value:
+                    return replace(work, collections=frozenset({"candidates"}))
+                return work
+
+            return replace(scope, work=tuple(map(projected, scope.work)),
+                           focus_work=tuple(map(projected, scope.focus_work)))
         key, prefix = match.groups()
         op = {"EMP": Operation.PROJECTS, "DEP": Operation.DEPARTMENT, "PRJ": Operation.STAFFING}[prefix]
         target = chatbot._Target(LABELS[op], "id", key)

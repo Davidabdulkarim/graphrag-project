@@ -218,6 +218,14 @@ def _name_scan_query(label: _ResolutionEntityType, *, scoped: bool = False) -> s
         summary = f"status: CASE WHEN status IN [{statuses}] THEN status END"
     identifier = ENTITY_ID_FIELDS[label]
     population = f"WHERE node.{identifier} IN $eligible " if scoped else ""
+    if scoped and label == "Project":
+        population += "AND node.status IN ['active', 'planned'] "
+        # Check identity across all statuses without putting inactive peers in the name scan.
+        guarded += (
+            f", EXISTS {{ MATCH (peer:Project {{{identifier}: node.{identifier}}}) "
+            "WHERE peer <> node } AS duplicate"
+        )
+        summary += ", duplicate: duplicate"
     return (
         f"MATCH (node:{label}) {population}WITH node LIMIT $row_limit "
         f"WITH size(labels(node)) = 1 AS labels_ok, {guarded} "
@@ -562,7 +570,7 @@ def _find_name_matches(
         if identifier is None:
             issues[IssueCode.MALFORMED_ENDPOINT] += 1
             continue
-        if identity_counts[identifier] > 1:
+        if identity_counts[identifier] > 1 or row.get("duplicate", False):
             duplicate_ids.add(identifier)
             continue
         if eligible is not None and entity_type == "Project" and row["status"] not in ("active", "planned"):

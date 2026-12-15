@@ -193,13 +193,16 @@ class AuthorizedGraphRetriever:
                 raise AccessDenied()
             return decision, result
 
-        # Classify only the successful read, outside the driver's retry loop.
         decision, result = graph._read(self._session, "Authorized retrieval", attempt)
-        summaries = decision.summaries()
-        classification = _classification(decision, result, summaries, self._classify)
+        # Check before passing a description to the classifier outside the retry loop.
         if request.operation == Op.CONTEXT and not authorize(
             self._context, request, decision.facts, now=self._clock(),
         ).allowed:
+            raise AccessDenied()
+        summaries = decision.summaries()
+        classification = _classification(decision, result, summaries, self._classify)
+        # Transaction completion and classification can outlast the grant.
+        if not authorize(self._context, request, decision.facts, now=self._clock()).allowed:
             raise AccessDenied()
         provenance = Provenance(request, classification,
                                 min(decision.facts.valid_until, self._context.principal.valid_until))

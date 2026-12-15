@@ -115,6 +115,28 @@ def test_scoped_turns(operation, topic, key, monkeypatch):
     assert operation in {call.args[1].operation for call in source.snapshot.call_args_list}
     if operation == Op.COVERAGE:
         assert "expert" not in output and "Erik" in output
+        assert "Partial answer" not in output
+
+
+def test_scoped_coverage_truncation_still_marks_partial(monkeypatch):
+    chat, _, source, _, rows = environment(roles=(E, P), purpose=DELIVERY)
+    facts = source.snapshot.return_value
+    source.snapshot.return_value = replace(facts, candidates=facts.candidates | {(PROJECT, "Clara")})
+    candidate = rows[g._SKILL_CANDIDATES][0]
+    rows[g._SKILL_CANDIDATES].append(dict(candidate, employee=dict(candidate["employee"], id="Clara", token="clara")))
+    monkeypatch.setattr(g, "_RESULT_LIMIT", 1)
+    answer = chat.ask(f"Recorded skill coverage of {PROJECT}?", unexpected, script=script(Op.COVERAGE, PROJECT))
+    assert answer.startswith("Partial answer") and "Clara" in answer and "Erik" not in answer
+    assert "Evidence for requirements" not in answer
+
+
+def test_scoped_coverage_followup_requires_only_approved_matches():
+    chat, *_ = environment(roles=(E, P), purpose=DELIVERY)
+    chat.ask(f"Context of {PROJECT}?", unexpected, script=script(Op.CONTEXT, PROJECT))
+    answer = chat.ask("For the same project, show recorded skill coverage.", unexpected,
+                      script=script(Op.COVERAGE, PROJECT))
+    assert "Erik" in answer and "Partial answer" not in answer
+    assert "authorized view only" in answer and "sql" not in answer and "expert" not in answer
 
 
 def test_owner_isolation_reset_close_and_budget():

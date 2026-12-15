@@ -312,8 +312,8 @@ def test_discovery_population_before_scan_and_duplicate_identity_checks():
 def test_project_name_search_keeps_scope_and_rejects_in_scope_duplicates():
     scan = g._name_scan_query("Project", scoped=True)
     assert scan.index("IN $eligible") < scan.index("LIMIT")
-    assert "node.status" not in scan.split("LIMIT")[0]
-    assert "MATCH (peer:Project)" not in scan
+    assert "node.status" in scan.split("LIMIT")[0]
+    assert scan.index("LIMIT") < scan.index("MATCH (peer:Project")
     node = dict(id="Atlas", name="Atlas", status="active", labels_ok=True, name_overflow=False)
     api, tx, _ = reader(setup_authority(), {scan: [{"node": node}]})
     assert api.resolve_entity("Project", "Atlas", match_by="full_name").value.status == rm.EntityResolutionStatus.FOUND
@@ -327,10 +327,10 @@ def test_project_name_search_keeps_scope_and_rejects_in_scope_duplicates():
         inactive = {"node": dict(node, status=status)}
         rows[scan] = [inactive]
         assert not api.suggest_entities("Project", "At").value.candidates
-        rows[scan] = [{"node": node}, {"node": dict(inactive["node"], name="Other")}]
-        match = api.resolve_entity("Project", "Atlas", match_by="full_name").value
-        assert match.status == rm.EntityResolutionStatus.INDETERMINATE
-        assert not match.candidates
+    rows[scan] = [{"node": dict(node, duplicate=True)}]
+    match = api.resolve_entity("Project", "Atlas", match_by="full_name").value
+    assert match.status == rm.EntityResolutionStatus.INDETERMINATE
+    assert not match.candidates
     rows = data()
     rows[g._PROJECT_ANCHOR] *= 2
     api, _, _ = reader(setup_authority(), rows)
@@ -352,6 +352,40 @@ def test_enterprise_retriever_requires_verified_identity_constraints():
 
     source.snapshot.assert_not_called()
     tx.run.assert_called_once_with("SHOW CONSTRAINTS")
+
+
+@pytest.mark.parametrize("operation", [Op.SKILLS, Op.RESOLVE, Op.SUGGEST, Op.CONTEXT])
+@pytest.mark.parametrize("expires", ["grant", "identity"])
+def test_expiry_after_transaction_callback(operation, expires):
+    context, facts = setup_authority()
+    expiry = NOW + timedelta(minutes=1)
+    if expires == "grant":
+        facts = replace(facts, valid_until=expiry)
+    else:
+        context = replace(context, principal=replace(context.principal, valid_until=expiry))
+    classifier = Mock(return_value=InformationClass.INTERNAL)
+    api, tx, _ = reader((context, facts), classify=classifier)
+    now = NOW
+
+    def finish_transaction(callback):
+        nonlocal now
+        result = callback(tx)
+        now = expiry
+        return result
+
+    api._clock = lambda: now
+    api._session.execute_read.side_effect = finish_transaction
+    with pytest.raises(AccessDenied):
+        if operation == Op.RESOLVE:
+            api.resolve_entity("Employee", "Alice", match_by="id")
+        elif operation == Op.SUGGEST:
+            api.suggest_entities("Employee", "Ad")
+        elif operation == Op.CONTEXT:
+            api.get_project_context("Atlas")
+        else:
+            api.get_employee_skills("Alice")
+    assert now == expiry
+    classifier.assert_not_called()
 
 
 def test_refresh_on_retry_and_expiry():
