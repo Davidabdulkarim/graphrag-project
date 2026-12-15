@@ -219,11 +219,12 @@ def _name_scan_query(label: _ResolutionEntityType, *, scoped: bool = False) -> s
     identifier = ENTITY_ID_FIELDS[label]
     population = f"WHERE node.{identifier} IN $eligible " if scoped else ""
     duplicate_check = ""
-    if scoped and label == "Project":
-        population += "AND node.status IN ['active', 'planned'] "
+    if scoped:
+        if label == "Project":
+            population += "AND node.status IN ['active', 'planned'] "
         # A filtered-out peer still makes the business ID ambiguous.
         duplicate_check = (
-            ", EXISTS { MATCH (peer:Project) WHERE peer.project_id = node.project_id "
+            f", EXISTS {{ MATCH (peer:{label}) WHERE peer.{identifier} = node.{identifier} "
             "AND peer <> node } AS duplicate"
         )
         summary += ", duplicate: duplicate"

@@ -235,12 +235,19 @@ def test_project_projections_and_eligibility_before_caps():
 def test_discovery_population_before_scan_and_global_duplicates():
     rows = data()
     scan = g._name_scan_query("Employee", scoped=True)
-    name = {"node": dict(_employee("Alice"), name_overflow=False, title_overflow=False, labels_ok=True)}
+    name = {"node": dict(_employee("Alice"), name_overflow=False, title_overflow=False, labels_ok=True,
+                         duplicate=False)}
     rows[scan] = [name]
     api, tx, _ = reader(setup_authority(), rows)
     assert api.suggest_entities("Employee", "Ad").value.candidates[0].identity.business_id == "Alice"
     assert scan.index("IN $eligible") < scan.index("LIMIT")
     assert "Alice" in tx.run.call_args.kwargs["eligible"]
+    assert "MATCH (peer:Employee)" in scan
+    name["node"]["duplicate"] = True
+    result = api.resolve_entity("Employee", "Ada Ng", match_by="full_name").value
+    assert result.status == rm.EntityResolutionStatus.INDETERMINATE
+    assert not result.candidates
+    name["node"]["duplicate"] = False
     rows[scan].append({"node": dict(name["node"], first_name="Other")})
     assert not api.resolve_entity("Employee", "Ada Ng", match_by="full_name").value.candidates
     rows[g._EMPLOYEE_ANCHOR] *= 2
