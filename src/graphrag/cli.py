@@ -13,6 +13,7 @@ from neo4j import GraphDatabase, Session
 from graphrag.chatbot import MAX_PROCESS_REQUESTS, MIN_QUESTION_REQUESTS, Chat, ChatError, provider_diagnostic
 from graphrag.config import LLMConfigIssue, LLMConfigurationError, Settings, get_settings
 from graphrag.constraints import initialize_constraints
+from graphrag.identity import ExecutionMode, IdentityError, local_context, require_local_chat
 from graphrag.ingestion import DatasetIngestionError, IngestionSummary, ingest_dataset
 from graphrag.llm import open_provider
 from graphrag.llm.contracts import ProviderError
@@ -265,7 +266,11 @@ def _chat_input(prompt: str) -> str:
     return text
 
 
-def _chat(*, live: bool, allow_paid: bool, confirm_gemini_free_tier: bool, max_requests: int) -> int:
+def _chat(*, mode: ExecutionMode, live: bool, allow_paid: bool, confirm_gemini_free_tier: bool, max_requests: int) -> int:
+    try:
+        require_local_chat(mode)
+    except IdentityError as error:
+        return _fail(error.issue.value)
     if not live:
         return _fail("Live model requests require --live.")
     failure = None
@@ -295,7 +300,7 @@ def _chat(*, live: bool, allow_paid: bool, confirm_gemini_free_tier: bool, max_r
                     return driver.session(database=settings.neo4j_database)
 
                 stage = "Chat failed."
-                chat = Chat(provider, session, max_requests=max_requests)
+                chat = Chat(provider, session, context_factory=local_context, max_requests=max_requests)
                 while chat.remaining_requests >= MIN_QUESTION_REQUESTS:
                     try:
                         question = _chat_input("Question (/cancel, /reset, /quit): ")
@@ -371,7 +376,11 @@ def main() -> None:
     commands.add_parser(
         "init-constraints", help="Initialize Neo4j identity constraints", allow_abbrev=False,
     )
-    chat = commands.add_parser("chat", help="Ask natural-language graph questions", allow_abbrev=False)
+    chat = commands.add_parser(
+        "chat", help="Ask questions in local development mode",
+        description="Local development with synthetic data only. No user authentication or access filtering.",
+        allow_abbrev=False,
+    )
     chat.add_argument("--live", action="store_true", help="Authorize live model requests")
     billing = chat.add_mutually_exclusive_group()
     billing.add_argument("--allow-paid", action="store_true", help="Authorize OpenAI charges")
@@ -398,7 +407,7 @@ def main() -> None:
     if args.command == "init-constraints":
         raise SystemExit(init_constraints())
     if args.command == "chat":
-        raise SystemExit(_chat(live=args.live, allow_paid=args.allow_paid,
+        raise SystemExit(_chat(mode=ExecutionMode.LOCAL, live=args.live, allow_paid=args.allow_paid,
                                confirm_gemini_free_tier=args.confirm_gemini_free_tier,
                                max_requests=args.max_requests))
     raise SystemExit(_import_synthetic(args.synthetic_config, args.batch_size))

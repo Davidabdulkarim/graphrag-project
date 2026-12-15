@@ -14,6 +14,7 @@ from neo4j.exceptions import DriverError, Neo4jError, UnsupportedServerProduct
 from graphrag import graph_retriever as graph
 from graphrag import qa_tools as tools
 from graphrag import retrieval_models as rm
+from graphrag.identity import IdentityError, IdentityIssue, RequestContext, require_local_chat
 from graphrag.llm.contracts import (
     MAX_TIMEOUT_SECONDS, SUBMIT_ANSWER, Provider, ProviderError, ToolCall, validate_tool_arguments,
 )
@@ -309,6 +310,7 @@ class _ReusedName:
 @dataclass
 class _Question:
     deadline: float
+    context: RequestContext
     ledger: EvidenceLedger = field(default_factory=EvidenceLedger)
     requests: int = 0
     resolutions: int = 0
@@ -1271,11 +1273,13 @@ class Chat:
 
     def __init__(
         self, provider: Provider, session: Callable[[], AbstractContextManager[Session]], *,
+        context_factory: Callable[[], RequestContext],
         max_requests: int = MAX_PROCESS_REQUESTS, clock: Callable[[], float] = monotonic,
     ):
         if type(max_requests) is not int or not 1 <= max_requests <= MAX_PROCESS_REQUESTS:
             raise ValueError("Invalid chat request limit.")
         self._provider = provider
+        self._context_factory = context_factory
         self._session = session
         self._clock = clock
         self._max_requests = max_requests
@@ -1941,7 +1945,16 @@ class Chat:
             raise ChatError("Enter a nonblank question of at most 2 KiB in UTF-8.")
         if self.remaining_requests < MIN_QUESTION_REQUESTS:
             raise ChatError("There is insufficient request budget for retrieval and delivery.")
-        question = _Question(self._clock() + ACTIVE_SECONDS)
+        try:
+            context = self._context_factory()
+            if type(context) is not RequestContext:
+                raise IdentityError(IdentityIssue.INVALID)
+            require_local_chat(context.mode)
+        except IdentityError as error:
+            raise ChatError(error.issue.value) from None
+        except Exception:
+            raise ChatError(IdentityIssue.UNAVAILABLE.value) from None
+        question = _Question(self._clock() + ACTIVE_SECONDS, context)
         try:
             return self._ask(question, text, reply)
         except ProviderError as error:

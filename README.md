@@ -2,6 +2,21 @@
 
 This project builds a Neo4j-backed knowledge graph as the foundation for graph-based question answering. The current implementation generates a synthetic enterprise dataset in memory, validates it, and imports it into Neo4j. The graph includes employees, departments, projects, skills, technologies, clients, and offices, with directed relationships between them.
 
+## Local chat and identity
+
+`graphrag chat` runs in local development mode for synthetic data only. It has no user login or information access filtering. Existing live provider and billing opt-ins still apply. Enterprise chat is disabled.
+
+Python callers now supply a context factory explicitly. Given an existing provider and session factory, construct the local chat with
+
+```python
+from graphrag.chatbot import Chat
+from graphrag.identity import local_context
+
+chat = Chat(provider, session_factory, context_factory=local_context)
+```
+
+Each logical question gets a fresh internal context. [ADR 0005](docs/adr/0005-identity-and-request-context.md) describes the identity provider contract and the remaining enterprise requirements.
+
 ## Project status
 
 **Implemented features** include application configuration, local Neo4j connectivity, seeded generation of the initial synthetic dataset (Dataset 1), graph validation, identity constraints, and batched ingestion. Python graph retrieval covers project staffing, management chains, recorded skill coverage, employee project assignments, employee skills, and employee technology experience. The retrieval API also resolves employees and projects by exact ID or normalized full name and provides partial-name suggestions for explicit user selection.

@@ -75,7 +75,7 @@ def test_chat_reports_only_vetted_configuration_errors(
         config_path=config, env_file=tmp_path / "missing.env", **kw,
     ))
     monkeypatch.setattr(cli, "get_settings", lambda: pytest.fail("Unexpected database setup"))
-    assert cli._chat(live=True, allow_paid=paid, confirm_gemini_free_tier=free, max_requests=2) == 1
+    assert cli._chat(mode=cli.ExecutionMode.LOCAL, live=True, allow_paid=paid, confirm_gemini_free_tier=free, max_requests=2) == 1
     output = capsys.readouterr()
     assert output.out == ""
     assert expected in output.err and "private" not in output.err
@@ -90,7 +90,7 @@ def test_chat_provider_rejection_never_loads_database_settings(monkeypatch, caps
 
     monkeypatch.setattr(cli, "open_provider", reject)
     monkeypatch.setattr(cli, "get_settings", lambda: pytest.fail("Unexpected settings access"))
-    assert cli._chat(live=True, allow_paid=True, confirm_gemini_free_tier=False, max_requests=20) == 1
+    assert cli._chat(mode=cli.ExecutionMode.LOCAL, live=True, allow_paid=True, confirm_gemini_free_tier=False, max_requests=20) == 1
     assert "secret-configuration" not in capsys.readouterr().err
 
 
@@ -222,7 +222,7 @@ def test_chat_closes_resources_and_reset_preserves_requests(monkeypatch, capsys,
             cli.main()
         assert error.value.code == code
     else:
-        assert cli._chat(live=True, allow_paid=True, confirm_gemini_free_tier=False, max_requests=4) == code
+        assert cli._chat(mode=cli.ExecutionMode.LOCAL, live=True, allow_paid=True, confirm_gemini_free_tier=False, max_requests=4) == code
     assert events[:2] == ["provider", "driver"] and events[-2:] == ["driver closed", "provider closed"]
     request_counts = {"budget": 3, "minimum_budget": 2, "session_exit": 1}
     assert events.count("request") == request_counts.get(stop, int(double_failure))
@@ -298,7 +298,7 @@ def test_chat_output_handles_relationship_excerpt_and_unicode_prompt(monkeypatch
     with TextIOWrapper(BytesIO(), encoding=encoding, errors="strict", write_through=True) as stream:
         with monkeypatch.context() as local:
             local.setattr(sys, "stdout", stream)
-            assert cli._chat(live=True, allow_paid=True, confirm_gemini_free_tier=False, max_requests=20) == 0
+            assert cli._chat(mode=cli.ExecutionMode.LOCAL, live=True, allow_paid=True, confirm_gemini_free_tier=False, max_requests=20) == 0
         output = stream.buffer.getvalue().decode(encoding)
         assert stream.encoding == encoding and stream.errors == "strict"
     assert asked == ["first question", "second question"]
@@ -328,7 +328,7 @@ def test_scope_clarification_keeps_cli_interrupt_commands(monkeypatch, capsys, c
         SimpleNamespace(session=unexpected_work),
     ))
     monkeypatch.setattr("builtins.input", input_reply)
-    assert cli._chat(live=True, allow_paid=True, confirm_gemini_free_tier=False, max_requests=20) == 0
+    assert cli._chat(mode=cli.ExecutionMode.LOCAL, live=True, allow_paid=True, confirm_gemini_free_tier=False, max_requests=20) == 0
     assert not capsys.readouterr().err
 
 

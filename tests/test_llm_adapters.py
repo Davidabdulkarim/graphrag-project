@@ -16,6 +16,7 @@ from pydantic import SecretStr
 import pytest
 
 from graphrag.config import LLMSettings
+from graphrag.identity import local_context
 from graphrag import chatbot, retrieval_models as rm
 from graphrag.llm import _transport, open_provider
 from graphrag.llm.contracts import MAX_REQUEST_BYTES, ProviderError, ToolResult, ToolSpec
@@ -257,7 +258,7 @@ def test_chat_delivers_first_rows_during_native_terminal_request(adapter, monkey
         return httpx.Response(200, json=envelope)
 
     with create(provider, handler) as client:
-        chat = chatbot.Chat(client, nullcontext, max_requests=3 if database_recovery else 2)
+        chat = chatbot.Chat(client, nullcontext, context_factory=local_context, max_requests=3 if database_recovery else 2)
         question = "Skills and projects for EMP-000001?" if database_recovery else "Skills of EMP-000001?"
         if mode == "database_recovery_oversized":
             with pytest.raises(chatbot.ChatError, match="serialized request size limit"):

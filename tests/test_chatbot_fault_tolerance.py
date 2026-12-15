@@ -19,6 +19,7 @@ from neo4j.exceptions import (
     WriteServiceUnavailable,
 )
 
+from graphrag.identity import local_context
 from graphrag import graph_retriever as graph, qa_evidence
 from graphrag.llm.contracts import ProviderError
 
@@ -168,10 +169,10 @@ def test_only_data_error_with_clean_session_exit_is_classified_for_chat(harness,
             finally:
                 raise OSError(PRIVATE_DETAIL)
 
-    chat = chatbot.Chat(harness, failing_cleanup if phase == "cleanup" else harness.session)
+    chat = chatbot.Chat(harness, failing_cleanup if phase == "cleanup" else harness.session, context_factory=local_context)
     target = chatbot._Target("Employee", "id", ADA.business_id)
     decision = chatbot._ReadDecision(SKILLS, target, chatbot._Authorization(root=target), target)
-    question = chatbot._Question(chatbot.ACTIVE_SECONDS + chat._clock())
+    question = chatbot._Question(chatbot.ACTIVE_SECONDS + chat._clock(), local_context())
     question.required = (chatbot._Work(target, SKILLS),)
     expected = {"resolver": graph.RetrievalError, "data": chatbot._RecoverableDataRead, "cleanup": chatbot.ChatError}
     with pytest.raises(expected[phase]) as raised:
@@ -198,7 +199,7 @@ def test_graph_session_setup_distinguishes_operational_and_programming_errors(ph
         factory.side_effect = failure
     else:
         session.__enter__.side_effect = failure
-    chat = chatbot.Chat(Mock(), factory)
+    chat = chatbot.Chat(Mock(), factory, context_factory=local_context)
 
     expected = chatbot.ChatError if error_type is ServiceUnavailable else TypeError
     with pytest.raises(expected) as raised:
@@ -240,7 +241,7 @@ def test_graph_session_exit_preserves_exception_precedence(body_type, cleanup_ty
     session = MagicMock()
     session.__exit__.return_value = suppress
     session.__exit__.side_effect = cleanup_error
-    chat = chatbot.Chat(Mock(), Mock(return_value=session))
+    chat = chatbot.Chat(Mock(), Mock(return_value=session), context_factory=local_context)
     expected = {"body": body_error, "cleanup": cleanup_error}.get(expected_source)
 
     with pytest.raises(type(expected) if expected is not None else chatbot.ChatError) as raised:
@@ -283,7 +284,7 @@ def test_interrupt_keeps_cleanup_accessible_when_traceback_hides_context(explici
     cleanup = TypeError(PRIVATE_DETAIL)
     session = MagicMock()
     session.__exit__.side_effect = cleanup
-    chat = chatbot.Chat(Mock(), Mock(return_value=session))
+    chat = chatbot.Chat(Mock(), Mock(return_value=session), context_factory=local_context)
 
     with pytest.raises(KeyboardInterrupt) as raised:
         with chat._graph_session():
@@ -320,7 +321,7 @@ def test_cleanup_cause_linking_to_interrupt_does_not_create_a_chain_cycle(indire
                     raise cleanup from wrapper
             raise cleanup from error
 
-    chat = chatbot.Chat(Mock(), session)
+    chat = chatbot.Chat(Mock(), session, context_factory=local_context)
     with pytest.raises(interrupt_type) as raised:
         with chat._graph_session():
             raise interrupt from original_cause
