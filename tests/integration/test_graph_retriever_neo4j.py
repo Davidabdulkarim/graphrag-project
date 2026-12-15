@@ -1753,6 +1753,41 @@ def test_entity_resolution_names_bound_entire_label_and_leave_exact_id_available
 
 @pytest.mark.neo4j_live
 @pytest.mark.neo4j_unconstrained
+def test_scoped_project_name_scan_limit_and_global_duplicates(unconstrained_graph):
+    session, prefix = unconstrained_graph
+    _run(unconstrained_graph, """
+        UNWIND range(1, 1002) AS i
+        CREATE (:Project {project_id: $prefix + toString(i), retrieval_fixture: $prefix,
+                         name: CASE WHEN i = 1 OR i > 1000 THEN 'Atlas' ELSE 'Other' END,
+                         status: CASE i WHEN 1 THEN 'planned' WHEN 1001 THEN 'completed'
+                                        WHEN 1002 THEN 'cancelled' ELSE 'active' END})
+        """)
+    eligible = frozenset(prefix + str(i) for i in range(1, 1003))
+
+    def search(reader, text):
+        return session.execute_read(reader, "Project", retrieval._validate_name(text), eligible=eligible)
+
+    resolved = search(retrieval._resolve_full_name, "Atlas")
+    assert resolved.status == EntityResolutionStatus.FOUND
+    assert resolved.candidates[0].identity.business_id == prefix + "1"
+    assert [c.identity for c in search(retrieval._suggest_by_name, "At").candidates] == [resolved.candidates[0].identity]
+
+    _run(unconstrained_graph, """
+        CREATE (:Project:Extra {project_id: $prefix + '1', name: 'Other', status: 'completed',
+                                retrieval_fixture: $prefix})
+    """)
+    assert search(retrieval._resolve_full_name, "Atlas").status == EntityResolutionStatus.INDETERMINATE
+    assert not search(retrieval._suggest_by_name, "At").candidates
+
+    _run(unconstrained_graph, """
+        MATCH (p:Project {project_id: $prefix + '1001'}) SET p.status = 'active'
+    """)
+    assert search(retrieval._resolve_full_name, "Atlas").status == EntityResolutionStatus.SEARCH_LIMIT
+    assert search(retrieval._suggest_by_name, "At").status == EntitySuggestionsStatus.SEARCH_LIMIT
+
+
+@pytest.mark.neo4j_live
+@pytest.mark.neo4j_unconstrained
 def test_entity_resolution_names_reject_duplicates_outside_the_name_match(unconstrained_graph):
     session, prefix = unconstrained_graph
     _run(unconstrained_graph, """

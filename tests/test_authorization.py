@@ -248,6 +248,20 @@ def test_discovery_population_before_scan_and_global_duplicates():
         api.get_employee_skills("Alice")
 
 
+def test_project_name_search_keeps_membership_scope_and_rejects_filtered_duplicates():
+    scan = g._name_scan_query("Project", scoped=True)
+    assert scan.index("IN $eligible") < scan.index("LIMIT")
+    assert scan.index("node.status IN") < scan.index("LIMIT")
+    node = dict(id="Atlas", name="Atlas", status="active", labels_ok=True, name_overflow=False, duplicate=False)
+    api, tx, _ = reader(setup_authority(), {scan: [{"node": node}]})
+    assert api.resolve_entity("Project", "Atlas", match_by="full_name").value.status == rm.EntityResolutionStatus.FOUND
+    assert tx.run.call_args.kwargs["eligible"] == ["Atlas"]
+    node["duplicate"] = True
+    result = api.suggest_entities("Project", "At").value
+    assert result.status == rm.EntitySuggestionsStatus.INDETERMINATE
+    assert not result.candidates and not result.issues
+
+
 def test_refresh_on_retry_and_expiry():
     c, f = setup_authority()
     api, tx, source = reader((c, f))
