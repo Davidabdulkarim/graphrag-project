@@ -229,6 +229,32 @@ def test_description_blocks_external_processing(classification):
     assert chat.remaining_requests == 19
 
 
+@pytest.mark.parametrize("level", [C.RESTRICTED, C.CONFIDENTIAL, C.HIGHLY_CONFIDENTIAL, None])
+def test_narrow_roster_roles_require_classification(level):
+    classifier = Mock(side_effect=lambda text: level if text == "Project role" else C.INTERNAL)
+    chat, _, _, _, rows = environment(classify=classifier, approval=lambda *_: APPROVAL)
+    rows[g._ASSIGNMENTS] = [dict(rows[g._ASSIGNMENTS][1], role="Project role")]
+    plan = script(Op.STAFFING, PROJECT, DEST)
+    if level == C.RESTRICTED:
+        assert "Project role" in chat.ask(f"Staffing of {PROJECT}?", unexpected, script=plan)
+    else:
+        with pytest.raises(ConversationError):
+            chat.ask(f"Staffing of {PROJECT}?", unexpected, script=plan)
+        assert chat.remaining_requests == 19
+    classifier.assert_any_call("Project role")
+
+
+def test_nonpublic_placement_blocks_external_processing():
+    approval = replace(APPROVAL, purpose=PERSONNEL)
+    chat, _, source, _, rows = environment(roles=(E, D), purpose=PERSONNEL, approval=lambda *_: approval)
+    facts = source.snapshot.return_value
+    source.snapshot.return_value = replace(facts, departments=frozenset(), supervised=frozenset({(DEPT, EMP)}))
+    rows[g._EMPLOYEE_BASE_OFFICE] = []
+    with pytest.raises(ConversationError):
+        chat.ask(f"Organization of {EMP}?", unexpected, script=script(Op.ORGANIZATION, EMP, DEST))
+    assert chat.remaining_requests == 19
+
+
 def test_approval_is_rechecked_before_followup():
     approval = Mock(side_effect=[APPROVAL, None])
     chat, *_ = environment(approval=approval)

@@ -113,23 +113,11 @@ def _read_anchor(tx, decision):
     return _project(decision, result)
 
 
-def _classification(decision, result, summaries, classify):
+def _classification_floor(decision, result, summaries):
     """Conservative whole-product classification, including contextual sensitivity."""
     op = decision.request.operation
     if op == Op.CONTEXT:
-        level = C.CONFIDENTIAL if summaries or result.clients or result.priority is not None else C.RESTRICTED
-        if result.description is None:
-            return level
-        # Without a trusted classifier, keep free text at the strictest level.
-        if classify is None:
-            return C.HIGHLY_CONFIDENTIAL
-        try:
-            description_level = classify(result.description)
-        except Exception:
-            raise AccessDenied() from None
-        if type(description_level) is not C:
-            raise AccessDenied()
-        return max(level, description_level)
+        return C.CONFIDENTIAL if summaries or result.clients or result.priority is not None else C.RESTRICTED
     if summaries or op in (Op.PROJECTS, Op.SKILLS, Op.TECHNOLOGIES, Op.COVERAGE):
         return C.CONFIDENTIAL
     if op in (Op.SUGGEST, Op.RESOLVE):
@@ -147,8 +135,15 @@ def _classification(decision, result, summaries, classify):
     if op == Op.ORGANIZATION:
         if decision.request.identifier not in decision.facts.directory:
             return C.CONFIDENTIAL
+        if result.department and not decision.published_placement(
+            result.employee.employee_id, result.department.department.department_id,
+        ):
+            return C.CONFIDENTIAL
         return C.RESTRICTED if result.office else C.INTERNAL
     if op == Op.DEPARTMENT:
+        if any(not decision.published_placement(member.employee.employee_id, result.department.department_id)
+               for member in result.members):
+            return C.CONFIDENTIAL
         return C.RESTRICTED if result.projects else C.INTERNAL
     if op == Op.DEPENDENCIES:
         return C.RESTRICTED
@@ -157,6 +152,14 @@ def _classification(decision, result, summaries, classify):
                      else [result.employee, *(item.manager for item in result.hops)])
         return C.RESTRICTED if all(e.employee_id in decision.facts.directory for e in employees) else C.CONFIDENTIAL
     raise AccessDenied()
+
+
+def _free_text(op, result):
+    if op == Op.CONTEXT and result.description is not None:
+        yield result.description
+    elif op in (Op.STAFFING, Op.PROJECTS):
+        for assignment in result.assignments:
+            yield assignment.role
 
 
 class AuthorizedGraphRetriever:
@@ -194,13 +197,22 @@ class AuthorizedGraphRetriever:
             return decision, result
 
         decision, result = graph._read(self._session, "Authorized retrieval", attempt)
-        # Check before passing a description to the classifier outside the retry loop.
-        if request.operation == Op.CONTEXT and not authorize(
-            self._context, request, decision.facts, now=self._clock(),
-        ).allowed:
-            raise AccessDenied()
         summaries = decision.summaries()
-        classification = _classification(decision, result, summaries, self._classify)
+        classification = _classification_floor(decision, result, summaries)
+        # Classify only projected text outside the retry loop. A prior callback may have taken time.
+        for text in _free_text(request.operation, result):
+            if self._classify is None:
+                classification = C.HIGHLY_CONFIDENTIAL
+                break
+            if not authorize(self._context, request, decision.facts, now=self._clock()).allowed:
+                raise AccessDenied()
+            try:
+                level = self._classify(text)
+            except Exception:
+                raise AccessDenied() from None
+            if type(level) is not C:
+                raise AccessDenied()
+            classification = max(classification, level)
         # Transaction completion and classification can outlast the grant.
         if not authorize(self._context, request, decision.facts, now=self._clock()).allowed:
             raise AccessDenied()

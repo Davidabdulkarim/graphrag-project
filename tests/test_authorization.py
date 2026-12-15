@@ -227,6 +227,102 @@ def test_employee_reads_and_scoped_singletons():
     assert dm.get_employee_organization("Bob").value.office is None
 
 
+@pytest.mark.parametrize("mandate", ["absent", "other_department", "exact"])
+def test_unpublished_placement_requires_matching_mandate_in_both_directions(mandate):
+    context, facts = setup_authority("Clara", (E, D), PERSONNEL)
+    supervised = {"absent": (), "other_department": (("Other", "Alice"),),
+                  "exact": (("Engineering", "Alice"),)}[mandate]
+    facts = replace(facts, departments=frozenset(), led=facts.led | {"Other"},
+                    supervised=frozenset(supervised))
+    rows = data()
+    rows[g._EMPLOYEE_BASE_OFFICE] = []
+    api, _, _ = reader((context, facts), rows)
+    employee = api.get_employee_organization("Alice")
+    department = api.get_department_organization("Engineering")
+    assert bool(employee.value.department) == (mandate == "exact")
+    assert bool(department.value.members) == (mandate == "exact")
+    if mandate == "exact":
+        assert employee.provenance.classification is InformationClass.CONFIDENTIAL
+        assert department.provenance.classification is InformationClass.CONFIDENTIAL
+
+
+@pytest.mark.parametrize("published", [True, False])
+def test_directory_links_require_department_publication(published):
+    context, facts = setup_authority("Clara", (E, D), PERSONNEL)
+    facts = replace(facts, supervised=frozenset(), owned=frozenset(),
+                    departments=facts.departments if published else frozenset())
+    rows = data()
+    rows[g._DEPARTMENT_LEADER] = [_related(_employee("Alice"))]
+    rows[g._DEPARTMENT_OFFICES] = rows[g._EMPLOYEE_BASE_OFFICE]
+    api, _, _ = reader((context, facts), rows)
+    result = api.get_department_organization("Engineering")
+    assert bool(result.value.leader) == published
+    assert bool(result.value.offices) == published
+    assert bool(result.value.members) == published
+    assert result.provenance.classification is InformationClass.INTERNAL
+    employee = api.get_employee_organization("Alice")
+    assert bool(employee.value.department) == published
+    assert employee.provenance.classification is InformationClass.INTERNAL
+
+
+def test_private_employee_placement_is_scoped_to_hr_and_excluded_from_directory_roster():
+    context, facts = setup_authority("David", (E, H), HR)
+    facts = replace(facts, directory=facts.directory - {"Alice"})
+    api, _, _ = reader((context, facts))
+    placement = api.get_employee_organization("Alice")
+    assert placement.value.department and placement.provenance.classification is InformationClass.CONFIDENTIAL
+    assert not api.get_department_organization("Engineering").value.members
+
+
+def test_self_visibility_does_not_publish_placement():
+    context, facts = setup_authority()
+    api, _, _ = reader((context, replace(facts, directory=facts.directory - {"Alice"})))
+    assert api.get_employee_organization("Alice").value.department is None
+
+
+@pytest.mark.parametrize("grant", ["wrong_pair", "exact", "membership", "management"])
+def test_ownership_grants_in_both_directions(grant):
+    if grant == "management":
+        context, facts = setup_authority("Bob", (E, P), DELIVERY)
+    else:
+        context, facts = setup_authority("Alice" if grant == "membership" else "Clara", (E, D), PERSONNEL)
+    if grant != "exact":
+        facts = replace(facts, led=facts.led | {"Other"}, owned=frozenset({("Other", "Atlas")}))
+    api, _, _ = reader((context, facts))
+    expected = grant != "wrong_pair"
+    assert bool(api.get_project_context("Atlas").value.owner) == expected
+    assert bool(api.get_project_staffing("Atlas").value.owner) == expected
+    assert bool(api.get_department_organization("Engineering").value.projects) == expected
+
+
+def test_role_classification_in_both_directions_preserves_highest_level():
+    rows = data()
+    rows[g._EMPLOYEE_PROJECTS][0]["role"] = "Special assignment"
+    rows[g._ASSIGNMENTS][1]["role"] = "Special assignment"
+    classifier = Mock(side_effect=lambda text: InformationClass.HIGHLY_CONFIDENTIAL
+                      if text == "Special assignment" else InformationClass.INTERNAL)
+    api, _, _ = reader(setup_authority(), rows, classify=classifier)
+    assert api.get_employee_projects("Alice").provenance.classification is InformationClass.HIGHLY_CONFIDENTIAL
+    assert api.get_project_staffing("Atlas").provenance.classification is InformationClass.HIGHLY_CONFIDENTIAL
+    assert [call.args[0] for call in classifier.call_args_list] == ["Special assignment", "Engineer", "Special assignment"]
+
+
+def test_role_classifier_stops_on_expiry_between_assignments():
+    now = NOW
+
+    def classify(text):
+        nonlocal now
+        now = END
+        return InformationClass.INTERNAL
+
+    classifier = Mock(side_effect=classify)
+    api, _, _ = reader(setup_authority(), classify=classifier)
+    api._clock = lambda: now
+    with pytest.raises(AccessDenied):
+        api.get_project_staffing("Atlas")
+    classifier.assert_called_once_with("Engineer")
+
+
 def test_context_classification_preserves_floor_and_runs_once_after_retry():
     api, _, _ = reader(setup_authority())
     assert api.get_project_context("Atlas").provenance.classification is InformationClass.HIGHLY_CONFIDENTIAL

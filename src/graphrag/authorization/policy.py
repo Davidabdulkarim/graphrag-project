@@ -108,6 +108,9 @@ class AuthorizationDecision:
                 and (employee == self.employee or project in self.managed or
                      (self.request.operation == Op.PROJECTS and employee in self.team)))
 
+    def published_placement(self, employee: str, department: str) -> bool:
+        return self.allowed and employee in self.facts.directory and department in self.facts.departments
+
     def includes(self, collection: str, key: str) -> bool:
         """Eligible related endpoint for the requested anchor, before user-visible ranking."""
         op, anchor = self.request.operation, self.request.identifier
@@ -116,6 +119,24 @@ class AuthorizationDecision:
         if op == Op.COVERAGE and collection == "candidates":
             return key in self.candidates
         edge = COLLECTIONS.get(op, {}).get(collection)
+        if edge == "WORKS_IN":
+            employee, department = (anchor, key) if op == Op.ORGANIZATION else (key, anchor)
+            if not self.visible("Employee", employee) or not self.visible("Department", department):
+                return False
+            # Department rosters are limited to published employee identities.
+            if op == Op.DEPARTMENT and employee not in self.facts.directory:
+                return False
+            return (
+                (self.has_employee_role and self.published_placement(employee, department))
+                or (department in self.led and (department, employee) in self.facts.supervised)
+                or employee in self.hr
+            )
+        if edge == "OWNS":
+            department, project = (anchor, key) if op == Op.DEPARTMENT else (key, anchor)
+            if not self.visible("Department", department) or not self.visible("Project", project):
+                return False
+            return (project in self.members or project in self.managed
+                    or (department in self.led and (department, project) in self.facts.owned))
         if edge == "WORKS_ON":
             if op == Op.STAFFING:
                 return (anchor in self.managed or anchor in self.members) and self.visible("Employee", key)
@@ -134,14 +155,13 @@ class AuthorizationDecision:
             return (anchor == self.employee or anchor in self.team or anchor in self.hr) and self.visible("Office", key)
         if edge is None:
             return False
-        if collection in ("leader", "members"):
-            return key in self.facts.directory and self.visible("Employee", key)
-        if collection == "department":
-            return self.visible("Department", key)
-        if collection == "projects":
-            return self.visible("Project", key)
+        if edge == "LEADS":
+            return (self.has_employee_role and anchor in self.facts.departments
+                    and key in self.facts.directory and self.visible("Employee", key))
+        if edge == "LOCATED_AT":
+            return anchor in self.facts.departments and self.visible("Office", key)
         label = {
-            "MANAGES": "Employee", "OWNS": "Department", "LOCATED_AT": "Office",
+            "MANAGES": "Employee",
             "HAS_SKILL": "Skill", "HAS_EXPERIENCE_WITH": "Technology",
             "REQUIRES_SKILL": "Skill", "USES_TECHNOLOGY": "Technology", "DELIVERED_FOR": "Client",
         }.get(edge)
