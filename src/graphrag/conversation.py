@@ -77,8 +77,14 @@ class _QuestionAuthority:
                 != (prior.identity, prior.employee_id, prior.roles)):
             raise AccessDenied()
         for request in tuple(self._facts):
-            facts = self.snapshot(self._context, request)
-            if not authorize(self._context, request, facts, now=self._clock()).allowed:
+            self.snapshot(self._context, request)
+        # A later lookup can outlast an earlier grant or the refreshed principal.
+        now = self._clock()
+        _require_current(self._context, now)
+        if not principal.valid_from <= now < principal.valid_until:
+            raise AccessDenied()
+        for request, facts in self._facts.items():
+            if not authorize(self._context, request, facts, now=now).allowed:
                 raise AccessDenied()
 
     def observe(self, result):
@@ -139,6 +145,7 @@ class _Turn(chatbot.Chat):
         if type(script) is not OfflineScript:
             raise AccessDenied()
         self.context = context
+        self._prior_focus = state.focus
         self.purpose = state.purpose
         self.authority = _QuestionAuthority(authority, context, clock, identity)
         self.utc = clock
@@ -183,12 +190,11 @@ class _Turn(chatbot.Chat):
             raise AccessDenied()
         self.levels.add(level)
 
-    def run(self, text, reply, focus):
-        self._record_text(text)
-        if chatbot._BACK_REFERENCE.match(text) and focus:
+    def _followup_focus(self, label):
+        if self._prior_focus:
             # Only retain the primary subject. Secondary references may depend on a
             # relationship that no longer exists, even when both identities are public.
-            anchor = focus[0]
+            anchor = self._prior_focus[0]
             with self._graph_session() as session:
                 reader = self._reader(session)
                 if anchor.label == "Department":
@@ -196,10 +202,16 @@ class _Turn(chatbot.Chat):
                 else:
                     reader.resolve(anchor.label, anchor.business_id, match_by="id")
             self.focus = (anchor,)
+        return self._compatible_focus(label)
+
+    def run(self, text, reply):
+        self._record_text(text)
 
         def clarify(prompt):
             self.authority.check()
             answer = reply(prompt)
+            if answer.strip() == "/cancel":
+                raise ConversationError("Question cancelled.")
             self._record_text(answer)
             self.authority.check()
             return answer
@@ -276,7 +288,7 @@ class EnterpriseConversation:
             turn = _Turn(self._state, context, session, authority, clock, script, classify, approval, self._identity)
             focus = self._state.focus
             try:
-                output = turn.run(text, reply, focus)
+                output = turn.run(text, reply)
                 focus = turn.focus[:1]
                 return output
             except AccessDenied:

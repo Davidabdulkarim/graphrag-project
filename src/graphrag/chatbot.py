@@ -1341,6 +1341,9 @@ class Chat:
     def _compatible_focus(self, label: str) -> tuple[rm.EntityIdentity, ...]:
         return tuple(item for item in self.focus if item.label == label)
 
+    def _followup_focus(self, label: str) -> tuple[rm.EntityIdentity, ...]:
+        return self._compatible_focus(label)
+
     def _context(self, text: str, correction: _Target | None) -> str:
         reference = _BACK_REFERENCE.match(text)
         candidates = self._compatible_focus(reference[1].title()) if reference else self.focus
@@ -2009,7 +2012,7 @@ class Chat:
             raise ChatError(_CLARIFY)
         if back_reference := _BACK_REFERENCE.match(text):
             label = back_reference[1].title()
-            focus = self._compatible_focus(label)
+            focus = self._followup_focus(label)
             if len(focus) == 1 and all(target.label != label for target in _literal_targets(_authorization_text(text))):
                 root = _Target(focus[0].label, "id", focus[0].business_id)
                 question.roots.add(root)

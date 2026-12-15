@@ -218,9 +218,6 @@ def _name_scan_query(label: _ResolutionEntityType, *, scoped: bool = False) -> s
         summary = f"status: CASE WHEN status IN [{statuses}] THEN status END"
     identifier = ENTITY_ID_FIELDS[label]
     population = f"WHERE node.{identifier} IN $eligible " if scoped else ""
-    if scoped:
-        if label == "Project":
-            population += "AND node.status IN ['active', 'planned'] "
     return (
         f"MATCH (node:{label}) {population}WITH node LIMIT $row_limit "
         f"WITH size(labels(node)) = 1 AS labels_ok, {guarded} "

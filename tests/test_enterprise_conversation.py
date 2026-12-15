@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 
 from graphrag import graph_retriever as g, qa_tools
+from graphrag.authorization import AuthorizedGraphRetriever
 from graphrag.authorization.contracts import ApprovedSummary, InformationClass as C, Product
 from graphrag.conversation import EnterpriseConversation, ConversationError
 from graphrag.governance import (
@@ -143,15 +144,17 @@ def test_owner_isolation_reset_close_and_budget():
         conversation.ask(question, unexpected, script=plan)
 
 
-def test_x1_revoke_before_followup():
+@pytest.mark.parametrize("restate", [False, True])
+def test_x1_revoke_before_followup(restate):
     conversation, _, source, tx, _ = environment()
     plan = script(Op.CONTEXT, PROJECT)
     conversation.ask(f"Context of {PROJECT}?", unexpected, script=plan)
     assert conversation._state.focus
     source.snapshot.return_value = replace(source.snapshot.return_value, memberships=frozenset())
     tx.run.reset_mock()
+    followup = "For the same project, show context."
     with pytest.raises(ConversationError):
-        conversation.ask("For the same project, show context.", unexpected, script=plan)
+        conversation.ask("?" if restate else followup, (lambda _: followup) if restate else unexpected, script=plan)
     assert conversation.remaining_requests == 18 and not conversation._state.focus
     assert tx.run.call_args_list
     assert all(call.args[0] == "SHOW CONSTRAINTS" for call in tx.run.call_args_list)
@@ -348,7 +351,8 @@ def test_exchange_release_on_success_and_denial(monkeypatch, authorized):
         with pytest.raises(ConversationError):
             chat.ask(f"Context of {PROJECT}?", unexpected, script=plan)
     assert chat.remaining_requests == (18 if authorized else 20)
-    assert closed and all(not exchange._history and exchange._pending is None for exchange in closed)
+    assert closed and all(not exchange._history and not exchange._refs and exchange._pending is None
+                          for exchange in closed)
 
 
 def test_unclassified_clarification_and_no_approval():
@@ -397,6 +401,77 @@ def test_inconsistent_scoped_evidence_is_withheld():
     invalid = replace(item, evidence=replace(item.evidence, relationship_type="MANAGES"))
     with pytest.raises(EvidenceProjectionError):
         prepare_evidence(replace(response, value=replace(response.value, assignments=(invalid,))))
+
+
+@pytest.mark.parametrize("expiring", ["resolution", "principal"])
+def test_expiry_during_last_refresh(expiring):
+    now = NOW
+    delivering = False
+
+    def classify(text):
+        nonlocal delivering
+        if "submit_answer" in text:
+            delivering = True
+            if expiring == "principal":
+                identity.current_principal.return_value = replace(identity.current_principal.return_value,
+                                                                  valid_until=expiry)
+        return C.INTERNAL
+
+    chat, identity, source, _, _ = environment(classify=classify, clock=lambda: now)
+    facts = source.snapshot.return_value
+    expiry = NOW + timedelta(minutes=1)
+
+    def snapshot(context, request):
+        nonlocal now
+        if request.operation == Op.RESOLVE and expiring == "resolution":
+            return replace(facts, valid_until=expiry)
+        if delivering and request.operation == Op.SKILLS:
+            now = expiry
+        return facts
+
+    source.snapshot.side_effect = snapshot
+    with pytest.raises(ConversationError):
+        chat.ask(f"Skills of {EMP}?", unexpected, script=script(Op.SKILLS, EMP))
+    assert now == expiry and chat.remaining_requests == 18 and not chat._state.focus
+
+
+@pytest.mark.parametrize("selection", [False, True])
+def test_cancel_reply_preserves_focus_and_attempts(selection):
+    classifier = Mock(return_value=C.INTERNAL)
+    chat, _, _, _, rows = environment(classify=classifier)
+    chat.ask(f"Skills of {EMP}?", unexpected, script=script(Op.SKILLS, EMP))
+    prior = chat._state.focus
+    rows[g._name_scan_query("Employee", scoped=True)] = [
+        {"node": dict(rows[g._EMPLOYEE_ANCHOR][0]["node"], name_overflow=False, title_overflow=False, labels_ok=True)}
+    ]
+    reply = Mock(side_effect=["/cancel"])
+    with pytest.raises(ConversationError, match="cancelled"):
+        chat.ask("What skills does Ada have?" if selection else "?", reply,
+                 script=script(Op.SKILLS, "Ada", kind="full_name"))
+    reply.assert_called_once()
+    assert all(call.args[0] != "/cancel" for call in classifier.call_args_list)
+    assert prior and chat._state.focus == prior
+    assert chat.remaining_requests == (17 if selection else 18)
+
+
+def test_partial_answer_after_recoverable_read(monkeypatch):
+    chat, *_ = environment()
+    failure = g.RetrievalError("private", category=g.RetrievalErrorCategory.RECOVERABLE_READ)
+    monkeypatch.setattr(AuthorizedGraphRetriever, Op.TECHNOLOGIES.value, Mock(side_effect=failure))
+    plan = OfflineScript((script(Op.SKILLS, EMP).calls[0],
+                          replace(script(Op.TECHNOLOGIES, EMP).calls[0], id="second")))
+    answer = chat.ask(f"Skills and technologies for {EMP}?", unexpected, script=plan)
+    assert answer.startswith("Partial answer") and "sql" in answer and "private" not in answer
+
+
+def test_restatement_revalidates_previous_focus():
+    chat, _, _, tx, _ = environment()
+    plan = script(Op.SKILLS, EMP)
+    chat.ask(f"Skills of {EMP}?", unexpected, script=plan)
+    tx.run.reset_mock()
+    answer = chat.ask("?", lambda _: "For the same employee, show skills.", script=plan)
+    assert "sql" in answer and chat.remaining_requests == 16
+    assert sum(call.args[0] == g._EMPLOYEE_ANCHOR for call in tx.run.call_args_list) == 3
 
 
 def test_authority_expires_before_final_output():

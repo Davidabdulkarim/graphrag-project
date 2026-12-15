@@ -1791,7 +1791,8 @@ def test_scoped_project_name_scan_limit_and_global_duplicates(unconstrained_grap
                          status: CASE i WHEN 1 THEN 'planned' WHEN 1001 THEN 'completed'
                                         WHEN 1002 THEN 'cancelled' ELSE 'active' END})
         """)
-    eligible = frozenset(prefix + str(i) for i in range(1, 1003))
+    # Leave room for one duplicate within the 1,000-row cap.
+    eligible = frozenset(prefix + str(i) for i in (*range(1, 998), 1001, 1002))
 
     def search(reader, text):
         return session.execute_read(reader, "Project", retrieval._validate_name(text), eligible=eligible)
@@ -1807,18 +1808,14 @@ def test_scoped_project_name_scan_limit_and_global_duplicates(unconstrained_grap
     """)
     resolved_after_peer = search(retrieval._resolve_full_name, "Atlas")
     suggested_after_peer = search(retrieval._suggest_by_name, "At")
-    assert resolved_after_peer.status == EntityResolutionStatus.FOUND
-    assert resolved_after_peer.candidates[0].identity.business_id == prefix + "1"
-    assert [item.identity for item in suggested_after_peer.candidates] == [
-        resolved_after_peer.candidates[0].identity,
-    ]
+    assert resolved_after_peer.status == EntityResolutionStatus.INDETERMINATE
+    assert suggested_after_peer.status == EntitySuggestionsStatus.INDETERMINATE
+    assert not resolved_after_peer.candidates and not suggested_after_peer.candidates
     assert session.execute_read(
         retrieval._resolve_exact_id, "Project", prefix + "1",
     ).status == EntityResolutionStatus.INDETERMINATE
 
-    _run(unconstrained_graph, """
-        MATCH (p:Project {project_id: $prefix + '1001'}) SET p.status = 'active'
-    """)
+    eligible = eligible | {prefix + "998"}
     assert search(retrieval._resolve_full_name, "Atlas").status == EntityResolutionStatus.SEARCH_LIMIT
     assert search(retrieval._suggest_by_name, "At").status == EntitySuggestionsStatus.SEARCH_LIMIT
 

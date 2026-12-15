@@ -127,6 +127,7 @@ class GovernedExchange(Exchange):
         self._classify = classify
         self._check = check
         self._history = [_Part(_encode([instructions, user_context]), (InformationClass.INTERNAL,))]
+        self._refs: dict[str, None] = {}
         self._ready = None
 
     def preflight(self, tools: tuple[ToolSpec, ...], result: ToolResult | None, levels: tuple) -> None:
@@ -145,16 +146,19 @@ class GovernedExchange(Exchange):
     def close(self):
         self._closed = True
         self._history.clear()
+        self._refs.clear()
         self._ready = self._pending = self._calls = self._check = self._classify = None
 
     def _request(self, tools, result, timeout):
         if self._ready != _packet(tools, result):
             raise ProviderError("protocol")
         self._ready = None
+        if result is not None:
+            for row in result.payload.get("records", ()):
+                self._refs[row["evidence_ref"]] = None
         call = next(self._calls, None)
         if call is None:
-            rows = result.payload.get("records", ()) if result else ()
-            refs = [row["evidence_ref"] for row in rows]
+            refs = list(self._refs)
             excerpts = "Current mode is excerpts." in tools[-1].description
             call = ToolCall("terminal", SUBMIT_ANSWER, {
                 "status": "answered" if refs else "insufficient_evidence",

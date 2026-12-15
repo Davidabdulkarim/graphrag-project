@@ -273,7 +273,7 @@ def test_discovery_population_before_scan_and_duplicate_identity_checks():
 def test_project_name_search_keeps_scope_and_rejects_in_scope_duplicates():
     scan = g._name_scan_query("Project", scoped=True)
     assert scan.index("IN $eligible") < scan.index("LIMIT")
-    assert scan.index("node.status IN") < scan.index("LIMIT")
+    assert "node.status" not in scan.split("LIMIT")[0]
     assert "MATCH (peer:Project)" not in scan
     node = dict(id="Atlas", name="Atlas", status="active", labels_ok=True, name_overflow=False)
     api, tx, _ = reader(setup_authority(), {scan: [{"node": node}]})
@@ -284,6 +284,14 @@ def test_project_name_search_keeps_scope_and_rejects_in_scope_duplicates():
     result = api.suggest_entities("Project", "At").value
     assert result.status == rm.EntitySuggestionsStatus.INDETERMINATE
     assert not result.candidates and not result.issues
+    for status in ("completed", "cancelled"):
+        inactive = {"node": dict(node, status=status)}
+        rows[scan] = [inactive]
+        assert not api.suggest_entities("Project", "At").value.candidates
+        rows[scan] = [{"node": node}, {"node": dict(inactive["node"], name="Other")}]
+        match = api.resolve_entity("Project", "Atlas", match_by="full_name").value
+        assert match.status == rm.EntityResolutionStatus.INDETERMINATE
+        assert not match.candidates
     rows = data()
     rows[g._PROJECT_ANCHOR] *= 2
     api, _, _ = reader(setup_authority(), rows)
