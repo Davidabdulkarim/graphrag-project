@@ -75,7 +75,39 @@ Provision distinct accounts and enforce grants at the database. Keep admin and w
 
 Invalid service configuration raises a fixed `ValueError` before driver creation. Setup and schema errors raise `DatabaseAccessError`. A `DatabaseCleanupError` after normal completion does not imply rollback. Preserve confirmed counts and reconcile before retry. Caller exceptions retain their original diagnostics even if cleanup also fails. Sanitize those at the application boundary.
 
-### Python APIs
+## Governed candidates
+
+Use the [offline controller](../src/graphrag/governed_ingestion.py) with a dedicated trusted target mapping. The [stateful test resource](../tests/test_governed_ingestion.py) demonstrates the adapter contract. There is no live target provider in this package. The local CLI and standalone writers cannot establish publication eligibility.
+
+Construct one `OfflineController` per publication stream with a fixed namespace, graph schema version, synthetic seed, approved identity lineage and trusted UTC clock. Supply explicit `BuildSpec` values from that source. The lineage is a trusted assertion of stable subject mappings. The controller cannot derive it or authenticate a seed from generated models. A changed mapping requires a separate namespace and a trusted source decision.
+
+The provider must pin the same generation across schema inspection, writer access, sealing and complete read-only verification. For a database adapter, require exclusive resource ownership, complete visibility even during the initial emptiness check, and read-after-write visibility across sessions. A filtered account can hide unexpected records. A raw session factory with credentials alone cannot satisfy this contract.
+
+Given a trusted controller, input and specification, the following operations are separate.
+
+```python
+prior = controller.selection()
+candidate = controller.build_candidate(dataset, spec, expected_counts=initial_counts(config))
+publication = controller.activate(
+    candidate.publication.publication_id, expected_revision=prior.revision,
+)
+```
+
+The controller validates and serializes the dataset once. Its immutable comparison snapshot and the private batch parameters come from the same prepared rows. The [v1 format](../src/graphrag/reconciliation.py) starts with ASCII `graphrag-graph-v1` and a zero byte. Node and edge groups each start with an unsigned 64-bit big-endian count. Each record contains its identity array and property object, each prefixed by the same width byte length. Records sort by graph identity. Compact UTF-8 JSON preserves Unicode spelling, sorts property names and tags scalar values by type. Dates use ISO calendar text and finite floats use hexadecimal text. The digest excludes operational metadata and batch size.
+
+The verifier scans every node and directed edge using a limit of the expected count plus one. It compares exact labels, mapped identities, property types and values, including relationship revision. Duplicate or unexpected records fail immediately. A successful build returns VERIFIED with evidence and the confirmed attempt summary. It never implicitly activates the candidate.
+
+| Condition | Action |
+| --- | --- |
+| Build failure | Inspect `BuildError.stage`, `confirmed`, `ingestion` and `retryable`. Only reserved attempts have a publication ID. Use `attempts(id)` for per-attempt diagnostics. Never sum creation counts across attempts. |
+| Recoverable schema or batch failure | Resolve the cause and call `replay_candidate(id, dataset, spec, expected_counts=...)`. The original binding, source window and content must match. A previous schema failure alone still requires an empty graph. A partial import must be an exact subset before full sequential replay. |
+| Uncertain writer exclusion, unexpected data or failed verification | Quarantine the target. Build on a new isolated generation. No automatic deletion or timed takeover is provided. |
+| Lost activation acknowledgement | Call `reconcile_activation(id, expected_revision=prior.revision)`. CONFIRMED means the intended selection succeeded. UNCHANGED permits an explicit retry with fresh checks. CONFLICT requires reviewing the new selection. Never automatically overwrite it. |
+| Withdrawal or rollback | Use `withdraw(expected_revision=...)` to retire the selection. Use `rebuild_retired(id, new_target_id, dataset, expected_counts=...)` to verify the original input on a fresh target. Activation remains separate. |
+
+`selection()` reports control state even after expiry. Use the existing `require_publication` eligibility check with the controller as its source. Metadata and attempt records exist in memory only. Production durability and retrieval integration are separate work packages.
+
+## Python APIs
 
 This code fragment assumes that `session` is an open Neo4j session. The caller opens and closes it.
 

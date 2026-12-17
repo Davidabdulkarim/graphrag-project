@@ -103,7 +103,15 @@ def ingest_dataset(
     whose ``execute_write`` call did not return successfully.
     """
 
-    confirmed = IngestionSummary()
+    nodes, edges = _prepare_dataset(dataset, reference_date, expected_counts, batch_size)
+    return _execute_prepared(session, nodes, edges, batch_size)
+
+
+def _prepare_dataset(
+    dataset: SyntheticDataset, reference_date: date, expected_counts: dict[str, int] | None,
+    batch_size: int,
+) -> tuple[dict[str, list[NodeRow]], dict[str, list[RelationshipRow]]]:
+    """Produce private driver rows in a single validation and serialization pass."""
     try:
         if not _valid_batch_size(batch_size):
             raise ValueError("batch_size must be a positive integer")
@@ -119,18 +127,26 @@ def ingest_dataset(
         relationship_rows: dict[str, list[RelationshipRow]] = _group_validated_relationships(
             relationship_types, relationships
         )
+        return node_rows, relationship_rows
     except Exception as exc:
         error = DatasetIngestionError(
             stage="preflight",
             failure_category="validation",
-            confirmed=confirmed,
+            confirmed=IngestionSummary(),
         )
         _log_failure(error)
         raise error from exc
 
+
+def _execute_prepared(
+    session: Session, node_rows: dict[str, list[NodeRow]],
+    relationship_rows: dict[str, list[RelationshipRow]], batch_size: int,
+) -> IngestionSummary:
+    confirmed = IngestionSummary()
     logger.info(
         "Dataset ingestion started",
-        extra={"entity_count": len(entities), "relationship_count": len(relationships)},
+        extra={"entity_count": sum(map(len, node_rows.values())),
+               "relationship_count": sum(map(len, relationship_rows.values()))},
     )
     logger.info("Node ingestion started")
 

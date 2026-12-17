@@ -1,6 +1,6 @@
 # ADR 0008 — Database responsibilities and graph publication
 
-**Status** Accepted architecture. WP6.5A implements the [offline metadata and eligibility contract](../../src/graphrag/publication.py) and [contract tests](../../tests/test_publication.py). WP6.5B adds [purpose-specific service connections](../neo4j-ingestion.md#database-access-separation). Publication selection, deployment isolation and integration with governed ingestion and retrieval remain pending.
+**Status** Accepted architecture. WP6.5A implements the [offline metadata and eligibility contract](../../src/graphrag/publication.py). WP6.5B adds [purpose-specific service connections](../neo4j-ingestion.md#database-access-separation). WP6.5C implements [governed ingestion and selection](../../src/graphrag/governed_ingestion.py) in a single offline controller. Deployment isolation, durable storage and governed retrieval integration remain pending.
 
 ## Decision
 
@@ -43,7 +43,7 @@ The controller assigns a unique nonzero UUID per build. Never reuse it for a dif
 
 The namespace identifies a stable mapping from business IDs to business subjects. The authority integration supplies the expected namespace independently of publication metadata. A changed synthetic seed requires a different namespace. Even with the same seed, require evidence of identity continuity before reusing a namespace across changed inputs. Reject uncertain mappings. The reader supplies the supported graph schema version independently of generator configuration.
 
-`input_sha256` is the lowercase hexadecimal SHA-256 digest of canonical validated business records, including mapped identities, directed endpoints, types and serialized properties in deterministic order. The digest supports replay equality. Source authenticity and stored graph completeness require separate verification. WP6.5C owns canonical encoding, reconciliation and durable evidence. A verification timestamp records the controller's assertion only.
+`input_sha256` is the lowercase hexadecimal SHA-256 digest of canonical validated business records, including mapped identities, directed endpoints, types and serialized properties in deterministic order. The digest supports replay equality. Source authenticity and stored graph completeness require separate verification. WP6.5C owns canonical encoding, reconciliation and process-local evidence. A verification timestamp records the controller's assertion only.
 
 `PublicationSource.current()` must return the authoritative active snapshot or report absence or failure. It must support repeated read-only calls. Never substitute cached last-known-good state on uncertainty. `require_publication` validates the snapshot and samples the trusted clock after lookup. It rejects incompatible or ineligible bindings with a generic `PublicationError`. Supply the first returned snapshot as `pinned` for every subsequent check in the same question. Any field change invalidates that pin, including a deadline extension under the same ID.
 
@@ -60,8 +60,18 @@ The future retrieval integration must use the bound target, recheck on managed r
 | FAILED | Quarantine a failed candidate. Clear any eligibility timestamps and retain failure history separately. |
 | RETIRED | Withdraw a previously published build and preserve its original timestamps. Deny new and pinned reads. |
 
-Normal progression is BUILDING → VERIFYING → VERIFIED → PUBLISHED → RETIRED. A pre-activation failure can move a candidate to FAILED. Metadata validation checks a single snapshot. The controller must enforce transitions, uniqueness, exclusive ownership and durable selection.
+Normal progression is BUILDING → VERIFYING → VERIFIED → PUBLISHED → RETIRED. A pre-activation failure can move a candidate to FAILED. Metadata validation checks a single snapshot. The offline controller serializes reservations and selection changes. A production adapter must persist selection, reservations, revisions and evidence together and establish recovery after crashes. Process loss invalidates the offline controller's authority. Never infer ownership or rebuild its active selection from the remaining graph.
 
 On partial writes or lost commit acknowledgement, preserve confirmed counts and treat the uncertain batch as unknown. Resume FAILED → BUILDING only after resolving the cause and confirming exclusive ownership, identical target, namespace, schema, reference date, source window and input digest. Replay the entire input sequentially and repeat verification. Otherwise start a clean isolated build. Never repair a published graph in place.
 
-An uncertain activation requires reconciliation against the authoritative selector before retry or recovery. Deny reads while selection is uncertain. A failed candidate leaves the previous selection usable only while independently eligible. For rollback, reverify the preserved immutable target and original freshness limits under a new publication ID. Never revive a retired pin or extend the source deadline.
+An uncertain activation requires reconciliation against the authoritative selector before retry or recovery. A lost caller acknowledgement alone does not invalidate a known selection. Deny reads while the selector itself is uncertain. A failed candidate leaves the previous selection usable only while independently eligible.
+
+RETIRED is terminal. Rollback in WP6.5C rebuilds the exact earlier content on a new empty generation under a new publication ID, retaining the original source window. Direct read-only reuse of an old generation would require proof of uninterrupted immutability and fresh reconciliation. It remains deferred. Never revive a retired pin or extend the source deadline.
+
+## Physical ownership and selection
+
+The trusted resource provider supplies a stable generation identity across all aliases and a new identity for every replacement. Neither endpoint text nor a caller-selected UUID proves physical identity. Register one controller per isolated resource set. A provider must refuse stale handles and bind each operation to its registered generation for its entire lifetime. Check physical identity at the resource boundary even after registration.
+
+There is no takeover or lease expiry. The writer must exclude competing writers, close its resources and establish that no pending transaction can commit later. The provider then seals the generation irreversibly before verification. A check of a process lock or the last session's close result alone cannot establish this. Loss of seal assurance before activation invalidates verification. No published or retired generation can be reopened for writes.
+
+Selection uses a monotonically increasing revision even across withdrawal. This rejects stale requests after an intervening publish and withdrawal leave the selection empty again. The selection revision is independent of relationship revision and publication identity. See the [operating contract](../neo4j-ingestion.md#governed-candidates) and [offline fault tests](../../tests/test_governed_ingestion.py).

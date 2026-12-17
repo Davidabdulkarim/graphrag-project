@@ -134,4 +134,4 @@ With a local Docker daemon and Docker Compose v2, run `python scripts/run_neo4j_
 - [Neo4j ingestion guide](docs/neo4j-ingestion.md) covers architecture, configuration, CLI and Python usage, failure recovery, security boundaries, and testing.
 - [Neo4j retrieval guide](docs/neo4j-retrieval.md) covers the Python operations, graph evidence, execution limits, and local verification.
 - Architecture decisions cover [graph identity](docs/adr/0001-graph-identity.md), [batch transactions and replay](docs/adr/0002-batched-transactions-and-replay.md), and [property replacement](docs/adr/0003-property-snapshot-semantics.md).
-- [ADR 0008](docs/adr/0008-database-and-publication-governance.md) defines database responsibilities and the offline graph publication contract. Existing import and retrieval paths do not yet enforce publication eligibility.
+- [ADR 0008](docs/adr/0008-database-and-publication-governance.md) defines database responsibilities and [offline governed ingestion](docs/neo4j-ingestion.md#governed-candidates). Local import and retrieval remain separate from publication selection.

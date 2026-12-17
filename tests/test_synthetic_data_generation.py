@@ -78,11 +78,15 @@ import sys
 
 sys.path.insert(0, "src")
 
+from graphrag.ingestion import _prepare_dataset
+from graphrag.reconciliation import _snapshot
 from graphrag.synthetic_data.config import load_synthetic_data_config
 from graphrag.synthetic_data.generator import generate_initial_dataset
 
-dataset = generate_initial_dataset(load_synthetic_data_config())
+config = load_synthetic_data_config()
+dataset = generate_initial_dataset(config)
 print(json.dumps([
+    _snapshot(*_prepare_dataset(dataset, config.reference_date, None, 500)).digest(),
     [entity.model_dump(mode="json") for entity in dataset.entities],
     [edge.model_dump(mode="json") for edge in dataset.relationships],
 ], sort_keys=True))
