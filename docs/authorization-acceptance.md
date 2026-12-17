@@ -74,7 +74,7 @@ Neither establishes production identity, live database behavior or chat enforcem
 | P1, P2 | Retrieval and policy | Managed fields and separate membership scope |
 | P3, P4 | Policy and retrieval | Narrow matches and withdrawal of candidate approval |
 | D1 | Policy and retrieval | Personnel scope and department reads |
-| D2 | Policy and retrieval | Owner-supplied workload only. No independent aggregation engine |
+| D2 | Policy and retrieval | Owner-supplied workload only for external commitments. [Membership or ownership by a different led department](../tests/test_authorization.py) cannot expose individual assignments or affect truncation. |
 | D3 | Policy | Withdrawal of supervision leaves planning rights |
 | H1, H2 | Policy | Personnel field ceilings, HR purposes and case authority. No HR records API |
 | A1 | Partial | Business reads denied. Platform metrics and conversation administration deferred |

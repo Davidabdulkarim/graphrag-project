@@ -99,14 +99,12 @@ class AuthorizationDecision:
     def detailed_assignment(self, employee: str, project: str) -> bool:
         op = self.request.operation
         if op == Op.STAFFING and project == self.request.identifier:
-            eligible = self.includes("assignments", employee)
-        elif op == Op.PROJECTS and employee == self.request.identifier:
-            eligible = self.includes("assignments", project)
-        else:
-            return False
-        return (eligible and self.visible("Employee", employee) and self.visible("Project", project)
-                and (employee == self.employee or project in self.managed or
-                     (self.request.operation == Op.PROJECTS and employee in self.team)))
+            return (self.includes("assignments", employee) and self.visible("Project", project)
+                    and (employee == self.employee or project in self.managed))
+        if op == Op.PROJECTS and employee == self.request.identifier:
+            # Employee projects always return full assignments, including dates and allocation.
+            return self.includes("assignments", project)
+        return False
 
     def published_placement(self, employee: str, department: str) -> bool:
         return self.allowed and employee in self.facts.directory and department in self.facts.departments
@@ -140,7 +138,15 @@ class AuthorizationDecision:
         if edge == "WORKS_ON":
             if op == Op.STAFFING:
                 return (anchor in self.managed or anchor in self.members) and self.visible("Employee", key)
-            return self.visible("Project", key) and (anchor == self.employee or anchor in self.team or key in self.managed)
+            if not self.visible("Project", key) or not self.visible("Employee", anchor):
+                return False
+            if anchor == self.employee or key in self.managed:
+                return True
+            # Membership grants roster access only. Bind both mandates to the same department.
+            return key in self.owned and anchor in self.team and any(
+                (department, anchor) in self.facts.supervised and (department, key) in self.facts.owned
+                for department in self.led
+            )
         if edge == "REPORTS_TO":
             if not self.visible("Employee", key):
                 return False

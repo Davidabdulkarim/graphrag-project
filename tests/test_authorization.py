@@ -300,6 +300,42 @@ def test_ownership_grants_in_both_directions(grant):
     assert bool(api.get_department_organization("Engineering").value.projects) == expected
 
 
+@pytest.mark.parametrize("other_department", [False, True])
+def test_team_assignment_requires_ownership_by_supervising_department(other_department, monkeypatch):
+    context, facts = setup_authority("Clara", (E, D, P), PERSONNEL)
+    workload = ApprovedSummary(Product.WORKLOAD, "Alice", 75)
+    facts = replace(facts, memberships=frozenset({Assignment("Beacon", DAY, DAY)}),
+                    managed=facts.managed | {"Beacon"}, products=frozenset({(Product.WORKLOAD, "Alice")}),
+                    summaries=frozenset({workload}))
+    if other_department:
+        facts = replace(facts, led=facts.led | {"Other"}, owned=facts.owned | {("Other", "Beacon")})
+    rows = data()
+    classify = Mock(return_value=InformationClass.INTERNAL)
+    api, _, _ = reader((context, facts), rows, classify=classify)
+    baseline = api.get_employee_projects("Alice")
+    assert baseline.summaries == (workload,)
+    assert [a.project.project_id for a in baseline.value.assignments] == ["Atlas"]
+    rows[g._EMPLOYEE_PROJECTS].insert(0, dict(_assignment("Alice"), role="Private role",
+                                             endpoint=node("Project", "Beacon", status="active")))
+    assert api.get_employee_projects("Alice") == baseline
+    monkeypatch.setattr(g, "_RESULT_LIMIT", 1)
+    assert api.get_employee_projects("Alice") == baseline
+    assert "Private role" not in [call.args[0] for call in classify.call_args_list]
+    decision = decide((context, facts), Op.PROJECTS, "Alice")
+    assert decision.visible("Project", "Beacon")
+    assert not decision.includes("assignments", "Beacon")
+    assert not decision.detailed_assignment("Alice", "Beacon")
+    assert all(not decision.relationship_field("assignments", "Beacon", field)
+               for field in ("role", "allocation_percentage", "start_date", "end_date"))
+    assert decision.detailed_assignment("Alice", "Atlas")
+    # Membership still permits the independent narrow roster in the opposite direction.
+    roster = decide((context, facts), Op.STAFFING, "Beacon")
+    assert roster.relationship_field("assignments", "Alice", "role")
+    assert not roster.detailed_assignment("Alice", "Beacon")
+    delivery = decide((context, replace(facts, purpose=DELIVERY)), Op.PROJECTS, "Alice")
+    assert delivery.detailed_assignment("Alice", "Beacon")
+
+
 def test_role_classification_in_both_directions_preserves_highest_level():
     rows = data()
     rows[g._EMPLOYEE_PROJECTS][0]["role"] = "Special assignment"

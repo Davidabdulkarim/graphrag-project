@@ -309,6 +309,43 @@ def test_approved_summary_only():
     assert "workload" in answer and "75" in answer and PROJECT not in answer
 
 
+@pytest.mark.parametrize("callback", ["reply", "classify", "approval", "identity", "clock"])
+def test_callback_cannot_supply_public_conversation_error(callback):
+    failure = Mock(side_effect=ConversationError("private integration details"))
+    chat, identity, _, _, _ = environment(classify=failure if callback == "classify" else lambda _: C.INTERNAL,
+                                         approval=failure if callback == "approval" else lambda *_: APPROVAL)
+    if callback == "identity":
+        identity.current_principal.side_effect = [identity.current_principal.return_value, failure.side_effect]
+    if callback == "clock":
+        chat._clock = failure
+    with pytest.raises(ConversationError) as error:
+        chat.ask("?" if callback == "reply" else f"Context of {PROJECT}?", failure,
+                 script=script(Op.CONTEXT, PROJECT, DEST))
+    assert str(error.value) == "Conversation operation unavailable."
+    assert error.value.__context__ is None and error.value.__cause__ is None
+    assert chat.remaining_requests == 20
+
+
+def test_constructor_clock_cannot_supply_public_conversation_error():
+    with pytest.raises(ConversationError) as error:
+        environment(clock=Mock(side_effect=ConversationError("private time source")))
+    assert str(error.value) == "Conversation operation unavailable."
+    assert error.value.__context__ is None
+
+
+def test_public_control_messages_survive_error_sanitization():
+    chat, *_ = environment(max_requests=2)
+    plan = script(Op.SKILLS, EMP)
+    with pytest.raises(ConversationError, match=r"^Invalid question\.$"):
+        chat.ask("", unexpected, script=plan)
+    chat.ask(f"Skills of {EMP}?", unexpected, script=plan)
+    with pytest.raises(ConversationError, match=r"^Insufficient request budget\.$"):
+        chat.ask(f"Skills of {EMP}?", unexpected, script=plan)
+    chat.close()
+    with pytest.raises(ConversationError, match=r"^Conversation is closed\.$"):
+        chat.reset()
+
+
 def test_overlapping_calls_and_cancellation():
     chat, *_ = environment()
     plan = script(Op.SKILLS, EMP)
@@ -478,6 +515,52 @@ def test_inconsistent_scoped_evidence_is_withheld():
     invalid = replace(item, evidence=replace(item.evidence, relationship_type="MANAGES"))
     with pytest.raises(EvidenceProjectionError):
         prepare_evidence(replace(response, value=replace(response.value, assignments=(invalid,))))
+
+
+@pytest.mark.parametrize("stage", ["lookup", "approval", "delivery"])
+def test_shortened_principal_deadline_survives_later_refresh(stage):
+    now = NOW
+    expiry = NOW + timedelta(minutes=1)
+    calls = 0
+
+    def approve(*args):
+        nonlocal calls, now
+        calls += 1
+        if calls == 1:
+            identity.current_principal.return_value = principal
+        elif stage == "approval":
+            now = expiry
+        return APPROVAL
+
+    def classify(text):
+        nonlocal now
+        if text == question and calls == 0:
+            identity.current_principal.return_value = replace(principal, valid_until=expiry)
+        if stage == "delivery" and "submit_answer" in text:
+            now = expiry
+        return C.INTERNAL
+
+    question = f"Context of {PROJECT}?"
+    chat, identity, source, tx, _ = environment(clock=lambda: now, approval=approve, classify=classify)
+    principal = identity.current_principal.return_value
+
+    def snapshot(context, request):
+        nonlocal now
+        if stage == "lookup" and calls == 1 and request.operation == Op.CONTEXT:
+            now = expiry
+        return source.snapshot.return_value
+
+    source.snapshot.side_effect = snapshot
+    plan = script(Op.CONTEXT, PROJECT, DEST)
+    with pytest.raises(ConversationError):
+        chat.ask(question, unexpected, script=plan)
+    assert now == expiry and chat._state.focus is None
+    assert calls == (1 if stage == "lookup" else 2)
+    assert chat.remaining_requests == (18 if stage == "delivery" else 19)
+    if stage == "lookup":
+        assert g._PROJECT_CONTEXT_ANCHOR not in [call.args[0] for call in tx.run.call_args_list]
+    # A new question gets its own identity window.
+    assert "Delivery" in chat.ask(question, unexpected, script=plan)
 
 
 @pytest.mark.parametrize("expiring", ["resolution", "principal"])

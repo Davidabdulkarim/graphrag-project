@@ -28,6 +28,29 @@ class ConversationError(RuntimeError):
     """Fixed public diagnostic. No raw identity, provider or authority details."""
 
 
+class _ConversationControl(Exception):
+    """Only application-authored control messages may cross the public boundary."""
+
+
+@contextmanager
+def _public_errors():
+    try:
+        yield
+    except _ConversationControl as control:
+        message = str(control)
+    except Exception:
+        # Dependencies can raise ConversationError themselves. Never relay their diagnostic.
+        message = "Conversation operation unavailable."
+    else:
+        return
+    try:
+        raise ConversationError(message) from None
+    except ConversationError as error:
+        # contextlib throws the body exception back into this generator while it is active.
+        error.__context__ = None
+        raise
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class _Focus:
     entity: rm.EntityIdentity
@@ -59,7 +82,7 @@ class _QuestionAuthority:
         self._context = context
         self._binding = binding
         self._clock = binding.clock
-        self._deadline = binding.publication.valid_until
+        self._deadline = min(context.principal.valid_until, binding.publication.valid_until)
         self._facts = {}
         self.levels = []
 
@@ -71,16 +94,20 @@ class _QuestionAuthority:
         if (type(facts) is not AuthorizationFacts or context is not self._context
                 or facts.namespace != self._binding.publication.namespace):
             raise AccessDenied()
+        # Managed reads use the original context. Carry shorter question validity into
+        # their pre-query, post-transaction and classification checks as well.
+        start, end = facts.valid_from, min(facts.valid_until, self._deadline)
         old = self._facts.get(request)
         if old is not None:
             # Refreshes may shorten validity but cannot extend the original decision.
             if any(getattr(old, f.name) != getattr(facts, f.name)
                    for f in fields(facts) if f.name not in ("valid_from", "valid_until")):
                 raise AccessDenied()
-            start = max(old.valid_from, facts.valid_from)
-            end = min(old.valid_until, facts.valid_until)
-            if start >= end:
-                raise AccessDenied()
+            start = max(old.valid_from, start)
+            end = min(old.valid_until, end)
+        if start >= end:
+            raise AccessDenied()
+        if start != facts.valid_from or end != facts.valid_until:
             facts = replace(facts, valid_from=start, valid_until=end)
         self._facts[request] = facts
         return facts
@@ -103,6 +130,7 @@ class _QuestionAuthority:
                 or (principal.identity, principal.employee_id, principal.roles)
                 != (prior.identity, prior.employee_id, prior.roles)):
             raise AccessDenied()
+        self._deadline = min(self._deadline, principal.valid_until)
         for request in tuple(self._facts):
             self.snapshot(self._context, request)
         # A later lookup can outlast an earlier grant or the refreshed principal.
@@ -259,7 +287,7 @@ class _Turn(chatbot.Chat):
             answer = reply(prompt)
             self.authority.check()
             if answer.strip() == "/cancel":
-                raise ConversationError("Question cancelled.")
+                raise _ConversationControl("Question cancelled.")
             self._record_text(answer)
             self.authority.check()
             return answer
@@ -286,7 +314,8 @@ class EnterpriseConversation:
         self._clock = clock
         self._dependencies = (graph, authority, classify, approval)
         self._lock = Lock()
-        owner = enterprise_context(identity, clock=clock).principal.identity
+        with _public_errors():
+            owner = enterprise_context(identity, clock=clock).principal.identity
         self._state = ConversationState(uuid4(), owner, purpose, max_requests)
 
     @property
@@ -302,16 +331,13 @@ class EnterpriseConversation:
         if not self._lock.acquire(blocking=False):
             raise ConversationError("Conversation is busy.")
         try:
-            if self._identity is None:
-                raise ConversationError("Conversation is closed.")
-            context = enterprise_context(self._identity, clock=self._clock)
-            if context.principal.identity != self._state.owner:
-                raise AccessDenied()
-            yield context
-        except ConversationError:
-            raise
-        except Exception:
-            raise ConversationError("Conversation operation unavailable.") from None
+            with _public_errors():
+                if self._identity is None:
+                    raise _ConversationControl("Conversation is closed.")
+                context = enterprise_context(self._identity, clock=self._clock)
+                if context.principal.identity != self._state.owner:
+                    raise AccessDenied()
+                yield context
         finally:
             self._lock.release()
 
@@ -329,9 +355,9 @@ class EnterpriseConversation:
             if not has_purpose_role(context.principal.roles, self._state.purpose):
                 raise AccessDenied()
             if not chatbot._valid_text(text, chatbot.MAX_QUESTION_BYTES):
-                raise ConversationError("Invalid question.")
+                raise _ConversationControl("Invalid question.")
             if self.remaining_requests < chatbot.MIN_QUESTION_REQUESTS:
-                raise ConversationError("Insufficient request budget.")
+                raise _ConversationControl("Insufficient request budget.")
             graph, authority, classify, approval = self._dependencies
             turn = None
             focus = self._state.focus

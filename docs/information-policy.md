@@ -83,6 +83,8 @@ Require both visible endpoints and the relationship grant, in either traversal d
 | Department → Office `LOCATED_AT` | C1 | DIR | — | — | — | — |
 | Skill → Technology `RELATED_TO` | C1 | CAT | — | — | — | — |
 
+For detailed TEAM assignments, the same led department must cover supervision of the employee and ownership of the project. Apply this check before ranking or limiting employee projects. Ordinary membership on an external project retains the separate MEM roster view. It cannot extend TEAM to individual external assignments. SELF and PM remain independent grants within their permitted purposes.
+
 For dependencies require a permitted source project, independently visible target and approved link. Reporting authority covers the subordinate's scope. An outside manager can appear only as an approved directory summary. Stop at that boundary, except for the employee's own authorized upward chain. Reporting links never grant recursive personnel rights.
 
 ## Retrieval matrix

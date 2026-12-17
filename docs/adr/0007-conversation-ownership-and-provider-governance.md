@@ -12,6 +12,8 @@ Only a verified primary anchor from a completed answer can carry forward. A same
 
 ## Authority and evidence
 
+The earliest principal expiry observed during a question also bounds subsequent reads, even if a later refresh returns a longer interval. A new question obtains its own identity window. Conversation callbacks cannot supply public error messages. Integration failures cross the conversation boundary as a generic failure without a chained diagnostic. Application controls retain fixed messages for cancellation, invalid input, budget exhaustion, busy and closed conversations.
+
 Each question pins a [publication and resource generation](0008-database-and-publication-governance.md) before constructing the turn. Recheck that pin across clarifications, provider preflight, approval lookup and final delivery. A failed pin clears focus and forbids partial answers. Retain the primary identity with its namespace and publication UUID only. A new publication in the same namespace still requires fresh resolution. Drop incompatible focus before reuse. Internal provenance binds the exact authorized request and publication UUID to the earliest applicable evidence deadline. Keep these fields out of model history and rendered answers.
 
 The local CLI keeps its original reader and live opt-ins. Enterprise questions share target parsing, work limits, tool validation, evidence budgets and rendering, but all resolution, suggestions and eleven graph operations use the scoped reader exclusively.
