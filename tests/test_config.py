@@ -79,6 +79,7 @@ def test_non_mapping_yaml_is_rejected(tmp_path):
 def test_empty_yaml_uses_defaults(tmp_path, document):
     config_file = tmp_path / "config.yml"
     config_file.write_text(document, encoding="utf-8")
+    (tmp_path / ".env").write_text("NEO4J_PASSWORD=fixture-password\n", encoding="utf-8")
     settings = load_settings(config_file, tmp_path / ".env")
     assert settings.neo4j_database == "neo4j"
     assert settings.openai_model == configuration.DEFAULT_OPENAI_MODEL
@@ -201,6 +202,7 @@ def test_yaml_explicit_setting_overrides_merged_default(tmp_path):
         'neo4j_database: explicit\n',
         encoding="utf-8",
     )
+    (tmp_path / ".env").write_text("NEO4J_PASSWORD=fixture-password\n", encoding="utf-8")
     settings = load_settings(config_file, tmp_path / ".env")
     assert settings.neo4j_database == "explicit"
     assert settings.neo4j_username == "merged-user"
@@ -232,6 +234,7 @@ def test_llm_precedence_keeps_database_yaml_precedence(llm_config, monkeypatch):
     monkeypatch.setenv("LLM_MODEL", "gemini-3.6-flash")
     monkeypatch.setenv("GEMINI_API_KEY", "environment-key")
     monkeypatch.setenv("NEO4J_USERNAME", "ignored-user")
+    monkeypatch.setenv("NEO4J_PASSWORD", "fixture-password")
     selected = load_llm_settings(**options)
     assert selected.model == "gemini-3.6-flash"
     assert selected.api_key.get_secret_value() == "environment-key"

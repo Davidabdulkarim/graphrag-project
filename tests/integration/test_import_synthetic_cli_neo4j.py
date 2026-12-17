@@ -21,7 +21,7 @@ from neo4j.time import Date
 import pytest
 import yaml
 
-from graphrag.cli import _database_logging
+from graphrag.database import _database_logging
 from graphrag.synthetic_data.config import load_synthetic_data_config
 from graphrag.synthetic_data.generator import generate_initial_dataset
 from graphrag.synthetic_data.graph_mapping import ENTITY_ID_FIELDS
@@ -48,7 +48,7 @@ try:
     if (Path(spec.origin).resolve() != package / "__init__.py"
             or [Path(path).resolve() for path in spec.submodule_search_locations] != [package]):
         raise RuntimeError
-    for name in ("config", "cli"):
+    for name in ("config", "cli", "database"):
         spec = importlib.util.find_spec(f"graphrag.{name}")
         if Path(spec.origin).resolve() != package / f"{name}.py":
             raise RuntimeError

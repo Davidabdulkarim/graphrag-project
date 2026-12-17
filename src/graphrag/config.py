@@ -2,12 +2,14 @@
 
 from dataclasses import dataclass
 from enum import Enum
+import os
 from pathlib import Path
 import re
 from typing import Any, Literal, TextIO
+from urllib.parse import urlsplit
 
 import yaml
-from pydantic import BaseModel, ConfigDict, SecretStr
+from pydantic import BaseModel, ConfigDict, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from yaml.nodes import MappingNode, ScalarNode
 
@@ -57,17 +59,71 @@ class ApplicationConfig(BaseModel):
     gemini_free_models: tuple[str, ...] = (DEFAULT_GEMINI_MODEL, "gemini-3.6-flash")
 
 
-class Settings(BaseSettings):
-    """Runtime settings; credentials are only read from environment/.env."""
+class LocalDatabaseSettings(BaseSettings):
+    """Local synthetic development only."""
 
-    model_config = SettingsConfigDict(env_file=None, env_prefix="", extra="ignore")
+    model_config = SettingsConfigDict(env_file=None, env_prefix="", extra="ignore", hide_input_in_errors=True)
 
     neo4j_uri: str
     neo4j_username: str
-    neo4j_password: SecretStr = SecretStr("change-this-local-password")
+    neo4j_password: SecretStr
     neo4j_database: str
+
+    @field_validator("neo4j_password")
+    @classmethod
+    def require_password(cls, value: SecretStr) -> SecretStr:
+        if not value.get_secret_value().strip():
+            raise ValueError("An explicit database password is required.")
+        return value
+
+
+class Settings(LocalDatabaseSettings):
+    """Compatibility settings for existing local Python callers."""
+
     openai_api_key: SecretStr | None = None
     openai_model: str
+
+
+class DatabasePurpose(Enum):
+    SCHEMA = "SCHEMA"
+    INGESTION = "INGESTION"
+    RETRIEVAL = "RETRIEVAL"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class GovernedDatabaseSettings:
+    purpose: DatabasePurpose
+    neo4j_uri: str
+    neo4j_username: str
+    neo4j_password: SecretStr
+    neo4j_database: str
+
+
+def _secure_endpoint(uri: str) -> bool:
+    if not re.fullmatch(r"(?:neo4j|bolt)\+s://(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]+)?/?", uri):
+        return False
+    try:
+        endpoint = urlsplit(uri)
+        return bool(endpoint.hostname) and endpoint.port != 0
+    except ValueError:
+        return False
+
+
+def load_governed_database(purpose: DatabasePurpose) -> GovernedDatabaseSettings:
+    """Read exactly one process credential set. Never consult local defaults or dotenv."""
+    if type(purpose) is not DatabasePurpose:
+        raise ValueError("Invalid database purpose.")
+    prefix = f"GRAPHRAG_NEO4J_{purpose.value}_"
+    uri, username, password, database = (
+        os.environ.get(prefix + field, "") for field in ("URI", "USERNAME", "PASSWORD", "DATABASE")
+    )
+    if (
+        not _secure_endpoint(uri)
+        or not password.strip()
+        or any(not v or v != v.strip() or not v.isprintable() for v in (username, database))
+    ):
+        raise ValueError("Invalid or missing governed database configuration.")
+    return GovernedDatabaseSettings(purpose, uri, username, SecretStr(password), database)
 
 
 class _LLMEnvironment(BaseSettings):
@@ -169,6 +225,19 @@ def _load_application_config(config_path: str | Path | None) -> ApplicationConfi
         raise ValueError(f"Sensitive settings must be stored in .env, not config.yml: {names}")
 
     return ApplicationConfig.model_validate(config_data)
+
+
+def load_local_database(
+    config_path: str | Path | None = None,
+    env_file: str | Path | None = None,
+) -> LocalDatabaseSettings:
+    """Resolve local CLI database settings without adding provider keys to the result."""
+    config = _load_application_config(config_path)
+    return LocalDatabaseSettings(
+        neo4j_uri=config.neo4j_uri, neo4j_username=config.neo4j_username,
+        neo4j_database=config.neo4j_database, _env_file=env_file or PROJECT_ROOT / ".env",
+        _env_file_encoding="utf-8",
+    )
 
 
 def load_settings(

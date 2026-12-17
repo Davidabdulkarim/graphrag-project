@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from graphrag import chatbot, cli
+from graphrag import chatbot, cli, database
 from graphrag.identity import (
     AuthenticatedPrincipal, BusinessRole as Role, ExecutionMode, IdentityError,
     IdentityIssue, PrincipalId, RequestContext, enterprise_context, local_context,
@@ -118,7 +118,7 @@ def test_provider_errors():
 
 
 def test_no_enterprise_resources(monkeypatch, capsys):
-    for obj, attr in [(cli, "open_provider"), (cli, "get_settings"), (cli.GraphDatabase, "driver")]:
+    for obj, attr in [(cli, "open_provider"), (cli, "load_local_database"), (database.GraphDatabase, "driver")]:
         monkeypatch.setattr(obj, attr, lambda *a, **kw: pytest.fail("unexpected resource"))
     assert cli._chat(mode=ExecutionMode.ENTERPRISE, live=True, allow_paid=True,
                      confirm_gemini_free_tier=False, max_requests=2) == 1

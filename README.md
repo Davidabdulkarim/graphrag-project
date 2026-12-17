@@ -55,7 +55,7 @@ Activate it on macOS or Linux with Bash or Zsh.
 source .venv/bin/activate
 ```
 
-If `.env` is missing, create it from [`.env.example`](.env.example) and set a local `NEO4J_PASSWORD` in the new file. The default connection settings are in [`config.yml`](config.yml). This PowerShell example preserves any existing `.env`.
+Local database commands and Compose require an explicit `NEO4J_PASSWORD`. If `.env` is missing, create it from [`.env.example`](.env.example). This PowerShell example preserves any existing `.env`.
 
 ```powershell
 if (-not (Test-Path -LiteralPath .env)) {
@@ -64,6 +64,8 @@ if (-not (Test-Path -LiteralPath .env)) {
     [System.IO.File]::Copy($template, $destination, $false)
 }
 ```
+
+Before starting Compose, fill in a unique local password. Existing volumes keep their credentials. If you previously used the development fallback, rotate that database password and update the local secret. The CLI uses [config.yml](config.yml) for the endpoint, username and database. Both ports bind to IPv4 loopback. Keep the synthetic CLI separate from [governed service accounts](docs/neo4j-ingestion.md#database-access-separation).
 
 ```text
 python -m pip install -e .
@@ -132,3 +134,4 @@ With a local Docker daemon and Docker Compose v2, run `python scripts/run_neo4j_
 - [Neo4j ingestion guide](docs/neo4j-ingestion.md) covers architecture, configuration, CLI and Python usage, failure recovery, security boundaries, and testing.
 - [Neo4j retrieval guide](docs/neo4j-retrieval.md) covers the Python operations, graph evidence, execution limits, and local verification.
 - Architecture decisions cover [graph identity](docs/adr/0001-graph-identity.md), [batch transactions and replay](docs/adr/0002-batched-transactions-and-replay.md), and [property replacement](docs/adr/0003-property-snapshot-semantics.md).
+- [ADR 0008](docs/adr/0008-database-and-publication-governance.md) defines database responsibilities and the offline graph publication contract. Existing import and retrieval paths do not yet enforce publication eligibility.
