@@ -153,8 +153,9 @@ class _YAMLConfigError(ValueError):
 class _SettingsLoader(yaml.SafeLoader):
     """Reject duplicate explicit keys while keeping YAML merge precedence."""
 
-    def __init__(self, stream):
+    def __init__(self, stream, label):
         super().__init__(stream)
+        self._label = label
         self._flattened_mappings: set[MappingNode] = set()
 
     def flatten_mapping(self, node: MappingNode) -> None:
@@ -171,17 +172,19 @@ class _SettingsLoader(yaml.SafeLoader):
             else:
                 key = self.construct_object(key_node)
             if key in keys:
-                raise _YAMLConfigError("config.yml contains a duplicate YAML setting.")
+                raise _YAMLConfigError(f"{self._label} contains a duplicate YAML setting.")
             keys.add(key)
         super().flatten_mapping(node)
         self._flattened_mappings.add(node)
 
 
-def _read_yaml_document(stream: TextIO) -> Any:
+def _read_yaml_document(stream: TextIO, *, synthetic: bool = False) -> Any:
+    """Use a fixed diagnostic label even for caller-supplied paths."""
+    label = "synthetic_data.yml" if synthetic else "config.yml"
     loader = None
     try:
         try:
-            loader = _SettingsLoader(stream)
+            loader = _SettingsLoader(stream, label)
             root = loader.get_single_node()
         except (yaml.YAMLError, ValueError, OverflowError, RecursionError):
             # Scanning can raise native decoding and numeric conversion errors.
@@ -189,9 +192,11 @@ def _read_yaml_document(stream: TextIO) -> Any:
         else:
             # PyYAML represents an empty document with explicit markers as a zero-width scalar.
             if root is None or root.start_mark.index == root.end_mark.index:
+                if synthetic:
+                    raise _YAMLConfigError("synthetic_data.yml must contain a YAML mapping")
                 return {}
             if not isinstance(root, MappingNode):
-                raise _YAMLConfigError("config.yml must contain a YAML mapping of settings.")
+                raise _YAMLConfigError(f"{label} must contain a YAML mapping of settings.")
             try:
                 return loader.construct_document(root)
             except _YAMLConfigError:
@@ -207,7 +212,7 @@ def _read_yaml_document(stream: TextIO) -> Any:
             loader.dispose()
 
     # Raise outside the handlers so YAML source details are absent from the exception chain.
-    raise ValueError("config.yml contains invalid YAML.") from None
+    raise ValueError(f"{label} contains invalid YAML.") from None
 
 
 def _load_application_config(config_path: str | Path | None) -> ApplicationConfig:
