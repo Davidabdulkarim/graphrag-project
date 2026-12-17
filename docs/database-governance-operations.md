@@ -4,6 +4,8 @@ Use this guide with the [governed candidate API](neo4j-ingestion.md#governed-can
 
 ## Establish the baseline
 
+Provision the shared [audit recorder and configuration reference](audit-and-configuration.md) before constructing the controller. Check audit health before publication changes.
+
 1. Obtain the approved source snapshot, complete expected counts, namespace, lineage, seed, schema version, business reference date, observation time and exclusive deadline. Retain the exact source for replay. A digest supports comparison but cannot recover the input.
 2. Confirm exclusive control of a fresh target generation, installed identity constraints, complete visibility for verification and separate writer and reader access. See the [database responsibilities](neo4j-ingestion.md#database-access-separation). If these conditions cannot be established, stop before import.
 3. Save `prior = controller.selection()` and retain its revision with the intended change. Record the candidate ID when available. Keep operational identifiers and failure diagnostics in trusted operator records. Exclude credentials, raw driver errors and business payloads from shared reports.

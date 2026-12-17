@@ -1,6 +1,7 @@
 """Audit at the logical read, disclosure and question boundaries."""
 
 from dataclasses import asdict, replace
+from datetime import timedelta
 from unittest.mock import Mock
 
 import pytest
@@ -47,6 +48,43 @@ def test_denied_approval_records_no_successful_step_or_charge():
     assert all(event.outcome == Outcome.DENIED for event in (disclosure, step, question))
 
 
+def test_approval_expires_while_recording_preflight(monkeypatch):
+    journal, audit = recorder()
+    now = NOW
+    approval = replace(APPROVAL, valid_until=NOW + timedelta(seconds=1))
+    commit = journal._commit
+
+    def delayed(event):
+        nonlocal now
+        commit(event)
+        if event.kind == Kind.DISCLOSURE:
+            now = approval.valid_until
+
+    monkeypatch.setattr(journal, "_commit", delayed)
+    chat, *_ = environment(audit=audit, approval=lambda *_: approval, clock=lambda: now)
+    with pytest.raises(ConversationError):
+        chat.ask(f"Context of {PROJECT}?", unexpected, script=script(Op.CONTEXT, PROJECT, DEST))
+    assert chat.remaining_requests == 20
+    assert journal.snapshot()[-2].outcome == Outcome.DENIED
+
+
+def test_withdrawal_during_question_completion_prevents_release(monkeypatch):
+    journal, audit = recorder()
+    chat, *_ = environment(audit=audit)
+    commit = journal._commit
+
+    def withdraw(event):
+        commit(event)
+        if event.kind == Kind.QUESTION:
+            chat._dependencies[0].source.active = None
+
+    monkeypatch.setattr(journal, "_commit", withdraw)
+    with pytest.raises(ConversationError):
+        chat.ask(f"Skills of {EMP}?", unexpected, script=script(Op.SKILLS, EMP))
+    assert chat._state.focus is None and chat.remaining_requests == 18
+    assert journal.snapshot()[-1].kind == Kind.RELEASE_BLOCKED
+
+
 def test_capacity_before_disclosure_blocks_submission_but_allows_cleanup():
     journal, audit = recorder(6)
     approval = Mock(return_value=APPROVAL)
@@ -59,6 +97,7 @@ def test_capacity_before_disclosure_blocks_submission_but_allows_cleanup():
     chat.reset()
     chat.close()
     assert journal.lost == 3 and chat._state.owner is None
+    assert chat._audit is None
 
 
 def test_owner_denial_and_cancellation():
@@ -110,3 +149,28 @@ def test_scope_denial_precedes_data_read():
             reader.get_employee_skills("Bob")
         tx.run.assert_not_called()
     assert journal.snapshot()[1].reason == Reason.SCOPE
+
+
+def test_standalone_read_expires_during_audit_completion(monkeypatch):
+    now = NOW
+    deadline = NOW + timedelta(seconds=1)
+    journal, audit = recorder()
+    session, _ = graph_session()
+    graph = replace(TestSource(session, NOW).graph, audit=audit)
+    context, facts = setup_authority()
+    authority = Mock()
+    authority.snapshot.return_value = replace(facts, valid_until=deadline)
+    commit = journal._commit
+
+    def delay(event):
+        nonlocal now
+        commit(event)
+        if event.kind == Kind.RETRIEVAL:
+            now = deadline
+
+    monkeypatch.setattr(journal, "_commit", delay)
+    with graph.bind(clock=lambda: now).session() as bound:
+        reader = AuthorizedGraphRetriever(bound, context=context, source=authority, purpose=COLLAB)
+        with pytest.raises(AccessDenied):
+            reader.get_employee_skills("Alice")
+    assert journal.snapshot()[-2].kind == Kind.RELEASE_BLOCKED

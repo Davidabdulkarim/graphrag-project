@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
+from queue import Empty, SimpleQueue
 from threading import Lock
 from typing import TYPE_CHECKING, Iterator
 from uuid import UUID, uuid4
@@ -23,6 +24,7 @@ class AuditEventType(StrEnum):
     OPEN = "open"
     IDENTITY = "identity"
     QUESTION = "question"
+    RELEASE_BLOCKED = "release_blocked"
     RESET = "reset"
     CLOSE = "close"
     BIND = "bind"
@@ -113,7 +115,11 @@ class AuditEvent:
             if value is not None and type(value) is not expected:
                 raise ValueError("Invalid audit category.")
         kind = AuditEventType
-        if ((self.previous_id is not None and self.kind is not kind.REBUILD)
+        lifecycle = self.kind in (kind.BUILD, kind.REPLAY, kind.REBUILD, kind.VERIFY,
+                                  kind.ACTIVATE, kind.WITHDRAW, kind.RECONCILE)
+        if ((lifecycle and any(v is not None for v in (self.request_id, self.conversation_id, self.purpose)))
+                or (self.publication_id is not None and self.kind in (kind.OPEN, kind.IDENTITY, kind.RESET, kind.CLOSE))
+                or (self.previous_id is not None and self.kind is not kind.REBUILD)
                 or (self.operation is not None and self.kind is not kind.RETRIEVAL)
                 or (self.classification is not None and self.kind not in (kind.RETRIEVAL, kind.DISCLOSURE))
                 or ((self.expected_revision is not None or self.revision is not None)
@@ -129,12 +135,17 @@ class InMemoryAuditJournal:
             raise ValueError("Invalid audit capacity.")
         self._capacity = capacity
         self._lock = Lock()
-        self._reserved = self._lost = 0
+        self._claimed = self._lost = 0
+        self._completed: SimpleQueue[AuditEvent] = SimpleQueue()
         self._events: list[AuditEvent] = []
 
     def snapshot(self) -> tuple[AuditEvent, ...]:
         with self._lock:
-            return tuple(self._events)
+            while True:
+                try:
+                    self._events.append(self._completed.get_nowait())
+                except Empty:
+                    return tuple(self._events)
 
     @property
     def lost(self) -> int:
@@ -143,18 +154,18 @@ class InMemoryAuditJournal:
 
     def _reserve(self, protective: bool) -> bool:
         with self._lock:
-            if len(self._events) + self._reserved >= self._capacity:
+            if self._claimed >= self._capacity:
                 self._lost += 1
                 if protective:
                     return False
                 raise AuditUnavailable()
-            self._reserved += 1
+            self._claimed += 1
             return True
 
     def _commit(self, event: AuditEvent) -> None:
-        with self._lock:
-            self._events.append(event)
-            self._reserved -= 1
+        # Every slot was permanently claimed before the operation. Completion cannot
+        # wait behind a large snapshot between the final freshness check and release.
+        self._completed.put(event)
 
 
 class _Reservation:
@@ -191,7 +202,7 @@ class AuditRecorder:
             raise ValueError("Invalid audit field.")
         ticket = _Reservation(AuditEvent(kind, self.reference, AuditOutcome.UNKNOWN, **fields))
         protective = kind in (AuditEventType.WITHDRAW, AuditEventType.CLOSE, AuditEventType.RESET,
-                              AuditEventType.RECONCILE)
+                              AuditEventType.RECONCILE, AuditEventType.RELEASE_BLOCKED)
         reserved = self._journal._reserve(protective)
         try:
             yield ticket

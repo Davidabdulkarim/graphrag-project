@@ -30,6 +30,7 @@ def test_invalid_configuration(value):
     {"operation": "private"}, {"purpose": "private"}, {"event_id": UUID(int=0)},
     {"started_at": datetime(2026, 1, 1)}, {"request_id": "private"}, {"reason": "private"},
     {"revision": True}, {"previous_id": uuid4()}, {"outcome": "success"}, {"kind": "open"},
+    {"publication_id": uuid4()}, {"kind": Kind.WITHDRAW, "conversation_id": uuid4()},
 ])
 def test_closed_schema(fields):
     event = AuditEvent(Kind.OPEN, ConfigurationReference(1, 1), Outcome.SUCCESS)

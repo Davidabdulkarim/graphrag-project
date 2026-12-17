@@ -131,6 +131,7 @@ With a local Docker daemon and Docker Compose v2, run `python scripts/run_neo4j_
 
 ## Documentation
 
+- [Audit and configuration operations](docs/audit-and-configuration.md) explains required recorder injection, revision ownership and journal saturation. See the [WP6.6 offline acceptance matrix](docs/audit-acceptance.md) for verification.
 - [Neo4j ingestion guide](docs/neo4j-ingestion.md) covers architecture, configuration, CLI and Python usage, failure recovery, security boundaries, and testing.
 - [Neo4j retrieval guide](docs/neo4j-retrieval.md) covers the Python operations, graph evidence, execution limits, and local verification.
 - Architecture decisions cover [graph identity](docs/adr/0001-graph-identity.md), [batch transactions and replay](docs/adr/0002-batched-transactions-and-replay.md), and [property replacement](docs/adr/0003-property-snapshot-semantics.md).

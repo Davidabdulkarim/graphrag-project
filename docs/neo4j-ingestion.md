@@ -77,6 +77,9 @@ Invalid service configuration raises a fixed `ValueError` before driver creation
 
 ## Governed candidates
 
+Pass the [versioned audit recorder](audit-and-configuration.md#establish-a-governed-integration) as
+`audit=` when constructing the controller. A build requires capacity for both the attempt and its verification.
+
 Follow the [operating procedures](database-governance-operations.md) for recovery decisions. See the [acceptance matrix](database-governance-acceptance.md) for offline evidence and deployment prerequisites.
 
 Use the [offline controller](../src/graphrag/governed_ingestion.py) with a dedicated trusted target mapping. The [stateful test resource](../tests/test_governed_ingestion.py) demonstrates the adapter contract. There is no live target provider in this package. The local CLI and standalone writers cannot establish publication eligibility.

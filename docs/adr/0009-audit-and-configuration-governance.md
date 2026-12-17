@@ -12,4 +12,6 @@ Reserve one slot before sensitive work, including any nested mandatory operation
 
 ## Consequences
 
+The [operating guide](../audit-and-configuration.md) describes admission, incident response and [acceptance evidence](../audit-acceptance.md). Read-only activation reconciliation and recording a blocked release also remain possible at capacity. Completion uses a nonblocking queue bounded by the permanently claimed slots. Snapshot readers cannot hold up an already reserved completion.
+
 The bounded journal has no eviction, automatic export or persistent storage. Its owner must provision capacity and handle saturation. Ordinary logging cannot enforce reservations. Disk or remote storage would require retention, tamper protection, delivery and crash recovery decisions. These remain deployment work. Python object access is a trusted integration boundary, not a privilege sandbox.

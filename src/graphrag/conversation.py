@@ -1,7 +1,7 @@
 """Owner-bound enterprise questions with a concrete offline-only model boundary."""
 
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, fields, replace
 from datetime import datetime
@@ -257,7 +257,7 @@ class _Turn(chatbot.Chat):
     def check_disclosure(self, levels):
         with self._record(Kind.DISCLOSURE) as event:
             try:
-                decision = self._disclosure_decision(levels)
+                decision, approval = self._disclosure_decision(levels)
             except AccessDenied:
                 event.finish(Outcome.DENIED, Reason.AUTHORITY)
                 raise
@@ -265,17 +265,21 @@ class _Turn(chatbot.Chat):
                 event.finish(Outcome.DENIED, Reason(decision.value))
                 raise AccessDenied()
             event.finish(Outcome.SUCCESS, classification=max(levels))
+        # A recorded preflight is not a request. Journal contention can outlast approval.
+        now = self.authority.check()
+        if approval is not None and not approval.valid_from <= now < approval.valid_until:
+            raise AccessDenied()
 
     def _disclosure_decision(self, levels):
         self.authority.check()
         if not levels or any(type(c) is not InformationClass for c in levels):
-            return DisclosureDecision.UNCLASSIFIED
+            return DisclosureDecision.UNCLASSIFIED, None
         if self.destination is not None:
             request = DisclosureRequest(self.destination, self.purpose, levels)
             approval = self.approval(self.destination, self.purpose) if self.approval else None
             now = self.authority.check()
-            return evaluate_disclosure(self.context, request, approval, now=now)
-        return DisclosureDecision.ALLOW
+            return evaluate_disclosure(self.context, request, approval, now=now), approval
+        return DisclosureDecision.ALLOW, None
 
     def _provider_step(self, question, exchange, declarations, staged):
         with self._record(Kind.PROVIDER_STEP) as event:
@@ -379,7 +383,7 @@ class EnterpriseConversation:
         if not self._lock.acquire(blocking=False):
             raise ConversationError("Conversation is busy.")
         try:
-            with _public_errors():
+            with _public_errors(), ExitStack() as release:
                 if self._identity is None:
                     raise _ConversationControl("Conversation is closed.")
                 with self._audit.record(kind, conversation_id=self.conversation_id, purpose=self._state.purpose) as event:
@@ -398,7 +402,7 @@ class EnterpriseConversation:
                         raise
                     event.finish(Outcome.UNKNOWN, request_id=context.request_id)
                     try:
-                        yield context, event
+                        yield context, event, release
                     except _Cancelled:
                         event.finish(Outcome.CANCELLED)
                         raise
@@ -417,10 +421,21 @@ class EnterpriseConversation:
     def close(self):
         with self._owned(Kind.CLOSE):
             self._state = replace(self._state, owner=None, focus=None)
-            self._identity = self._dependencies = self._clock = None
+            self._identity = self._dependencies = self._clock = self._audit = None
+
+    def _confirm_delivery(self, turn):
+        # Completion of a question is observable before control returns to the caller.
+        # Revalidate after the journal write while still holding conversation ownership.
+        try:
+            turn.authority.check()
+        except Exception:
+            self._state = replace(self._state, focus=None)
+            with turn._record(Kind.RELEASE_BLOCKED) as event:
+                event.finish(Outcome.DENIED, Reason.AUTHORITY)
+            raise
 
     def ask(self, text: str, reply: Callable[[str], str], *, script: OfflineScript) -> str:
-        with self._owned(Kind.QUESTION) as (context, event):
+        with self._owned(Kind.QUESTION) as (context, event, release):
             if not has_purpose_role(context.principal.roles, self._state.purpose):
                 raise AccessDenied()
             if not chatbot._valid_text(text, chatbot.MAX_QUESTION_BYTES):
@@ -442,6 +457,7 @@ class EnterpriseConversation:
                 output = turn.run(text, reply)
                 focus = _Focus(turn.focus[0], publication.publication_id, publication.namespace) if turn.focus else None
                 event.finish(Outcome.PARTIAL if output.startswith(chatbot._PARTIAL_PREFIX) else Outcome.SUCCESS)
+                release.callback(self._confirm_delivery, turn)
                 return output
             except (AccessDenied, AuditUnavailable):
                 focus = None

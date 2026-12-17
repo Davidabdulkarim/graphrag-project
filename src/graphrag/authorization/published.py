@@ -103,6 +103,7 @@ class PublicationBinding:
                     event.finish(Outcome.DENIED, Reason.SCOPE)
                 raise
             event.finish(Outcome.SUCCESS)
+        self.check()
 
     @contextmanager
     def _open(self) -> Iterator["BoundSession"]:

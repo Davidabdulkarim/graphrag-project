@@ -209,7 +209,20 @@ class AuthorizedGraphRetriever:
                 event.finish(Outcome.FAILED, Reason.DATABASE)
                 raise
             event.finish(Outcome.SUCCESS, classification=result.provenance.classification)
-            return result
+        # The completed read is distinct from permission to return its evidence.
+        try:
+            self._bound.check()
+            if not self._context.created_at <= self._clock() < result.provenance.valid_until:
+                raise AccessDenied()
+        except Exception:
+            with binding.graph.audit.record(
+                Kind.RELEASE_BLOCKED, conversation_id=binding.conversation_id,
+                request_id=self._context.request_id, publication_id=self._publication.publication_id,
+                purpose=self._purpose,
+            ) as blocked:
+                blocked.finish(Outcome.DENIED, Reason.PUBLICATION if binding._invalid.is_set() else Reason.AUTHORITY)
+            raise AccessDenied() from None
+        return result
 
     def _execute(self, request, work, event):
         def checked(facts):

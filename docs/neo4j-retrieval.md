@@ -16,8 +16,8 @@ privileges.
 from datetime import UTC, datetime
 from graphrag.authorization import AccessPurpose, AuthorizedGraphRetriever, PublishedGraph
 
-graph = PublishedGraph(controller, namespace=trusted_namespace, schema_version="1.0")
-binding = graph.bind(clock=lambda: datetime.now(UTC))
+graph = PublishedGraph(controller, namespace=trusted_namespace, schema_version="1.0", audit=audit)
+binding = graph.bind(clock=lambda: datetime.now(UTC), request_id=context.request_id)
 with binding.session() as session:
     reader = AuthorizedGraphRetriever(
         session, context=context, source=authority_source, purpose=AccessPurpose.DELIVERY,
@@ -26,6 +26,7 @@ with binding.session() as session:
 roster = result.value.assignments
 ```
 
+Supply the [integration's audit recorder](audit-and-configuration.md#establish-a-governed-integration).
 Use one binding per question. Open all sessions through that binding and discard results if
 any check or session exit fails. A failed publication check permanently invalidates that binding.
 After [recovery](database-governance-operations.md#decide-whether-reads-can-continue), start a new
