@@ -104,24 +104,29 @@ def _governed_session(purpose: DatabasePurpose) -> Iterator[Session]:
     settings = load_governed_database(purpose)
     caller_error = None
     completed = False
+    session_closed = False
     try:
-        with _sessions(settings) as session, session() as opened:
-            if purpose is DatabasePurpose.INGESTION:
-                opened.execute_read(verify_identity_constraints)
-            elif purpose is DatabasePurpose.SCHEMA:
-                initialize_constraints(opened)
-            try:
-                yield opened
-                completed = True
-            except BaseException as exc:
-                # Preserve the caller's ingestion progress or retrieval diagnostic.
-                caller_error = exc
-                raise
+        with _sessions(settings) as session:
+            with session() as opened:
+                if purpose is DatabasePurpose.INGESTION:
+                    opened.execute_read(verify_identity_constraints)
+                elif purpose is DatabasePurpose.SCHEMA:
+                    initialize_constraints(opened)
+                try:
+                    yield opened
+                    completed = True
+                except BaseException as exc:
+                    # Preserve the caller's ingestion progress or retrieval diagnostic.
+                    caller_error = exc
+                    raise
+            session_closed = True
     except Exception as exc:
         if exc is caller_error:
             raise
     else:
-        return
+        # A suppressing driver or session can exit normally after a failed inner step.
+        if completed and session_closed:
+            return
     if caller_error is not None:
         raise caller_error
     if completed:

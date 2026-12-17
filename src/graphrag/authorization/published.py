@@ -2,8 +2,9 @@
 
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
+from threading import Event
 from typing import Protocol
 from uuid import UUID
 
@@ -43,13 +44,17 @@ class PublishedGraph:
 
 @dataclass(frozen=True, slots=True, repr=False)
 class PublicationBinding:
+    """A failed continuity check ends this question, even if the source recovers."""
+
     graph: PublishedGraph
     publication: Publication
     generation: UUID
     clock: Callable[[], datetime]
+    _invalid: Event = field(default_factory=Event, init=False, compare=False)
 
     def check(self) -> None:
-        if type(self.publication) is not Publication or type(self.generation) is not UUID or not self.generation.int:
+        if (self._invalid.is_set() or type(self.publication) is not Publication
+                or type(self.generation) is not UUID or not self.generation.int):
             raise AccessDenied()
         try:
             generation = self.graph.source.reader_generation(self.publication)
@@ -58,9 +63,11 @@ class PublicationBinding:
                     self.graph.source, namespace=self.graph.namespace, schema_version=self.graph.schema_version,
                     clock=self.clock, pinned=self.publication,
                 )
-                return
+                if not self._invalid.is_set():
+                    return
         except Exception:
             pass
+        self._invalid.set()
         raise AccessDenied()
 
     @contextmanager
@@ -95,6 +102,7 @@ class PublicationBinding:
             if bound is not None and primary is None:
                 self.check()
                 return
+        self._invalid.set()
         raise AccessDenied()
 
 

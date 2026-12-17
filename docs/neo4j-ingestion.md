@@ -77,6 +77,8 @@ Invalid service configuration raises a fixed `ValueError` before driver creation
 
 ## Governed candidates
 
+Follow the [operating procedures](database-governance-operations.md) for recovery decisions. See the [acceptance matrix](database-governance-acceptance.md) for offline evidence and deployment prerequisites.
+
 Use the [offline controller](../src/graphrag/governed_ingestion.py) with a dedicated trusted target mapping. The [stateful test resource](../tests/test_governed_ingestion.py) demonstrates the adapter contract. There is no live target provider in this package. The local CLI and standalone writers cannot establish publication eligibility.
 
 Construct one `OfflineController` per publication stream with a fixed namespace, graph schema version, synthetic seed, approved identity lineage and trusted UTC clock. Supply explicit `BuildSpec` values from that source. The lineage is a trusted assertion of stable subject mappings. The controller cannot derive it or authenticate a seed from generated models. A changed mapping requires a separate namespace and a trusted source decision.

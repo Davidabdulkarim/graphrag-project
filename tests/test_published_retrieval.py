@@ -1,7 +1,7 @@
 """Cross-boundary tests for pinned enterprise reads. No network resources."""
 
 from contextlib import contextmanager
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import replace
 from datetime import timedelta
 from unittest.mock import Mock
@@ -11,12 +11,13 @@ import pytest
 
 from graphrag import graph_retriever as g
 from graphrag.authorization import AccessDenied, AuthorizedGraphRetriever, PublishedGraph
-from graphrag.governed_ingestion import BuildError, OfflineController
-from graphrag.synthetic_data.generator import generate_initial_dataset
 from graphrag.conversation import ConversationError
 from graphrag.governance import GovernedExchange, OfflineScript
+from graphrag.governed_ingestion import ActivationOutcome, BuildError, OfflineController
 from graphrag.publication import PublicationState, ReaderResource
 from graphrag.qa_evidence import EvidenceProjectionError, prepare_evidence
+from graphrag.synthetic_data.generator import generate_initial_dataset
+from graphrag.synthetic_data.schema import Skill
 from integration.publication_fixture import TestSource
 from test_authorization import COLLAB, END, NOW, Op, graph_session, setup_authority
 from test_enterprise_conversation import APPROVAL, C, DEST, EMP, PROJECT, environment, script, unexpected
@@ -31,6 +32,25 @@ def access():
     authority.snapshot.return_value = facts
     source = TestSource(session, NOW)
     return source, tx, dict(context=context, source=authority, purpose=COLLAB)
+
+
+def test_failed_selector_check_cannot_resume_same_question_after_recovery(access):
+    source, tx, options = access
+    binding = source.graph.bind(clock=lambda: NOW)
+    retained = copy(binding)
+    current = source.current
+    source.current = Mock(side_effect=OSError("private selector"))
+    with pytest.raises(AccessDenied):
+        binding.check()
+    source.current = current
+    with pytest.raises(AccessDenied):
+        retained.check()
+    with pytest.raises(AccessDenied):
+        with binding.session():
+            pytest.fail("A failed question resumed after an outage")
+    tx.run.assert_not_called()
+    with source.graph.bind(clock=lambda: NOW).session() as session:
+        assert AuthorizedGraphRetriever(session, **options).get_employee_skills("Alice").value.skills
 
 
 def test_no_raw_or_closed_session(access):
@@ -102,6 +122,8 @@ def test_session_acquisition_rechecks_pin(access, event):
     with pytest.raises(AccessDenied):
         with binding.session():
             pytest.fail("Unsafe session escaped")
+    with pytest.raises(AccessDenied):
+        binding.check()
     tx.run.assert_not_called()
 
 
@@ -317,6 +339,36 @@ def test_new_question_reauthorizes_compatible_focus():
     assert authority.snapshot.call_args_list[0].args[1].identifier == EMP
 
 
+def test_new_publication_cannot_refresh_an_expired_mandate():
+    now = NOW
+    chat, _, authority, tx, _ = environment(clock=lambda: now)
+    source = chat._dependencies[0].source
+    plan = script(Op.SKILLS, EMP)
+    deadline = NOW + timedelta(minutes=5)
+    authority.snapshot.return_value = replace(authority.snapshot.return_value, valid_until=deadline)
+    chat.ask(f"Skills of {EMP}?", unexpected, script=plan)
+    now = deadline
+    source.active = replace(source.active, publication_id=uuid4(), target_id="next", published_at=now)
+    source.generation = uuid4()
+    tx.run.reset_mock()
+    with pytest.raises(ConversationError):
+        chat.ask("For the same employee, show skills.", unexpected, script=plan)
+    assert chat._state.focus is None and chat.remaining_requests == 18
+    assert [call.args[0] for call in tx.run.call_args_list] == ["SHOW CONSTRAINTS"]
+
+
+def stream_spec(key):
+    return replace(SPEC, target_id=key, namespace="synthetic", reference_date=NOW.date(),
+                   observed_at=NOW, valid_until=END)
+
+
+def rename_skills(dataset, version):
+    # Keep every business identity and relationship stable across source revisions.
+    for entity in dataset.entities:
+        if isinstance(entity, Skill):
+            entity.name = f"{version} {entity.skill_id}"
+
+
 @pytest.fixture
 def stream():
     opened = []
@@ -362,11 +414,10 @@ def stream():
                                    lineage=SPEC.lineage, clock=lambda: NOW)
     chat, _, authority, _, _ = environment(graph=PublishedGraph(controller, "synthetic", "1.0"))
     dataset = generate_initial_dataset(CONFIG.model_copy(update={"reference_date": NOW.date()}))
+    rename_skills(dataset, "Original")
 
-    def build(key):
-        spec = replace(SPEC, target_id=key, namespace="synthetic", reference_date=NOW.date(),
-                       observed_at=NOW, valid_until=END)
-        return controller.build_candidate(dataset, spec, expected_counts=COUNTS).publication.publication_id
+    def build(key, snapshot=dataset):
+        return controller.build_candidate(snapshot, stream_spec(key), expected_counts=COUNTS).publication.publication_id
 
     first = controller.activate(build("a"), expected_revision=0)
     skills = frozenset(row["endpoint"]["id"] for row in targets["a"].skill_rows())
@@ -377,7 +428,9 @@ def stream():
 
 def test_switch_in_flight_then_rebuild_and_withdraw(stream):
     chat, controller, targets, opened, build, first, dataset = stream
-    second = build("b")
+    changed = deepcopy(dataset)
+    rename_skills(changed, "Revised")
+    second = build("b", changed)
     plan = script(Op.SKILLS, EMP)
     question = f"Skills of {EMP}?"
     targets["a"].after_skills = lambda: controller.activate(second, expected_revision=1)
@@ -386,14 +439,17 @@ def test_switch_in_flight_then_rebuild_and_withdraw(stream):
     assert chat.remaining_requests == 19 and chat._state.focus is None
     assert set(opened) == {targets["a"].identity}
     opened.clear()
-    skill = next(targets["b"].skill_rows())["endpoint"]["name"]
-    assert skill in chat.ask(question, unexpected, script=plan)
+    answer = chat.ask(question, unexpected, script=plan)
+    assert "Revised SKL-" in answer and "Original SKL-" not in answer
     assert set(opened) == {targets["b"].identity}
     assert chat._state.focus.publication_id == second
     rollback = controller.rebuild_retired(first.publication_id, "c", dataset, expected_counts=COUNTS)
     third = controller.activate(rollback.publication.publication_id, expected_revision=2)
     opened.clear()
-    assert skill in chat.ask("For the same employee, show skills.", unexpected, script=plan)
+    answer = chat.ask("For the same employee, show skills.", unexpected, script=plan)
+    assert "Original SKL-" in answer and "Revised SKL-" not in answer
+    assert third.input_sha256 == first.input_sha256 != controller.publication(second).input_sha256
+    assert third.valid_until == first.valid_until
     assert set(opened) == {targets["c"].identity}
     assert chat._state.focus.publication_id == third.publication_id != first.publication_id
     controller.withdraw(expected_revision=3)
@@ -401,6 +457,49 @@ def test_switch_in_flight_then_rebuild_and_withdraw(stream):
     with pytest.raises(ConversationError):
         chat.ask(question, unexpected, script=plan)
     assert not opened and chat._state.focus is None
+
+
+def test_unknown_commit_replay_and_activation_reconciliation_preserve_reader_isolation(stream):
+    chat, controller, targets, opened, build, first, dataset = stream
+    spec = stream_spec("b")
+    changed = deepcopy(dataset)
+    rename_skills(changed, "Revised")
+    plan = script(Op.SKILLS, EMP)
+    question = f"Skills of {EMP}?"
+
+    def read_original():
+        opened.clear()
+        answer = chat.ask(question, unexpected, script=plan)
+        assert "Original SKL-" in answer and "Revised SKL-" not in answer
+        assert set(opened) == {targets["a"].identity}
+        assert chat._state.focus.publication_id == first.publication_id
+
+    candidate = targets["b"]
+    candidate.on_open = Mock(side_effect=read_original)
+    candidate.fail_at = len(COUNTS) + 1  # One batch per node type, then the first relationship batch.
+    with pytest.raises(BuildError) as failure:
+        build("b", changed)
+    key = failure.value.publication_id
+    assert failure.value.retryable and failure.value.ingestion.commit_outcome == "unknown"
+    candidate.on_open.assert_called_once_with()
+    assert candidate.edges and len(candidate.edges) < len(changed.relationships)
+    assert controller.publication(key).state is PublicationState.FAILED
+    read_original()
+    candidate.fail_at = None
+    replay = controller.replay_candidate(key, changed, spec, expected_counts=COUNTS)
+    assert candidate.on_open.call_count == 2
+    assert replay.publication.state is PublicationState.VERIFIED
+    assert replay.publication.valid_until == spec.valid_until
+    read_original()
+    assert controller.reconcile_activation(key, expected_revision=1) is ActivationOutcome.UNCHANGED
+    controller.activate(key, expected_revision=1)  # Simulate lost acknowledgement by discarding the result.
+    assert controller.reconcile_activation(key, expected_revision=1) is ActivationOutcome.CONFIRMED
+    assert controller.selection().revision == 2
+    opened.clear()
+    answer = chat.ask("For the same employee, show skills.", unexpected, script=plan)
+    assert "Revised SKL-" in answer and "Original SKL-" not in answer
+    assert set(opened) == {candidate.identity}
+    assert chat._state.focus.publication_id == key
 
 
 @pytest.mark.parametrize("loss", ["generation", "seal", "drain"])
@@ -424,6 +523,54 @@ def test_failed_candidate_is_isolated_but_generation_uncertainty_denies(stream, 
     with pytest.raises(ConversationError):
         chat.ask("For the same employee, show skills.", unexpected, script=plan)
     assert not opened and chat._state.focus is None
+
+
+@pytest.mark.parametrize("loss", ["generation", "seal", "drain"])
+def test_loss_of_continuity_during_read_aborts_question(stream, loss):
+    chat, controller, targets, opened, _, first, _ = stream
+    target = targets["a"]
+
+    def lose_continuity():
+        if loss == "generation":
+            target.identity = uuid4()
+        elif loss == "seal":
+            target.closed = False
+        else:
+            target.pending = True
+
+    target.after_skills = lose_continuity
+    with pytest.raises(ConversationError):
+        chat.ask(f"Skills of {EMP}?", unexpected, script=script(Op.SKILLS, EMP))
+    assert opened and chat.remaining_requests == 19 and chat._state.focus is None
+    assert controller.selection().publication == first
+
+
+@pytest.mark.parametrize("expires", ["publication", "authority", "principal", "approval"])
+def test_valid_remaining_sources_cannot_extend_expired_disclosure_input(expires):
+    now = NOW
+    deadline = NOW + timedelta(seconds=1)
+    approval = replace(APPROVAL, valid_until=deadline) if expires == "approval" else APPROVAL
+    calls = 0
+
+    def approve(*args):
+        nonlocal now, calls
+        calls += 1
+        if calls == 2:
+            now = deadline
+        return approval
+
+    chat, identity, authority, _, _ = environment(clock=lambda: now, approval=approve)
+    source = chat._dependencies[0].source
+    if expires == "publication":
+        source.active = replace(source.active, valid_until=deadline)
+    elif expires == "authority":
+        authority.snapshot.return_value = replace(authority.snapshot.return_value, valid_until=deadline)
+    elif expires == "principal":
+        principal = identity.current_principal.return_value
+        identity.current_principal.return_value = replace(principal, valid_until=deadline)
+    with pytest.raises(ConversationError):
+        chat.ask(f"Context of {PROJECT}?", unexpected, script=script(Op.CONTEXT, PROJECT, DEST))
+    assert calls == 2 and chat.remaining_requests == 19 and chat._state.focus is None
 
 
 def test_internal_binding_never_enters_disclosure_or_answer(monkeypatch):

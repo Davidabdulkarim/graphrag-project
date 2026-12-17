@@ -105,4 +105,6 @@ Additional cases cover all thirteen scoped operations, personal and project focu
 
 ## WP6.5D verification
 
+The [database governance acceptance matrix](database-governance-acceptance.md) connects these authorization checks to the ingestion, publication and recovery lifecycle.
+
 [Published retrieval tests](../tests/test_published_retrieval.py) build and reconcile synthetic candidates with the offline controller. The adapter emulates employee identity and skill queries over committed rows. Tests cover activation during a read, a fresh question after replacement, rollback to a new generation, withdrawal, failed import isolation and uncertain writer exclusion. Separate fault tests cover retries, authority namespace mismatch, disclosure, cleanup and evidence expiry. Physical database identity, account privileges and routing require deployment verification.

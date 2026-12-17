@@ -27,7 +27,9 @@ roster = result.value.assignments
 ```
 
 Use one binding per question. Open all sessions through that binding and discard results if
-any check or session exit fails. A raw session is rejected. The binding supplies the reader clock.
+any check or session exit fails. A failed publication check permanently invalidates that binding.
+After [recovery](database-governance-operations.md#decide-whether-reads-can-continue), start a new
+question with a fresh binding. A raw session is rejected. The binding supplies the reader clock.
 Configure the expected namespace independently and require every `AuthorizationFacts.namespace`
 to match. Supply `graph=graph` to `EnterpriseConversation` for question-level reauthorization,
 evidence expiry and disclosure checks. A standalone result grants no right to later disclosure.

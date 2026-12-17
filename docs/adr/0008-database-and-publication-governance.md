@@ -2,6 +2,8 @@
 
 **Status** Accepted architecture. WP6.5A implements the [offline metadata and eligibility contract](../../src/graphrag/publication.py). WP6.5B adds [purpose-specific service connections](../neo4j-ingestion.md#database-access-separation). WP6.5C implements [governed ingestion and selection](../../src/graphrag/governed_ingestion.py) in a single offline controller. WP6.5D binds [authorized retrieval](../../src/graphrag/authorization/published.py) to that controller. Deployment isolation, live target adapters and durable storage remain pending.
 
+WP6.5E adds the [offline acceptance matrix](../database-governance-acceptance.md) and [operating procedures](../database-governance-operations.md). A failed publication check invalidates the question binding even if the selector later recovers. This question-local decision leaves control state unchanged. A new question requires fresh eligibility and a trusted assertion of uninterrupted physical continuity.
+
 ## Decision
 
 Build each governed dataset in an isolated candidate database or instance. Activate it only after exact reconciliation and removal of writer access. Readers resolve an immutable target through a trusted publication controller. Keep local synthetic development separate.

@@ -169,6 +169,35 @@ def test_caller_failure_survives_cleanup(configured, cleanup_failure):
     assert primary.__context__ is None
 
 
+@pytest.mark.parametrize("suppressor", ["session", "driver"])
+@pytest.mark.parametrize("stage", ["schema", "caller"])
+def test_suppressed_failure_cannot_signal_success(configured, suppressor, stage):
+    driver, session = resources(configured)
+    resource = driver.session.return_value if suppressor == "session" else configured.return_value
+    resource.__exit__.return_value = True
+    if stage == "schema":
+        session.run.return_value.data.return_value = []
+        with pytest.raises(database.DatabaseAccessError):
+            with database.ingestion_session():
+                pytest.fail("Schema check failed")
+    else:
+        primary = RuntimeError("confirmed progress")
+        with pytest.raises(RuntimeError) as error:
+            with database.ingestion_session():
+                raise primary
+        assert error.value is primary
+
+
+def test_suppressed_session_cleanup_after_success_is_still_uncertain(configured):
+    driver, _ = resources(configured)
+    driver.session.return_value.__exit__.side_effect = RuntimeError("cleanup-secret")
+    configured.return_value.__exit__.return_value = True
+    with pytest.raises(database.DatabaseCleanupError) as error:
+        with database.retrieval_session():
+            pass
+    assert error.value.__context__ is None
+
+
 def test_local_compose_limits_exposure():
     service = yaml.safe_load((Path(__file__).parents[1] / "docker-compose.yml").read_text())["services"]["neo4j"]
     assert service["ports"] == ["127.0.0.1:7474:7474", "127.0.0.1:7687:7687"]
