@@ -61,6 +61,8 @@ def environment(*, roles=(E,), purpose=COLLAB, **options):
     identity.current_principal.return_value = context.principal
     params = dict(identity=identity, authority=source, purpose=purpose, clock=lambda: NOW,
                   graph=TestSource(session, NOW).graph, classify=lambda text: C.INTERNAL)
+    if "audit" in options:
+        params["graph"] = replace(params["graph"], audit=options.pop("audit"))
     params.update(options)
     return EnterpriseConversation(**params), identity, source, tx, rows
 

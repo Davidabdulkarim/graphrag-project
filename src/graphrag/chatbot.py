@@ -106,6 +106,7 @@ _STOP_NOTICES = {
     "evidence": "The evidence budget prevented delivering all results.",
 }
 _INSUFFICIENT = "The available evidence is insufficient to answer the question."
+_PARTIAL_PREFIX = "Partial answer\n"
 _DATABASE_OMISSION = "A database read failed, so some requested information is unavailable."
 _LIMIT = "The question's work budget is exhausted."
 _CLARIFY = "Please clarify the intended target or request."
@@ -1086,7 +1087,7 @@ def _render_delivered_answer(
         return tools.render_submission(answer), answer
     output = ("\n" if flat else "\n\n").join(rendered)
     if incomplete:
-        output = "Partial answer\n" + output
+        output = _PARTIAL_PREFIX + output
     return output, tools.ValidatedSubmission(
         tools.TerminalStatus.ANSWERED, mode, excerpt_refs=tuple(dict.fromkeys(cited)),
     )
@@ -1471,6 +1472,15 @@ class Chat:
 
     def _before_step(self, exchange, declarations, staged):
         """Local execution has no enterprise disclosure policy."""
+
+    def _provider_step(self, question, exchange, declarations, staged):
+        self._before_step(exchange, declarations, staged)
+        timeout = min(MAX_TIMEOUT_SECONDS, self._time_left(question))
+        if staged is not None:
+            question.ledger.mark_submitted(staged)
+        question.requests += 1
+        self._requests += 1
+        return exchange.step(declarations, staged.result if staged else None, timeout=timeout)
 
     def _resolve(self, question, session, label, reference, *, match_by, fresh=False, cache=None):
         if cache is None:
@@ -2080,13 +2090,7 @@ class Chat:
             if correction_pending is not None:
                 eligible = tuple(tool for tool in eligible if tool.name == revision.tool)
             declarations = (terminal,) if final_only else (*eligible, terminal)
-            self._before_step(exchange, declarations, staged)
-            timeout = min(MAX_TIMEOUT_SECONDS, self._time_left(question))
-            if staged is not None:
-                question.ledger.mark_submitted(staged)
-            question.requests += 1
-            self._requests += 1
-            step = exchange.step(declarations, staged.result if staged else None, timeout=timeout)
+            step = self._provider_step(question, exchange, declarations, staged)
             self._time_left(question)
             call = step.call
             validate_tool_arguments(call.name, call.arguments, declarations)

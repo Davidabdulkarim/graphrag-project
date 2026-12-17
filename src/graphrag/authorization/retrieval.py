@@ -5,6 +5,7 @@ from dataclasses import replace
 from typing import Literal
 
 from graphrag import graph_retriever as graph, retrieval_models as rm
+from graphrag.audit import AuditEventType as Kind, AuditOutcome as Outcome, AuditReason as Reason
 from graphrag.constraints import IdentityConstraintsError, verify_identity_constraints
 from graphrag.identity import ExecutionMode, RequestContext
 from graphrag.retrieval_validation import (
@@ -171,6 +172,8 @@ class AuthorizedGraphRetriever:
                 or type(purpose) is not AccessPurpose or type(session) is not BoundSession):
             raise AccessDenied()
         self._bound = session
+        if session._binding.request_id is not None and context.request_id != session._binding.request_id:
+            raise AccessDenied()
         self._session = session._resource.session
         self._clock = session._binding.clock
         self._publication = session._binding.publication
@@ -191,14 +194,34 @@ class AuthorizedGraphRetriever:
         self._classify = classify
 
     def _run(self, request, work):
+        binding = self._bound._binding
+        with binding.graph.audit.record(
+            Kind.RETRIEVAL, conversation_id=binding.conversation_id, request_id=self._context.request_id,
+            publication_id=self._publication.publication_id, operation=request.operation, purpose=self._purpose,
+        ) as event:
+            try:
+                result = self._execute(request, work, event)
+            except AccessDenied:
+                if event.event.outcome is Outcome.UNKNOWN:
+                    event.finish(Outcome.DENIED, Reason.PUBLICATION if binding._invalid.is_set() else Reason.SCOPE)
+                raise
+            except graph.RetrievalError:
+                event.finish(Outcome.FAILED, Reason.DATABASE)
+                raise
+            event.finish(Outcome.SUCCESS, classification=result.provenance.classification)
+            return result
+
+    def _execute(self, request, work, event):
         def checked(facts):
             self._bound.check()
             now = self._clock()
             if (type(facts) is not AuthorizationFacts or facts.namespace != self._publication.namespace
                     or not self._publication.published_at <= now < self._publication.valid_until):
+                event.finish(Outcome.DENIED, Reason.AUTHORITY)
                 raise AccessDenied()
             decision = authorize(self._context, request, facts, now=now)
             if not decision.allowed:
+                event.finish(Outcome.DENIED, Reason(decision.denial.value))
                 raise AccessDenied()
             return decision
 
@@ -207,6 +230,7 @@ class AuthorizedGraphRetriever:
             try:
                 facts = self._source.snapshot(self._context, request)
             except Exception:
+                event.finish(Outcome.DENIED, Reason.AUTHORITY)
                 raise AccessDenied() from None
             decision = checked(facts)
             result = work(tx, decision)

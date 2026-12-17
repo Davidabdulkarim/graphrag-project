@@ -10,6 +10,7 @@ from threading import Lock
 from uuid import UUID, uuid4
 
 from graphrag import chatbot, retrieval_models as rm
+from graphrag.audit import AuditEventType as Kind, AuditOutcome as Outcome, AuditReason as Reason, AuditUnavailable
 from graphrag.authorization import AccessDenied, AccessPurpose, AuthorizedGraphRetriever, PublishedGraph, authorize
 from graphrag.authorization.contracts import (
     AuthoritySource, AuthorizationFacts, AuthorizationRequest, InformationClass, Operation,
@@ -30,6 +31,10 @@ class ConversationError(RuntimeError):
 
 class _ConversationControl(Exception):
     """Only application-authored control messages may cross the public boundary."""
+
+
+class _Cancelled(_ConversationControl):
+    pass
 
 
 @contextmanager
@@ -209,6 +214,9 @@ class _Turn(chatbot.Chat):
         if type(script) is not OfflineScript:
             raise AccessDenied()
         self.context = context
+        self._audit = binding.graph.audit
+        self._conversation_id = state.conversation_id
+        self._publication_id = binding.publication.publication_id
         self._prior_focus = state.focus
         self.purpose = state.purpose
         self.authority = _QuestionAuthority(authority, context, binding, identity)
@@ -242,16 +250,42 @@ class _Turn(chatbot.Chat):
         target = chatbot._Target(LABELS[op], "id", key)
         return chatbot._Scope((chatbot._Work(target, op.value, collections=frozenset({"summaries"})),))
 
+    def _record(self, kind):
+        return self._audit.record(kind, conversation_id=self._conversation_id, request_id=self.context.request_id,
+                                  publication_id=self._publication_id, purpose=self.purpose)
+
     def check_disclosure(self, levels):
+        with self._record(Kind.DISCLOSURE) as event:
+            try:
+                decision = self._disclosure_decision(levels)
+            except AccessDenied:
+                event.finish(Outcome.DENIED, Reason.AUTHORITY)
+                raise
+            if decision is not DisclosureDecision.ALLOW:
+                event.finish(Outcome.DENIED, Reason(decision.value))
+                raise AccessDenied()
+            event.finish(Outcome.SUCCESS, classification=max(levels))
+
+    def _disclosure_decision(self, levels):
         self.authority.check()
         if not levels or any(type(c) is not InformationClass for c in levels):
-            raise AccessDenied()
+            return DisclosureDecision.UNCLASSIFIED
         if self.destination is not None:
             request = DisclosureRequest(self.destination, self.purpose, levels)
             approval = self.approval(self.destination, self.purpose) if self.approval else None
             now = self.authority.check()
-            if evaluate_disclosure(self.context, request, approval, now=now) is not DisclosureDecision.ALLOW:
-                raise AccessDenied()
+            return evaluate_disclosure(self.context, request, approval, now=now)
+        return DisclosureDecision.ALLOW
+
+    def _provider_step(self, question, exchange, declarations, staged):
+        with self._record(Kind.PROVIDER_STEP) as event:
+            try:
+                step = super()._provider_step(question, exchange, declarations, staged)
+            except AccessDenied:
+                event.finish(Outcome.DENIED, Reason.AUTHORITY)
+                raise
+            event.finish(Outcome.SUCCESS)
+            return step
 
     def _before_step(self, exchange, declarations, staged):
         if type(exchange) is not GovernedExchange:
@@ -287,7 +321,7 @@ class _Turn(chatbot.Chat):
             answer = reply(prompt)
             self.authority.check()
             if answer.strip() == "/cancel":
-                raise _ConversationControl("Question cancelled.")
+                raise _Cancelled("Question cancelled.")
             self._record_text(answer)
             self.authority.check()
             return answer
@@ -314,9 +348,23 @@ class EnterpriseConversation:
         self._clock = clock
         self._dependencies = (graph, authority, classify, approval)
         self._lock = Lock()
+        self._audit = graph.audit
+        conversation_id = uuid4()
         with _public_errors():
-            owner = enterprise_context(identity, clock=clock).principal.identity
-        self._state = ConversationState(uuid4(), owner, purpose, max_requests)
+            with self._audit.record(Kind.OPEN, conversation_id=conversation_id, purpose=purpose) as event:
+                context = self._authenticate(conversation_id, purpose)
+                event.finish(Outcome.SUCCESS, request_id=context.request_id)
+        self._state = ConversationState(conversation_id, context.principal.identity, purpose, max_requests)
+
+    def _authenticate(self, conversation_id, purpose):
+        with self._audit.record(Kind.IDENTITY, conversation_id=conversation_id, purpose=purpose) as event:
+            try:
+                context = enterprise_context(self._identity, clock=self._clock)
+            except Exception:
+                event.finish(Outcome.DENIED, Reason.IDENTITY)
+                raise
+            event.finish(Outcome.SUCCESS, request_id=context.request_id)
+            return context
 
     @property
     def conversation_id(self) -> UUID:
@@ -327,31 +375,52 @@ class EnterpriseConversation:
         return self._state.remaining
 
     @contextmanager
-    def _owned(self):
+    def _owned(self, kind):
         if not self._lock.acquire(blocking=False):
             raise ConversationError("Conversation is busy.")
         try:
             with _public_errors():
                 if self._identity is None:
                     raise _ConversationControl("Conversation is closed.")
-                context = enterprise_context(self._identity, clock=self._clock)
-                if context.principal.identity != self._state.owner:
-                    raise AccessDenied()
-                yield context
+                with self._audit.record(kind, conversation_id=self.conversation_id, purpose=self._state.purpose) as event:
+                    try:
+                        if kind is Kind.QUESTION:
+                            context = self._authenticate(self.conversation_id, self._state.purpose)
+                        else:
+                            # Reset and close must remain available when the journal is full.
+                            context = enterprise_context(self._identity, clock=self._clock)
+                        if context.principal.identity != self._state.owner:
+                            raise AccessDenied()
+                    except AuditUnavailable:
+                        raise
+                    except Exception:
+                        event.finish(Outcome.DENIED, Reason.IDENTITY)
+                        raise
+                    event.finish(Outcome.UNKNOWN, request_id=context.request_id)
+                    try:
+                        yield context, event
+                    except _Cancelled:
+                        event.finish(Outcome.CANCELLED)
+                        raise
+                    except (AccessDenied, _ConversationControl):
+                        event.finish(Outcome.DENIED, Reason.SCOPE)
+                        raise
+                    if kind is not Kind.QUESTION:
+                        event.finish(Outcome.SUCCESS)
         finally:
             self._lock.release()
 
     def reset(self):
-        with self._owned():
+        with self._owned(Kind.RESET):
             self._state = replace(self._state, focus=None)
 
     def close(self):
-        with self._owned():
+        with self._owned(Kind.CLOSE):
             self._state = replace(self._state, owner=None, focus=None)
             self._identity = self._dependencies = self._clock = None
 
     def ask(self, text: str, reply: Callable[[str], str], *, script: OfflineScript) -> str:
-        with self._owned() as context:
+        with self._owned(Kind.QUESTION) as (context, event):
             if not has_purpose_role(context.principal.roles, self._state.purpose):
                 raise AccessDenied()
             if not chatbot._valid_text(text, chatbot.MAX_QUESTION_BYTES):
@@ -362,16 +431,19 @@ class EnterpriseConversation:
             turn = None
             focus = self._state.focus
             try:
-                binding = graph.bind(clock=self._clock)
+                binding = graph.bind(clock=self._clock, request_id=context.request_id,
+                                     conversation_id=self.conversation_id)
                 publication = binding.publication
+                event.finish(Outcome.UNKNOWN, publication_id=publication.publication_id)
                 if focus and focus.namespace != publication.namespace:
                     focus = None
                 turn = _Turn(replace(self._state, focus=focus), context, binding, authority,
                              script, classify, approval, self._identity)
                 output = turn.run(text, reply)
                 focus = _Focus(turn.focus[0], publication.publication_id, publication.namespace) if turn.focus else None
+                event.finish(Outcome.PARTIAL if output.startswith(chatbot._PARTIAL_PREFIX) else Outcome.SUCCESS)
                 return output
-            except AccessDenied:
+            except (AccessDenied, AuditUnavailable):
                 focus = None
                 raise
             finally:

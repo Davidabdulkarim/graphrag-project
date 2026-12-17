@@ -6,6 +6,7 @@ from uuid import uuid4
 from weakref import finalize
 
 from graphrag.authorization import AuthorizedGraphRetriever, PublishedGraph
+from graphrag.audit import AuditRecorder, ConfigurationReference, InMemoryAuditJournal
 from graphrag.publication import Publication, PublicationState, ReaderResource
 
 
@@ -20,7 +21,8 @@ class TestSource:
             input_sha256="ab" * 32, reference_date=start.date(), observed_at=start, verified_at=start,
             published_at=start, valid_until=start + timedelta(days=1), state=PublicationState.PUBLISHED,
         )
-        self.graph = PublishedGraph(self, "synthetic", "1.0")
+        self.journal = InMemoryAuditJournal(10000)
+        self.graph = PublishedGraph(self, "synthetic", "1.0", AuditRecorder(self.journal, ConfigurationReference(1, 1)))
 
     def current(self):
         return self.active
@@ -37,7 +39,7 @@ def fixture_reader(session, *, clock, context, **options):
     """Existing tests own the underlying session. Keep its capability for the reader's lifetime."""
     graph = TestSource(session, context.created_at).graph
     with ExitStack() as stack:
-        bound = stack.enter_context(graph.bind(clock=clock).session())
+        bound = stack.enter_context(graph.bind(clock=clock, request_id=context.request_id).session())
         api = AuthorizedGraphRetriever(bound, context=context, **options)
         finalize(api, stack.pop_all().close)
         return api

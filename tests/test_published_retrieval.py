@@ -22,6 +22,7 @@ from integration.publication_fixture import TestSource
 from test_authorization import COLLAB, END, NOW, Op, graph_session, setup_authority
 from test_enterprise_conversation import APPROVAL, C, DEST, EMP, PROJECT, environment, script, unexpected
 from test_governed_ingestion import CONFIG, COUNTS, SPEC, Graph
+from test_audit import recorder
 
 
 @pytest.fixture
@@ -412,7 +413,7 @@ def stream():
     targets = {key: Target() for key in "abc"}
     controller = OfflineController(targets, namespace="synthetic", schema_version="1.0", seed=SPEC.seed,
                                    lineage=SPEC.lineage, clock=lambda: NOW)
-    chat, _, authority, _, _ = environment(graph=PublishedGraph(controller, "synthetic", "1.0"))
+    chat, _, authority, _, _ = environment(graph=PublishedGraph(controller, "synthetic", "1.0", recorder(1000)[1]))
     dataset = generate_initial_dataset(CONFIG.model_copy(update={"reference_date": NOW.date()}))
     rename_skills(dataset, "Original")
 

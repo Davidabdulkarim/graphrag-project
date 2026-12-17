@@ -9,6 +9,7 @@ from typing import Protocol
 from uuid import UUID
 
 from graphrag.publication import Publication, PublicationSource, ReaderResource, require_publication
+from graphrag.audit import AuditEventType as Kind, AuditOutcome as Outcome, AuditReason as Reason, AuditRecorder
 
 from .contracts import AccessDenied
 
@@ -27,14 +28,30 @@ class PublishedGraph:
     source: PublishedSource
     namespace: str
     schema_version: str
+    audit: AuditRecorder
 
-    def bind(self, *, clock: Callable[[], datetime]) -> "PublicationBinding":
+    def __post_init__(self):
+        if type(self.audit) is not AuditRecorder:
+            raise ValueError("Missing publication audit recorder.")
+
+    def bind(self, *, clock: Callable[[], datetime], request_id: UUID | None = None,
+             conversation_id: UUID | None = None) -> "PublicationBinding":
+        with self.audit.record(Kind.BIND, request_id=request_id, conversation_id=conversation_id) as event:
+            try:
+                binding = self._select(clock, request_id, conversation_id)
+            except AccessDenied:
+                event.finish(Outcome.DENIED, Reason.PUBLICATION)
+                raise
+            event.finish(Outcome.SUCCESS, publication_id=binding.publication.publication_id)
+            return binding
+
+    def _select(self, clock, request_id, conversation_id):
         try:
             publication = require_publication(
                 self.source, namespace=self.namespace, schema_version=self.schema_version, clock=clock,
             )
             generation = self.source.reader_generation(publication)
-            binding = PublicationBinding(self, publication, generation, clock)
+            binding = PublicationBinding(self, publication, generation, clock, request_id, conversation_id)
             binding.check()
             return binding
         except Exception:
@@ -50,6 +67,8 @@ class PublicationBinding:
     publication: Publication
     generation: UUID
     clock: Callable[[], datetime]
+    request_id: UUID | None
+    conversation_id: UUID | None
     _invalid: Event = field(default_factory=Event, init=False, compare=False)
 
     def check(self) -> None:
@@ -72,6 +91,21 @@ class PublicationBinding:
 
     @contextmanager
     def session(self) -> Iterator["BoundSession"]:
+        with self.graph.audit.record(Kind.SESSION, request_id=self.request_id, conversation_id=self.conversation_id,
+                                     publication_id=self.publication.publication_id) as event:
+            try:
+                with self._open() as bound:
+                    yield bound
+            except AccessDenied:
+                if self._invalid.is_set():
+                    event.finish(Outcome.DENIED, Reason.PUBLICATION)
+                else:
+                    event.finish(Outcome.DENIED, Reason.SCOPE)
+                raise
+            event.finish(Outcome.SUCCESS)
+
+    @contextmanager
+    def _open(self) -> Iterator["BoundSession"]:
         self.check()
         primary = None
         bound = None
