@@ -1,13 +1,25 @@
 """Immutable inputs supplied by trusted application integrations, never by model tools."""
 
 from dataclasses import dataclass, fields
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from enum import StrEnum
 from typing import Protocol
 
 from graphrag.identity import PrincipalId, RequestContext
 from graphrag.retrieval_models import EntityIdentity
 from graphrag.synthetic_data.schema import EmploymentStatus, ProjectStatus
+
+
+def utc_interval(start: datetime, end: datetime) -> tuple[datetime, datetime]:
+    """Compare absolute instants even when both bounds share a repeated local hour."""
+    try:
+        if all(type(t) is datetime and t.utcoffset() is not None for t in (start, end)):
+            start, end = start.astimezone(UTC), end.astimezone(UTC)
+            if start < end:
+                return start, end
+    except (OverflowError, TypeError, ValueError):
+        pass
+    raise ValueError("Invalid validity interval.")
 
 
 class Operation(StrEnum):
@@ -148,10 +160,11 @@ class AuthorizationFacts:
     def __post_init__(self):
         if (type(self.identity) is not PrincipalId or type(self.purpose) is not AccessPurpose
                 or type(self.business_date) is not date or type(self.status) is not EmploymentStatus
-                or type(self.leave_approved) is not bool
-                or any(type(t) is not datetime or t.utcoffset() is None for t in (self.valid_from, self.valid_until))
-                or self.valid_from >= self.valid_until):
+                or type(self.leave_approved) is not bool):
             raise ValueError("Invalid authority snapshot.")
+        start, end = utc_interval(self.valid_from, self.valid_until)
+        object.__setattr__(self, "valid_from", start)
+        object.__setattr__(self, "valid_until", end)
         for item in fields(self):
             if item.name in _SCALARS:
                 continue

@@ -581,3 +581,28 @@ def test_authority_expires_before_final_output():
     with pytest.raises(ConversationError):
         chat.ask(f"Skills of {EMP}?", unexpected, script=script(Op.SKILLS, EMP))
     assert chat.remaining_requests == 18 and not chat._state.focus
+
+
+def test_new_grant_after_question_deadline_denies_delivery_and_clears_previous_focus():
+    now = [NOW]
+    chat, _, source, *_ = environment(clock=lambda: now[0])
+    plan = script(Op.SKILLS, EMP)
+    chat.ask(f"Skills of {EMP}?", unexpected, script=plan)
+    assert chat._state.focus
+    boundary = NOW + timedelta(minutes=5)
+    initial = replace(source.snapshot.return_value, valid_until=boundary)
+    replacement = replace(source.snapshot.return_value, valid_from=boundary)
+    seen = set()
+
+    def refresh(context, request):
+        if request.operation == Op.SKILLS and request in seen:
+            now[0] = boundary
+            return replacement
+        seen.add(request)
+        return initial
+
+    source.snapshot.side_effect = refresh
+    with pytest.raises(ConversationError):
+        chat.ask(f"Skills of {EMP}?", unexpected, script=plan)
+    assert now[0] == boundary
+    assert not chat._state.focus

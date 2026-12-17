@@ -63,7 +63,11 @@ class _QuestionAuthority:
             if any(getattr(old, f.name) != getattr(facts, f.name)
                    for f in fields(facts) if f.name not in ("valid_from", "valid_until")):
                 raise AccessDenied()
-            facts = replace(facts, valid_until=min(old.valid_until, facts.valid_until))
+            start = max(old.valid_from, facts.valid_from)
+            end = min(old.valid_until, facts.valid_until)
+            if start >= end:
+                raise AccessDenied()
+            facts = replace(facts, valid_from=start, valid_until=end)
         self._facts[request] = facts
         return facts
 

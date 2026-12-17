@@ -6,7 +6,7 @@ from datetime import datetime
 from enum import StrEnum
 import json
 
-from graphrag.authorization.contracts import AccessPurpose, InformationClass
+from graphrag.authorization.contracts import AccessPurpose, InformationClass, utc_interval
 from graphrag.authorization.policy import has_purpose_role
 from graphrag.identity import ExecutionMode, RequestContext
 from graphrag.llm.contracts import (
@@ -39,9 +39,11 @@ class ProviderApproval:
 
     def __post_init__(self):
         if (type(self.destination) is not ProviderDestination or type(self.purpose) is not AccessPurpose
-                or type(self.classes) is not frozenset or any(type(c) is not InformationClass for c in self.classes)
-                or not _aware(self.valid_from) or not _aware(self.valid_until) or self.valid_from >= self.valid_until):
+                or type(self.classes) is not frozenset or any(type(c) is not InformationClass for c in self.classes)):
             raise ValueError("Invalid processing approval.")
+        start, end = utc_interval(self.valid_from, self.valid_until)
+        object.__setattr__(self, "valid_from", start)
+        object.__setattr__(self, "valid_until", end)
 
 
 @dataclass(frozen=True, slots=True)

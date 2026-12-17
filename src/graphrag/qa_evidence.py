@@ -74,14 +74,19 @@ def _encode(payload: _JSON) -> bytes:
         raise EvidenceProjectionError("Invalid evidence value.") from None
 
 
-def _identity(identity: rm.EntityIdentity) -> _JSON:
+def _business_id(value: str) -> str:
+    """Omit the entire fact if its identifier cannot be represented exactly."""
     try:
-        size = len(identity.business_id.encode("utf-8"))
+        size = len(value.encode("utf-8"))
     except UnicodeEncodeError:
         raise _UnprojectableIdentity from None
     if not 0 < size <= MAX_TEXT_BYTES:
         raise _UnprojectableIdentity
-    return {"label": identity.label, "business_id": identity.business_id, "entity_ref": _ENTITY_SLOT}
+    return value
+
+
+def _identity(identity: rm.EntityIdentity) -> _JSON:
+    return {"label": identity.label, "business_id": _business_id(identity.business_id), "entity_ref": _ENTITY_SLOT}
 
 
 def _edge(edge: rm.EdgeEvidence) -> _JSON:
@@ -134,9 +139,11 @@ def _fact(item: object) -> _JSON:
                     **{k: v for k, v in (("description", context.description), ("priority", context.priority),
                                          *_dates(context.start_date, context.end_date).items()) if v is not None}}
         case ApprovedSummary(product, _, HistoricalSummary(identifier, name, status)):
-            return {"product": product.value, "project_id": identifier, "name": name, "status": status.value}
+            return {"product": product.value, "project_id": _business_id(identifier),
+                    "name": name, "status": status.value}
         case ApprovedSummary(product, _, value, skill):
-            return {"product": product.value, "value": value, **({"skill_id": skill} if skill else {})}
+            return {"product": product.value, "value": value,
+                    **({"skill_id": _business_id(skill)} if skill is not None else {})}
         case rm.ProjectAssignment(employee, role, allocation, start, end, edge):
             return {"employee": _summary(employee), "role": role, "allocation_percentage": allocation,
                     **_dates(start, end), "edge": _edge(edge)}
