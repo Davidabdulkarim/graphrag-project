@@ -1,0 +1,123 @@
+"""Question-local publication selection and short-lived read capabilities."""
+
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Protocol
+from uuid import UUID
+
+from graphrag.publication import Publication, PublicationSource, ReaderResource, require_publication
+
+from .contracts import AccessDenied
+
+
+class PublishedSource(PublicationSource, Protocol):
+    """Trusted adapter. current() verifies continuity and writer exclusion on every lookup."""
+
+    def reader_generation(self, publication: Publication) -> UUID: ...
+    def open_reader(self, publication: Publication, generation: UUID) -> AbstractContextManager[ReaderResource]:
+        """Pin the selected generation for the entire session, including managed retries."""
+        ...
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class PublishedGraph:
+    source: PublishedSource
+    namespace: str
+    schema_version: str
+
+    def bind(self, *, clock: Callable[[], datetime]) -> "PublicationBinding":
+        try:
+            publication = require_publication(
+                self.source, namespace=self.namespace, schema_version=self.schema_version, clock=clock,
+            )
+            generation = self.source.reader_generation(publication)
+            binding = PublicationBinding(self, publication, generation, clock)
+            binding.check()
+            return binding
+        except Exception:
+            pass
+        raise AccessDenied()
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class PublicationBinding:
+    graph: PublishedGraph
+    publication: Publication
+    generation: UUID
+    clock: Callable[[], datetime]
+
+    def check(self) -> None:
+        if type(self.publication) is not Publication or type(self.generation) is not UUID or not self.generation.int:
+            raise AccessDenied()
+        try:
+            generation = self.graph.source.reader_generation(self.publication)
+            if type(generation) is UUID and generation == self.generation:
+                require_publication(
+                    self.graph.source, namespace=self.graph.namespace, schema_version=self.graph.schema_version,
+                    clock=self.clock, pinned=self.publication,
+                )
+                return
+        except Exception:
+            pass
+        raise AccessDenied()
+
+    @contextmanager
+    def session(self) -> Iterator["BoundSession"]:
+        self.check()
+        primary = None
+        bound = None
+        try:
+            with self.graph.source.open_reader(self.publication, self.generation) as resource:
+                if (type(resource) is not ReaderResource or type(resource.generation) is not UUID
+                        or resource.generation != self.generation or resource.session is None):
+                    raise AccessDenied()
+                self.check()
+                bound = BoundSession(self, resource, _ISSUER)
+                try:
+                    yield bound
+                except BaseException as error:
+                    primary = error
+                    raise
+                finally:
+                    bound._closed = True
+        except Exception as error:
+            if primary is not None and not isinstance(primary, Exception):
+                raise primary
+            if error is primary:
+                self.check()
+                raise
+        else:
+            if primary is not None and not isinstance(primary, Exception):
+                raise primary
+            # A suppressing adapter must not allow partial-answer recovery.
+            if bound is not None and primary is None:
+                self.check()
+                return
+        raise AccessDenied()
+
+
+_ISSUER = object()
+
+
+class BoundSession:
+    """Issued only for the lifetime of PublicationBinding.session()."""
+
+    __slots__ = ("_binding", "_resource", "_closed")
+
+    def __init__(self, binding: PublicationBinding, resource: ReaderResource, issuer: object):
+        if issuer is not _ISSUER:
+            raise AccessDenied()
+        self._binding = binding
+        self._resource = resource
+        self._closed = False
+
+    def __reduce__(self):
+        # A copied session would retain its own open flag after the original closed.
+        raise TypeError("Bound sessions cannot be copied or serialized.")
+
+    def check(self) -> None:
+        if self._closed or self._resource.generation != self._binding.generation:
+            raise AccessDenied()
+        self._binding.check()

@@ -102,3 +102,7 @@ scoped discovery and roster limits in the isolated constrained fixture.
 | X5 | A permitted staffing read with allocation data cannot enter a simulated external follow-up, even with C1/C2 approval | No enterprise SDK transport or processing agreement |
 
 Additional cases cover all thirteen scoped operations, personal and project focus, reset, cancellation, overlap, closure, scoped summaries, partial evidence, input classification, model replay, approval expiry and failed-step accounting.
+
+## WP6.5D verification
+
+[Published retrieval tests](../tests/test_published_retrieval.py) build and reconcile synthetic candidates with the offline controller. The adapter emulates employee identity and skill queries over committed rows. Tests cover activation during a read, a fresh question after replacement, rollback to a new generation, withdrawal, failed import isolation and uncertain writer exclusion. Separate fault tests cover retries, authority namespace mismatch, disclosure, cleanup and evidence expiry. Physical database identity, account privileges and routing require deployment verification.

@@ -14,22 +14,31 @@ privileges.
 
 ```python
 from datetime import UTC, datetime
-from graphrag.authorization import AccessPurpose, AuthorizedGraphRetriever
+from graphrag.authorization import AccessPurpose, AuthorizedGraphRetriever, PublishedGraph
 
-reader = AuthorizedGraphRetriever(
-    session, context=context, source=authority_source,
-    purpose=AccessPurpose.DELIVERY, clock=lambda: datetime.now(UTC),
-)
-result = reader.get_project_staffing("PRJ-000001")
+graph = PublishedGraph(controller, namespace=trusted_namespace, schema_version="1.0")
+binding = graph.bind(clock=lambda: datetime.now(UTC))
+with binding.session() as session:
+    reader = AuthorizedGraphRetriever(
+        session, context=context, source=authority_source, purpose=AccessPurpose.DELIVERY,
+    )
+    result = reader.get_project_staffing("PRJ-000001")
 roster = result.value.assignments
 ```
 
-The caller supplies the session once. All thirteen operations retain their business
+Use one binding per question. Open all sessions through that binding and discard results if
+any check or session exit fails. A raw session is rejected. The binding supplies the reader clock.
+Configure the expected namespace independently and require every `AuthorizationFacts.namespace`
+to match. Supply `graph=graph` to `EnterpriseConversation` for question-level reauthorization,
+evidence expiry and disclosure checks. A standalone result grants no right to later disclosure.
+
+All thirteen operations retain their business
 arguments. Results contain a scoped `value` and independently authorized `summaries`.
 Staffing, project context, reporting paths and skill matches use narrower projections.
 Treat absent values as unavailable within this view. A denied operation or unavailable
 anchor raises `AccessDenied`. Do not retry through the local functions. This interface
-has no built-in authentication or production authority source and is unavailable to chat.
+has no built-in authentication or production authority source. The offline enterprise
+conversation uses this path. The local CLI remains separate.
 Constraint verification occurs when a reader is constructed, so reuse the reader for
 operations that share a session rather than rebuilding it for each operation. The database
 role used by enterprise reads must not be able to drop the verified constraints.

@@ -19,7 +19,7 @@ Each logical question gets a fresh internal context. [ADR 0005](docs/adr/0005-id
 
 ## Offline enterprise conversations
 
-`graphrag.conversation.EnterpriseConversation` connects an owner-bound question to authorized retrieval and scoped evidence. It takes trusted identity, authority, session, clock and text classification dependencies. Only an in-memory `OfflineScript` can drive it. An optional provider destination simulates disclosure checks without opening a connection.
+`graphrag.conversation.EnterpriseConversation` connects an owner-bound question to authorized retrieval and scoped evidence. Supply trusted identity, authority, a [PublishedGraph](docs/neo4j-retrieval.md#authorized-python-retrieval), clock and text classification dependencies. Each question pins one eligible publication and database generation. Only an in-memory `OfflineScript` can drive it. An optional provider destination simulates disclosure checks without opening a connection.
 
 See [ADR 0007](docs/adr/0007-conversation-ownership-and-provider-governance.md) and the [executable synthetic examples](tests/test_enterprise_conversation.py). Run the offline examples with
 

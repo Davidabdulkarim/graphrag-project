@@ -1,6 +1,6 @@
 # ADR 0008 — Database responsibilities and graph publication
 
-**Status** Accepted architecture. WP6.5A implements the [offline metadata and eligibility contract](../../src/graphrag/publication.py). WP6.5B adds [purpose-specific service connections](../neo4j-ingestion.md#database-access-separation). WP6.5C implements [governed ingestion and selection](../../src/graphrag/governed_ingestion.py) in a single offline controller. Deployment isolation, durable storage and governed retrieval integration remain pending.
+**Status** Accepted architecture. WP6.5A implements the [offline metadata and eligibility contract](../../src/graphrag/publication.py). WP6.5B adds [purpose-specific service connections](../neo4j-ingestion.md#database-access-separation). WP6.5C implements [governed ingestion and selection](../../src/graphrag/governed_ingestion.py) in a single offline controller. WP6.5D binds [authorized retrieval](../../src/graphrag/authorization/published.py) to that controller. Deployment isolation, live target adapters and durable storage remain pending.
 
 ## Decision
 
@@ -47,7 +47,9 @@ The namespace identifies a stable mapping from business IDs to business subjects
 
 `PublicationSource.current()` must return the authoritative active snapshot or report absence or failure. It must support repeated read-only calls. Never substitute cached last-known-good state on uncertainty. `require_publication` validates the snapshot and samples the trusted clock after lookup. It rejects incompatible or ineligible bindings with a generic `PublicationError`. Supply the first returned snapshot as `pinned` for every subsequent check in the same question. Any field change invalidates that pin, including a deadline extension under the same ID.
 
-The future retrieval integration must use the bound target, recheck on managed retries and before evidence release, and check again at [conversation disclosure boundaries](0007-conversation-ownership-and-provider-governance.md). Discard question evidence on denial. Reauthorize retained focus on later questions and clear it across namespace changes. A point-in-time check cannot provide atomic revocation across external systems.
+The trusted source must resolve the registered resource generation for the selected publication and verify seal and writer exclusion on each current lookup. Its reader must independently establish the opened generation and keep the session on that generation through routing and managed retries. Echoing a requested UUID or comparing connection strings cannot establish physical identity.
+
+Use the same binding for schema verification and every operation. Recheck on managed retries, after acquisition and transaction completion, around classification, on session exit and at [conversation disclosure boundaries](0007-conversation-ownership-and-provider-governance.md). Discard question evidence on denial. Reauthorize retained focus on later questions and clear it across namespace changes. A point-in-time check cannot provide atomic revocation across external systems.
 
 ## Lifecycle and recovery
 

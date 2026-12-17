@@ -1,6 +1,5 @@
 """Offline WP6.4 integration. No SDK, real credentials or database connections."""
 
-from contextlib import nullcontext
 from dataclasses import replace
 from datetime import timedelta
 from unittest.mock import Mock
@@ -18,8 +17,9 @@ from graphrag.governance import (
 from graphrag.identity import local_context
 from graphrag.llm.contracts import MAX_REQUEST_BYTES, ProviderError, ToolCall
 from graphrag.qa_evidence import prepare_evidence, EvidenceProjectionError
+from integration.publication_fixture import TestSource
 from test_authorization import (
-    NOW, END, E, P, D, A, COLLAB, DELIVERY, PERSONNEL, Op, Assignment, setup_authority, data, reader,
+    NOW, END, E, P, D, A, COLLAB, DELIVERY, PERSONNEL, Op, Assignment, setup_authority, data, reader, graph_session,
 )
 
 EMP = "EMP-000001"
@@ -54,11 +54,13 @@ def environment(*, roles=(E,), purpose=COLLAB, **options):
                     item["id"] = {"Alice": EMP, "Atlas": PROJECT, "Engineering": DEPT}.get(item["id"], item["id"])
     rows[g._REPORTS_TO][0]["node"]["job_title"] = "CEO"
     rows[g._DEPENDENTS] = []
-    api, tx, source = reader((context, facts), rows)
+    session, tx = graph_session(rows)
+    source = Mock()
+    source.snapshot.return_value = facts
     identity = Mock()
     identity.current_principal.return_value = context.principal
     params = dict(identity=identity, authority=source, purpose=purpose, clock=lambda: NOW,
-                  session=lambda: nullcontext(api._session), classify=lambda text: C.INTERNAL)
+                  graph=TestSource(session, NOW).graph, classify=lambda text: C.INTERNAL)
     params.update(options)
     return EnterpriseConversation(**params), identity, source, tx, rows
 
@@ -196,8 +198,7 @@ def test_no_live_client_and_unknown_content():
         with pytest.raises(ConversationError):
             chat.ask(f"Skills of {EMP}?", unexpected, script=candidate)
     assert chat.remaining_requests == 20
-    assert tx.run.call_args_list
-    assert all(call.args[0] == "SHOW CONSTRAINTS" for call in tx.run.call_args_list)
+    tx.run.assert_not_called()
 
 
 def test_graph_grant_expires_during_approval():
@@ -333,8 +334,7 @@ def test_recheck_during_clarification():
 
     with pytest.raises(ConversationError):
         chat.ask("?", switch, script=script(Op.SKILLS, EMP))
-    assert tx.run.call_args_list
-    assert all(call.args[0] == "SHOW CONSTRAINTS" for call in tx.run.call_args_list)
+    tx.run.assert_not_called()
     assert chat.remaining_requests == 20
 
 

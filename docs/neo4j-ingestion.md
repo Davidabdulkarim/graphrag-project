@@ -69,7 +69,7 @@ The [database module](../src/graphrag/database.py) exposes separate Python entry
 | `ingestion_session()` | `GRAPHRAG_NEO4J_INGESTION_` | Inspect constraints, match endpoints, merge records and replace properties on the candidate only |
 | `retrieval_session()` | `GRAPHRAG_NEO4J_RETRIEVAL_` | Inspect constraints and read the selected published target only |
 
-Use the two session factories as context managers. The writer runs read-only constraint verification before handing out a session. A missing or mismatched constraint stops setup. The reader requests read routing. The authorized retriever remains responsible for its existing schema and permission checks. These are low-level database APIs. They do not select a publication or implement user authorization. The controller and binding checks in [ADR 0008](adr/0008-database-and-publication-governance.md) require later integration.
+Use the two session factories as context managers. The writer runs read-only constraint verification before handing out a session. A missing or mismatched constraint stops setup. The reader requests read routing. These low-level APIs do not select a publication or implement user authorization. Enterprise reads require the [publication binding](adr/0008-database-and-publication-governance.md) and a trusted generation-aware adapter.
 
 Provision distinct accounts and enforce grants at the database. Keep admin and writer credentials out of reader processes. Restrict both setup and writer connections to the same isolated candidate. Verify that readers cannot write or modify schema and writers cannot administer schema or touch published targets. Configuration separation and read routing cannot establish those guarantees. The local Community stack does not test the privilege matrix.
 
@@ -105,7 +105,7 @@ The verifier scans every node and directed edge using a limit of the expected co
 | Lost activation acknowledgement | Call `reconcile_activation(id, expected_revision=prior.revision)`. CONFIRMED means the intended selection succeeded. UNCHANGED permits an explicit retry with fresh checks. CONFLICT requires reviewing the new selection. Never automatically overwrite it. |
 | Withdrawal or rollback | Use `withdraw(expected_revision=...)` to retire the selection. Use `rebuild_retired(id, new_target_id, dataset, expected_counts=...)` to verify the original input on a fresh target. Activation remains separate. |
 
-`selection()` reports control state even after expiry. Use the existing `require_publication` eligibility check with the controller as its source. Metadata and attempt records exist in memory only. Production durability and retrieval integration are separate work packages.
+`selection()` reports control state even after expiry. Use [PublishedGraph](neo4j-retrieval.md#authorized-python-retrieval) with the controller for offline enterprise reads. Supply a separate `Target.reader(generation)` context manager that yields a `ReaderResource` for the actual opened generation. Keep the read-only retrieval role separate from the complete reconciliation view. Metadata and attempt records exist in memory only.
 
 ## Python APIs
 

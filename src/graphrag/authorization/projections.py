@@ -1,8 +1,9 @@
 """Scoped outputs deliberately have no global completeness or diagnostic fields."""
 
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from typing import Generic, TypeVar
+from uuid import UUID
 
 from graphrag import retrieval_models as rm
 from graphrag.synthetic_data.schema import ProjectPriority
@@ -70,7 +71,17 @@ T = TypeVar("T")
 class Provenance:
     request: AuthorizationRequest
     classification: InformationClass
+    publication_id: UUID
     valid_until: datetime
+
+    def valid(self) -> bool:
+        return (type(self.request) is AuthorizationRequest and type(self.classification) is InformationClass
+                and type(self.publication_id) is UUID and bool(self.publication_id.int)
+                and type(self.valid_until) is datetime and self.valid_until.tzinfo is UTC)
+
+    def __post_init__(self):
+        if not self.valid():
+            raise ValueError("Invalid evidence provenance.")
 
 
 @dataclass(frozen=True, slots=True)

@@ -12,6 +12,8 @@ Only a verified primary anchor from a completed answer can carry forward. A same
 
 ## Authority and evidence
 
+Each question pins a [publication and resource generation](0008-database-and-publication-governance.md) before constructing the turn. Recheck that pin across clarifications, provider preflight, approval lookup and final delivery. A failed pin clears focus and forbids partial answers. Retain the primary identity with its namespace and publication UUID only. A new publication in the same namespace still requires fresh resolution. Drop incompatible focus before reuse. Internal provenance binds the exact authorized request and publication UUID to the earliest applicable evidence deadline. Keep these fields out of model history and rendered answers.
+
 The local CLI keeps its original reader and live opt-ins. Enterprise questions share target parsing, work limits, tool validation, evidence budgets and rendering, but all resolution, suggestions and eleven graph operations use the scoped reader exclusively.
 
 The current authority source must provide cheap, read-only snapshots. At clarification, submission and final delivery, recheck caller identity, roles, employee mapping, validity and the active question's recorded mandates. A material change ends the question even when an unrelated grant changed. Refreshes cannot extend the original validity interval. This conservative comparison trades extra authority reads for simple correctness. It cannot provide stronger revocation guarantees than the authoritative sources or atomicity across external systems.

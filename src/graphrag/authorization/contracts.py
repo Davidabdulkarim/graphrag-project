@@ -6,6 +6,7 @@ from enum import StrEnum
 from typing import Protocol
 
 from graphrag.identity import PrincipalId, RequestContext
+from graphrag.publication import _token
 from graphrag.retrieval_models import EntityIdentity
 from graphrag.synthetic_data.schema import EmploymentStatus, ProjectStatus
 
@@ -136,6 +137,7 @@ class AuthorizationFacts:
     valid_until: datetime
     business_date: date
     status: EmploymentStatus
+    namespace: str
     leave_approved: bool = False
     directory: frozenset[str] = frozenset()
     departments: frozenset[str] = frozenset()
@@ -162,6 +164,7 @@ class AuthorizationFacts:
                 or type(self.business_date) is not date or type(self.status) is not EmploymentStatus
                 or type(self.leave_approved) is not bool):
             raise ValueError("Invalid authority snapshot.")
+        _token(self.namespace)
         start, end = utc_interval(self.valid_from, self.valid_until)
         object.__setattr__(self, "valid_from", start)
         object.__setattr__(self, "valid_until", end)
@@ -177,7 +180,7 @@ class AuthorizationFacts:
             raise ValueError("Conflicting summary values.")
 
 
-_SCALARS = {"identity", "purpose", "valid_from", "valid_until", "business_date", "status", "leave_approved"}
+_SCALARS = {"identity", "purpose", "valid_from", "valid_until", "business_date", "status", "namespace", "leave_approved"}
 
 
 def _valid_entry(name, value):

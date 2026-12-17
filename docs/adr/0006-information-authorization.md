@@ -1,10 +1,10 @@
 # ADR 0006: Information authorization and retrieval enforcement
 
-**Status** Implemented for trusted Python callers in WP6.3. Enterprise chat remains closed.
+**Status** Implemented for trusted Python callers in WP6.3. The offline enterprise conversation uses publication-bound retrieval as of WP6.5D. Live enterprise chat remains disabled.
 
 ## Decision
 
-[ADR 0004](0004-security-architecture.md) defines independent business grants. [ADR 0005](0005-identity-and-request-context.md) establishes the request identity. Bind one `AuthorizedGraphRetriever` to an enterprise context, trusted purpose, authority source, caller-owned Neo4j session and UTC clock. Never derive those inputs from question text or tools. Python object construction does not authenticate a user.
+[ADR 0004](0004-security-architecture.md) defines independent business grants. [ADR 0005](0005-identity-and-request-context.md) establishes the request identity. Bind one `AuthorizedGraphRetriever` to an enterprise context, trusted purpose, authority source and [publication-bound session](0008-database-and-publication-governance.md). The binding supplies the clock. The authority must assert the business identity namespace for each snapshot. Never derive those inputs from question text or tools. Python object construction does not authenticate a user.
 
 A pure `authorize(context, request, facts, now=...)` decision supplies the eligible population and projections. A snapshot belongs to one issuer/subject and purpose. Collaboration uses an explicit Employee assignment. Delivery, personnel management and HR activate the matching additional mandate and preserve separately granted Employee capabilities. Platform administration alone grants no business reads. Self-service needs a verified employee mapping. Missing population membership means no grant.
 

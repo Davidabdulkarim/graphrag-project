@@ -15,7 +15,7 @@ from graphrag.constraints import verify_identity_constraints
 from graphrag.ingestion import (
     DatasetIngestionError, IngestionSummary, _execute_prepared, _prepare_dataset,
 )
-from graphrag.publication import Publication, PublicationError, PublicationState as State, _token, _utc
+from graphrag.publication import Publication, PublicationError, PublicationState as State, ReaderResource, _token, _utc
 from graphrag.reconciliation import _Snapshot, _reconcile, _snapshot
 from graphrag.synthetic_data.config import EntityCounts
 from graphrag.synthetic_data.generator import SyntheticDataset
@@ -36,6 +36,10 @@ class Target(Protocol):
     def sealed(self, generation: UUID) -> bool: ...
     def verifier(self, generation: UUID) -> AbstractContextManager[Session]:
         """Full read-only visibility including all completed writes."""
+        ...
+
+    def reader(self, generation: UUID) -> AbstractContextManager[ReaderResource]:
+        """Open a generation-pinned retrieval session with the published reader account."""
         ...
 
 
@@ -202,6 +206,19 @@ class OfflineController:
             if self.selection() != selection:
                 raise PublicationError()
         return selection.publication
+
+    def reader_generation(self, publication: Publication) -> UUID:
+        """Resolve only the current selection. current() also checks the physical seal."""
+        with self._lock:
+            if type(publication) is not Publication or self._selection.publication != publication:
+                raise PublicationError()
+            return self._bindings[publication.target_id].generation
+
+    def open_reader(self, publication: Publication, generation: UUID) -> AbstractContextManager[ReaderResource]:
+        if self.reader_generation(publication) != generation or self.current() != publication:
+            raise PublicationError()
+        self._fresh(publication)
+        return self._bindings[publication.target_id].target.reader(generation)
 
     def publication(self, publication_id: UUID) -> Publication:
         with self._lock:

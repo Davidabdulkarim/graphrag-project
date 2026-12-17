@@ -2,10 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import datetime
 from typing import Literal
-
-from neo4j import Session
 
 from graphrag import graph_retriever as graph, retrieval_models as rm
 from graphrag.constraints import IdentityConstraintsError, verify_identity_constraints
@@ -15,10 +12,12 @@ from graphrag.retrieval_validation import (
 )
 
 from .contracts import (
-    AccessDenied, AccessPurpose, AuthoritySource, AuthorizationRequest, InformationClass as C, Operation as Op,
+    AccessDenied, AccessPurpose, AuthoritySource, AuthorizationFacts, AuthorizationRequest,
+    InformationClass as C, Operation as Op,
 )
 from .permissions import LABELS
 from .policy import AuthorizationDecision, authorize
+from .published import BoundSession
 from .projections import (
     Client, ProjectContext, Provenance, RecordedMatches, ReportingPath, RosterEntry, ScopedResult, Staffing,
 )
@@ -165,38 +164,58 @@ def _free_text(op, result):
 class AuthorizedGraphRetriever:
     """One trusted request and purpose. Acquire a fresh snapshot on each attempt."""
 
-    def __init__(self, session: Session, *, context: RequestContext, source: AuthoritySource,
-                 purpose: AccessPurpose, clock: Callable[[], datetime],
+    def __init__(self, session: BoundSession, *, context: RequestContext, source: AuthoritySource,
+                 purpose: AccessPurpose,
                  classify: Callable[[str], C | None] | None = None):
         if (type(context) is not RequestContext or context.mode is not ExecutionMode.ENTERPRISE
-                or type(purpose) is not AccessPurpose):
+                or type(purpose) is not AccessPurpose or type(session) is not BoundSession):
             raise AccessDenied()
+        self._bound = session
+        self._session = session._resource.session
+        self._clock = session._binding.clock
+        self._publication = session._binding.publication
+
+        def schema(tx):
+            session.check()
+            verify_identity_constraints(tx)
+
+        session.check()
         try:
-            graph._read(session, "Authorization schema verification", verify_identity_constraints)
+            graph._read(self._session, "Authorization schema verification", schema)
         except IdentityConstraintsError:
             raise AccessDenied() from None
-        self._session = session
+        session.check()
         self._context = context
         self._source = source
         self._purpose = purpose
-        self._clock = clock
         self._classify = classify
 
     def _run(self, request, work):
+        def checked(facts):
+            self._bound.check()
+            now = self._clock()
+            if (type(facts) is not AuthorizationFacts or facts.namespace != self._publication.namespace
+                    or not self._publication.published_at <= now < self._publication.valid_until):
+                raise AccessDenied()
+            decision = authorize(self._context, request, facts, now=now)
+            if not decision.allowed:
+                raise AccessDenied()
+            return decision
+
         def attempt(tx):
+            self._bound.check()
             try:
                 facts = self._source.snapshot(self._context, request)
             except Exception:
                 raise AccessDenied() from None
-            decision = authorize(self._context, request, facts, now=self._clock())
-            if not decision.allowed:
-                raise AccessDenied()
+            decision = checked(facts)
             result = work(tx, decision)
-            if not authorize(self._context, request, facts, now=self._clock()).allowed:
-                raise AccessDenied()
+            checked(facts)
             return decision, result
 
+        self._bound.check()
         decision, result = graph._read(self._session, "Authorized retrieval", attempt)
+        checked(decision.facts)
         summaries = decision.summaries()
         classification = _classification_floor(decision, result, summaries)
         # Classify only projected text outside the retry loop. A prior callback may have taken time.
@@ -204,8 +223,7 @@ class AuthorizedGraphRetriever:
             if self._classify is None:
                 classification = C.HIGHLY_CONFIDENTIAL
                 break
-            if not authorize(self._context, request, decision.facts, now=self._clock()).allowed:
-                raise AccessDenied()
+            checked(decision.facts)
             try:
                 level = self._classify(text)
             except Exception:
@@ -214,10 +232,11 @@ class AuthorizedGraphRetriever:
                 raise AccessDenied()
             classification = max(classification, level)
         # Transaction completion and classification can outlast the grant.
-        if not authorize(self._context, request, decision.facts, now=self._clock()).allowed:
-            raise AccessDenied()
-        provenance = Provenance(request, classification,
-                                min(decision.facts.valid_until, self._context.principal.valid_until))
+        checked(decision.facts)
+        provenance = Provenance(
+            request, classification, self._publication.publication_id,
+            min(decision.facts.valid_until, self._context.principal.valid_until, self._publication.valid_until),
+        )
         return ScopedResult(result, summaries, provenance)
 
     def _anchor(self, op, key):

@@ -12,7 +12,7 @@ from typing import Any, Literal
 from graphrag.llm.contracts import ToolCall, ToolResult
 from graphrag import retrieval_models as rm
 from graphrag.authorization import projections as scoped
-from graphrag.authorization.contracts import ApprovedSummary, HistoricalSummary, InformationClass, Operation
+from graphrag.authorization.contracts import ApprovedSummary, HistoricalSummary, Operation
 from graphrag.retrieval_validation import (
     RetrievalResult,
     RetrievalSemanticError,
@@ -319,8 +319,7 @@ _SCOPED_TYPES = {
 
 def _scoped_layout(response: scoped.ScopedResult):
     value = response.value
-    if (type(response.provenance) is not scoped.Provenance
-            or type(response.provenance.classification) is not InformationClass
+    if (type(response.provenance) is not scoped.Provenance or not response.provenance.valid()
             or type(value) is not _SCOPED_TYPES.get(response.provenance.request.operation)):
         raise EvidenceProjectionError("Unsupported scoped result.")
     request = response.provenance.request

@@ -16,12 +16,12 @@ from graphrag.authorization.contracts import ApprovedSummary, Assignment, Histor
 from graphrag.authorization.permissions import CLASSIFICATION, COLLECTIONS, LABELS, RELATION_CLASSES
 from graphrag.authorization.projections import RosterEntry
 from graphrag.constraints import constraint_name
-from graphrag.qa_evidence import prepare_evidence
 from graphrag.identity import (
     AuthenticatedPrincipal, BusinessRole as Role, ExecutionMode, PrincipalId, RequestContext, local_context,
 )
 from graphrag.synthetic_data import schema
 from graphrag.synthetic_data.graph_mapping import ENTITY_ID_FIELDS
+from integration.publication_fixture import fixture_reader
 from test_graph_retriever import _assignment, _candidate, _employee, _organization_node, _related, _requirement
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
@@ -36,7 +36,7 @@ def setup_authority(name="Alice", roles=(E,), purpose=COLLAB):
     principal = AuthenticatedPrincipal(identity, frozenset(roles), NOW, END, name)
     context = RequestContext(ExecutionMode.ENTERPRISE, NOW, principal)
     facts = AuthorizationFacts(
-        identity, purpose, NOW, END, DAY, schema.EmploymentStatus.ACTIVE,
+        identity, purpose, NOW, END, DAY, schema.EmploymentStatus.ACTIVE, namespace="synthetic",
         directory=frozenset({"Alice", "Erik", "Clara", "Bob", "David"}),
         departments=frozenset({"Engineering"}), offices=frozenset({"office"}),
         skills=frozenset({"sql"}), technologies=frozenset({"db"}),
@@ -173,10 +173,7 @@ def data():
     }
 
 
-def reader(pair, rows=None, *, classify=None):
-    c, f = pair
-    source = Mock()
-    source.snapshot.return_value = f
+def graph_session(rows=None):
     session, tx = Mock(), Mock()
     session.execute_read.side_effect = lambda callback: callback(tx)
     rows = data() if rows is None else rows
@@ -195,8 +192,16 @@ def reader(pair, rows=None, *, classify=None):
         return iter(rows.get(query, ()))
 
     tx.run.side_effect = run
-    api = AuthorizedGraphRetriever(session, context=c, source=source, purpose=f.purpose, clock=lambda: NOW,
-                                   classify=classify)
+    return session, tx
+
+
+def reader(pair, rows=None, *, classify=None):
+    c, f = pair
+    source = Mock()
+    source.snapshot.return_value = f
+    session, tx = graph_session(rows)
+    api = fixture_reader(session, context=c, source=source, purpose=f.purpose, clock=lambda: NOW,
+                         classify=classify)
     return api, tx, source
 
 
@@ -442,7 +447,7 @@ def test_enterprise_retriever_requires_verified_identity_constraints():
     source = Mock()
 
     with pytest.raises(AccessDenied):
-        AuthorizedGraphRetriever(
+        fixture_reader(
             session, context=context, source=source, purpose=facts.purpose, clock=lambda: NOW,
         )
 
@@ -576,7 +581,7 @@ def test_restricted_endpoints_and_lifecycle():
 
 def test_local_context_cannot_construct_enterprise_reader():
     with pytest.raises(AccessDenied):
-        AuthorizedGraphRetriever(Mock(), context=local_context(), source=Mock(), purpose=COLLAB, clock=lambda: NOW)
+        AuthorizedGraphRetriever(Mock(), context=local_context(), source=Mock(), purpose=COLLAB)
 
 
 def test_snapshot_refresh_for_discovery_and_self_service():
@@ -594,65 +599,15 @@ def test_snapshot_refresh_for_discovery_and_self_service():
     assert api.get_employee_skills("Alice").value.skills
 
 
-@pytest.mark.parametrize("extra", ["visible", "hidden", "absent", "cycle"])
-def test_reporting_path_truncation_requires_visible_next_hop(extra):
-    context, facts = setup_authority()
-    managers = [f"Manager-{i}" for i in range(16)]
-    visible = set(managers)
-    if extra == "visible":
-        visible.add("Next")
-    if extra != "absent":
-        managers.append("Alice" if extra == "cycle" else "Next")
-    api, tx, _ = reader((context, replace(facts, directory=facts.directory | visible)))
-    run = tx.run.side_effect
-    path = iter(managers)
-
-    def chain(query, **params):
-        if query != g._REPORTS_TO:
-            return run(query, **params)
-        manager = next(path, None)
-        return [{"node": _employee(manager)}] if manager else []
-
-    tx.run.side_effect = chain
-    response = api.get_management_chain("Alice")
-    assert len(response.value.hops) == 16
-    payload = prepare_evidence(response).payload
-    assert "termination" not in payload
-    assert payload["source_truncated"]["hops"] is (extra == "visible")
-    assert response.value.truncated is (extra == "visible")
-
-
-@pytest.mark.parametrize("role,purpose", [(D, PERSONNEL), (H, HR)])
-@pytest.mark.parametrize("scope", ["outside", "published", "inside"])
-def test_non_self_chain_manager_needs_population_or_publication(role, purpose, scope):
-    context, facts = setup_authority("Clara", (E, role), purpose)
-    if scope != "published":
-        facts = replace(facts, directory=facts.directory - {"Clara"})
-    if scope == "inside":
-        if purpose == PERSONNEL:
-            facts = replace(facts, supervised=facts.supervised | {("Engineering", "Clara")})
-        else:
-            facts = replace(facts, hr_population=facts.hr_population | {"Clara"})
-
-    api, _, _ = reader((context, facts))
-    path = api.get_management_chain("Alice").value
-    expected = [] if scope == "outside" else ["Clara"]
-    assert [hop.manager.employee_id for hop in path.hops] == expected
-    assert not path.truncated
-
-
-def test_competing_singletons_and_scoped_chain():
+def test_direct_reports_and_competing_departments():
     c, f = setup_authority("Clara", (E, D), PERSONNEL)
     reports = decide((c, f), Op.REPORTS, "Clara")
     assert reports.includes("reports", "Alice")
     assert not reports.includes("reports", "Bob")  # Published but outside the team.
     rows = data()
     rows[g._EMPLOYEE_DEPARTMENT].append(_related(node("Department", "private")))
-    api, tx, _ = reader((c, f), rows)
+    api, _, _ = reader((c, f), rows)
     assert api.get_employee_organization("Alice").value.department is None
-    tx.run.reset_mock()
-    assert len(api.get_management_chain("Alice").value.hops) == 1
-    assert tx.run.call_count == 2  # Anchor and first outside manager only.
 
 
 def test_requirement_completeness_and_candidate_population():

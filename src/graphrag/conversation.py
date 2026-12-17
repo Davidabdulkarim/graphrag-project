@@ -1,7 +1,7 @@
 """Owner-bound enterprise questions with a concrete offline-only model boundary."""
 
 from collections.abc import Callable
-from contextlib import contextmanager, AbstractContextManager
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, fields, replace
 from datetime import datetime
@@ -9,13 +9,14 @@ import re
 from threading import Lock
 from uuid import UUID, uuid4
 
-from neo4j import Session
-
 from graphrag import chatbot, retrieval_models as rm
-from graphrag.authorization import AccessDenied, AccessPurpose, AuthorizedGraphRetriever, authorize
-from graphrag.authorization.contracts import AuthoritySource, AuthorizationFacts, InformationClass, Operation
+from graphrag.authorization import AccessDenied, AccessPurpose, AuthorizedGraphRetriever, PublishedGraph, authorize
+from graphrag.authorization.contracts import (
+    AuthoritySource, AuthorizationFacts, AuthorizationRequest, InformationClass, Operation,
+)
 from graphrag.authorization.permissions import LABELS
 from graphrag.authorization.policy import has_purpose_role
+from graphrag.authorization.projections import Provenance
 from graphrag.governance import (
     DisclosureDecision, DisclosureRequest, GovernedExchange, OfflineScript, ProviderApproval, ProviderDestination,
     evaluate_disclosure,
@@ -28,12 +29,19 @@ class ConversationError(RuntimeError):
 
 
 @dataclass(frozen=True, slots=True, repr=False)
+class _Focus:
+    entity: rm.EntityIdentity
+    publication_id: UUID
+    namespace: str
+
+
+@dataclass(frozen=True, slots=True, repr=False)
 class ConversationState:
     conversation_id: UUID
     owner: PrincipalId | None
     purpose: AccessPurpose
     remaining: int
-    focus: tuple[rm.EntityIdentity, ...] = ()
+    focus: _Focus | None = None
 
 
 def _require_current(context, now):
@@ -45,17 +53,23 @@ def _require_current(context, now):
 class _QuestionAuthority:
     """Track only the active question. Never resume after a changed authority snapshot."""
 
-    def __init__(self, source, context, clock, identity):
+    def __init__(self, source, context, binding, identity):
         self._identity = identity
         self._source = source
         self._context = context
-        self._clock = clock
+        self._binding = binding
+        self._clock = binding.clock
+        self._deadline = binding.publication.valid_until
         self._facts = {}
         self.levels = []
 
     def snapshot(self, context, request):
-        facts = self._source.snapshot(context, request)
-        if type(facts) is not AuthorizationFacts or context is not self._context:
+        try:
+            facts = self._source.snapshot(context, request)
+        except Exception:
+            raise AccessDenied() from None
+        if (type(facts) is not AuthorizationFacts or context is not self._context
+                or facts.namespace != self._binding.publication.namespace):
             raise AccessDenied()
         old = self._facts.get(request)
         if old is not None:
@@ -71,7 +85,16 @@ class _QuestionAuthority:
         self._facts[request] = facts
         return facts
 
+    def _check_publication(self):
+        self._binding.check()
+        now = self._clock()
+        _require_current(self._context, now)
+        if not self._binding.publication.published_at <= now < self._deadline:
+            raise AccessDenied()
+        return now
+
     def check(self):
+        self._check_publication()
         principal = self._identity.current_principal()
         now = self._clock()
         _require_current(self._context, now)
@@ -83,8 +106,7 @@ class _QuestionAuthority:
         for request in tuple(self._facts):
             self.snapshot(self._context, request)
         # A later lookup can outlast an earlier grant or the refreshed principal.
-        now = self._clock()
-        _require_current(self._context, now)
+        now = self._check_publication()
         if not principal.valid_from <= now < principal.valid_until:
             raise AccessDenied()
         for request, facts in self._facts.items():
@@ -92,32 +114,41 @@ class _QuestionAuthority:
                 raise AccessDenied()
         return now
 
-    def observe(self, result):
+    def observe(self, result, request):
         origin = result.provenance
-        if not origin or origin.request not in self._facts or type(origin.classification) is not InformationClass:
+        if (type(origin) is not Provenance or not origin.valid() or origin.request != request
+                or request not in self._facts
+                or origin.publication_id != self._binding.publication.publication_id):
             raise AccessDenied()
+        self._deadline = min(self._deadline, origin.valid_until)
+        self._check_publication()
         self.levels.append(origin.classification)
         return result
 
 
 class _EnterpriseReader:
-    def __init__(self, session, context, purpose, authority, clock, classify):
+    def __init__(self, session, context, purpose, authority, classify):
         self._reader = AuthorizedGraphRetriever(
-            session, context=context, source=authority, purpose=purpose, clock=clock, classify=classify,
+            session, context=context, source=authority, purpose=purpose, classify=classify,
         )
         self._authority = authority
+        self._purpose = purpose
 
     def resolve(self, label, reference, *, match_by):
-        return self._authority.observe(self._reader.resolve_entity(label, reference, match_by=match_by)).value
+        request = AuthorizationRequest(Operation.RESOLVE, self._purpose, label, reference if match_by == "id" else None)
+        result = self._reader.resolve_entity(label, reference, match_by=match_by)
+        return self._authority.observe(result, request).value
 
     def suggest(self, label, text):
-        return self._authority.observe(self._reader.suggest_entities(label, text)).value
+        request = AuthorizationRequest(Operation.SUGGEST, self._purpose, label)
+        return self._authority.observe(self._reader.suggest_entities(label, text), request).value
 
     def read(self, tool, identifier):
         operation = Operation(tool)
         if operation not in LABELS:
             raise AccessDenied()
-        return self._authority.observe(getattr(self._reader, operation.value)(identifier))
+        request = AuthorizationRequest(operation, self._purpose, LABELS[operation], identifier)
+        return self._authority.observe(getattr(self._reader, operation.value)(identifier), request)
 
 
 class _OfflineProvider:
@@ -146,23 +177,22 @@ class _OfflineProvider:
 class _Turn(chatbot.Chat):
     """Ephemeral execution of the shared question engine. Never retained by a conversation."""
 
-    def __init__(self, state, context, session, authority, clock, script, classify, approval, identity):
+    def __init__(self, state, context, binding, authority, script, classify, approval, identity):
         if type(script) is not OfflineScript:
             raise AccessDenied()
         self.context = context
         self._prior_focus = state.focus
         self.purpose = state.purpose
-        self.authority = _QuestionAuthority(authority, context, clock, identity)
-        self.utc = clock
+        self.authority = _QuestionAuthority(authority, context, binding, identity)
         self.destination = script.destination
         self.approval = approval
         self.classify = classify
         self.levels = set()
-        super().__init__(_OfflineProvider(script, classify, self.check_disclosure), session,
+        super().__init__(_OfflineProvider(script, classify, self.check_disclosure), binding.session,
                          context_factory=lambda: context, max_requests=state.remaining)
 
     def _reader(self, session):
-        return _EnterpriseReader(session, self.context, self.purpose, self.authority, self.utc, self.classify)
+        return _EnterpriseReader(session, self.context, self.purpose, self.authority, self.classify)
 
     def _question_scope(self, text):
         match = re.fullmatch(r"(?i:approved summaries for) ((EMP|DEP|PRJ)-[0-9]{6,})[?]?", text.strip())
@@ -211,7 +241,7 @@ class _Turn(chatbot.Chat):
         if self._prior_focus:
             # Only retain the primary subject. Secondary references may depend on a
             # relationship that no longer exists, even when both identities are public.
-            anchor = self._prior_focus[0]
+            anchor = self._prior_focus.entity
             with self._graph_session() as session:
                 reader = self._reader(session)
                 if anchor.label == "Department":
@@ -227,6 +257,7 @@ class _Turn(chatbot.Chat):
         def clarify(prompt):
             self.authority.check()
             answer = reply(prompt)
+            self.authority.check()
             if answer.strip() == "/cancel":
                 raise ConversationError("Question cancelled.")
             self._record_text(answer)
@@ -243,17 +274,17 @@ class EnterpriseConversation:
 
     def __init__(
         self, *, identity: IdentityProvider, purpose: AccessPurpose, authority: AuthoritySource,
-        session: Callable[[], AbstractContextManager[Session]], clock: Callable[[], datetime],
+        graph: PublishedGraph, clock: Callable[[], datetime],
         classify: Callable[[str], InformationClass | None],
         approval: Callable[[ProviderDestination, AccessPurpose], ProviderApproval | None] | None = None,
         max_requests: int = chatbot.MAX_PROCESS_REQUESTS,
     ):
-        if (type(purpose) is not AccessPurpose or type(max_requests) is not int
+        if (type(graph) is not PublishedGraph or type(purpose) is not AccessPurpose or type(max_requests) is not int
                 or not chatbot.MIN_QUESTION_REQUESTS <= max_requests <= chatbot.MAX_PROCESS_REQUESTS):
             raise ValueError("Invalid conversation configuration.")
         self._identity = identity
         self._clock = clock
-        self._dependencies = (session, authority, clock, classify, approval)
+        self._dependencies = (graph, authority, classify, approval)
         self._lock = Lock()
         owner = enterprise_context(identity, clock=clock).principal.identity
         self._state = ConversationState(uuid4(), owner, purpose, max_requests)
@@ -286,11 +317,11 @@ class EnterpriseConversation:
 
     def reset(self):
         with self._owned():
-            self._state = replace(self._state, focus=())
+            self._state = replace(self._state, focus=None)
 
     def close(self):
         with self._owned():
-            self._state = replace(self._state, owner=None, focus=())
+            self._state = replace(self._state, owner=None, focus=None)
             self._identity = self._dependencies = self._clock = None
 
     def ask(self, text: str, reply: Callable[[str], str], *, script: OfflineScript) -> str:
@@ -301,16 +332,24 @@ class EnterpriseConversation:
                 raise ConversationError("Invalid question.")
             if self.remaining_requests < chatbot.MIN_QUESTION_REQUESTS:
                 raise ConversationError("Insufficient request budget.")
-            session, authority, clock, classify, approval = self._dependencies
-            turn = _Turn(self._state, context, session, authority, clock, script, classify, approval, self._identity)
+            graph, authority, classify, approval = self._dependencies
+            turn = None
             focus = self._state.focus
             try:
+                binding = graph.bind(clock=self._clock)
+                publication = binding.publication
+                if focus and focus.namespace != publication.namespace:
+                    focus = None
+                turn = _Turn(replace(self._state, focus=focus), context, binding, authority,
+                             script, classify, approval, self._identity)
                 output = turn.run(text, reply)
-                focus = turn.focus[:1]
+                focus = _Focus(turn.focus[0], publication.publication_id, publication.namespace) if turn.focus else None
                 return output
             except AccessDenied:
-                focus = ()
+                focus = None
                 raise
             finally:
-                self._state = replace(self._state, remaining=turn.remaining_requests, focus=focus)
-                turn._provider.close()
+                remaining = self._state.remaining if turn is None else turn.remaining_requests
+                self._state = replace(self._state, remaining=remaining, focus=focus)
+                if turn is not None:
+                    turn._provider.close()

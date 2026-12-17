@@ -8,6 +8,16 @@ from enum import StrEnum
 from typing import Protocol
 from uuid import UUID
 
+from neo4j import Session
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class ReaderResource:
+    """The trusted provider attests the generation of the opened read-only session."""
+
+    generation: UUID
+    session: Session
+
 
 class PublicationState(StrEnum):
     BUILDING = "building"
