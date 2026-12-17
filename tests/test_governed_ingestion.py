@@ -20,6 +20,7 @@ from graphrag.synthetic_data.config import EntityCounts, SyntheticDataConfig
 from graphrag.synthetic_data.generator import generate_initial_dataset, initial_counts
 from graphrag.synthetic_data.graph_mapping import ENTITY_ID_FIELDS
 from graphrag.synthetic_data.schema import RELATIONSHIP_ENDPOINTS
+from test_audit import recorder
 
 
 NOW = datetime(2026, 6, 1, 12, tzinfo=UTC)
@@ -124,9 +125,9 @@ class Graph:
         return len(batch), created
 
 
-def controller(targets, clock=lambda: NOW):
+def controller(targets, clock=lambda: NOW, *, audit=None):
     return OfflineController(targets, namespace="staff", schema_version="1.0", seed=92,
-                             lineage="demo", clock=clock)
+                             lineage="demo", clock=clock, audit=audit or recorder()[1])
 
 
 @pytest.fixture

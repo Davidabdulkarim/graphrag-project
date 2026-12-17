@@ -411,9 +411,10 @@ def stream():
             pass
 
     targets = {key: Target() for key in "abc"}
+    _, audit = recorder(1000)
     controller = OfflineController(targets, namespace="synthetic", schema_version="1.0", seed=SPEC.seed,
-                                   lineage=SPEC.lineage, clock=lambda: NOW)
-    chat, _, authority, _, _ = environment(graph=PublishedGraph(controller, "synthetic", "1.0", recorder(1000)[1]))
+                                   lineage=SPEC.lineage, clock=lambda: NOW, audit=audit)
+    chat, _, authority, _, _ = environment(graph=PublishedGraph(controller, "synthetic", "1.0", audit))
     dataset = generate_initial_dataset(CONFIG.model_copy(update={"reference_date": NOW.date()}))
     rename_skills(dataset, "Original")
 

@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 
 from neo4j import Session
 
+from graphrag.audit import AuditEventType as Kind, AuditOutcome as Outcome, AuditReason as Reason, AuditRecorder
 from graphrag.constraints import verify_identity_constraints
 from graphrag.ingestion import (
     DatasetIngestionError, IngestionSummary, _execute_prepared, _prepare_dataset,
@@ -165,7 +166,10 @@ class OfflineController:
     """One trusted identity population, one selection stream, one build at a time."""
 
     def __init__(self, targets: Mapping[str, Target], *, namespace: str, schema_version: str,
-                 seed: int, lineage: str, clock: Callable[[], datetime]):
+                 seed: int, lineage: str, clock: Callable[[], datetime], audit: AuditRecorder):
+        if type(audit) is not AuditRecorder:
+            raise PublicationError()
+        self._audit = audit
         for key in (namespace, schema_version, lineage):
             _token(key)
         if type(seed) is not int:
@@ -235,39 +239,56 @@ class OfflineController:
 
     def reconcile_activation(self, publication_id: UUID, *, expected_revision: int) -> ActivationOutcome:
         """Resolve a lost acknowledgement. Never select or retry anything here."""
-        with self._lock:
-            if type(publication_id) is not UUID or type(expected_revision) is not int:
-                raise PublicationError()
-            selection = self._selection
+        self._validate_change(publication_id, expected_revision)
+        with self._audit.record(Kind.RECONCILE, publication_id=publication_id,
+                                expected_revision=expected_revision) as event:
+            with self._lock:
+                selection = self._selection
+                build = self._builds.get(publication_id)
             if (selection.revision == expected_revision + 1 and selection.publication is not None
                     and selection.publication.publication_id == publication_id):
-                return ActivationOutcome.CONFIRMED
-            build = self._builds.get(publication_id)
-            if (selection.revision == expected_revision and build is not None
-                    and build.publication.state is State.VERIFIED):
-                return ActivationOutcome.UNCHANGED
-            return ActivationOutcome.CONFLICT
+                result = ActivationOutcome.CONFIRMED
+            elif (selection.revision == expected_revision and build is not None
+                  and build.publication.state is State.VERIFIED):
+                result = ActivationOutcome.UNCHANGED
+            else:
+                result = ActivationOutcome.CONFLICT
+            event.finish(Outcome.SUCCESS, Reason(result.value), revision=selection.revision)
+            return result
+
+    @staticmethod
+    def _validate_change(publication_id, revision):
+        if (type(publication_id) is not UUID or not publication_id.int
+                or type(revision) is not int or revision < 0):
+            raise PublicationError()
 
     def build_candidate(self, dataset: SyntheticDataset, spec: BuildSpec, *,
                         expected_counts: dict[str, int], batch_size: int = 500) -> Candidate:
-        return self._run(dataset, spec, expected_counts, batch_size, None, None)
+        return self._run(dataset, spec, expected_counts, batch_size)
 
     def replay_candidate(self, publication_id: UUID, dataset: SyntheticDataset, spec: BuildSpec, *,
                          expected_counts: dict[str, int], batch_size: int = 500) -> Candidate:
-        if type(publication_id) is not UUID:
+        if type(publication_id) is not UUID or not publication_id.int:
             raise PublicationError()
-        return self._run(dataset, spec, expected_counts, batch_size, publication_id, None)
+        return self._run(dataset, spec, expected_counts, batch_size, replay_id=publication_id)
 
     def rebuild_retired(self, publication_id: UUID, target_id: str, dataset: SyntheticDataset, *,
                         expected_counts: dict[str, int], batch_size: int = 500) -> Candidate:
         """Rebuild approved content on a new target with its original source deadline."""
-        old = self.publication(publication_id)
-        if old.state is not State.RETIRED:
+        if type(publication_id) is not UUID or not publication_id.int:
             raise PublicationError()
-        spec = BuildSpec(target_id=target_id, namespace=old.namespace, schema_version=old.schema_version,
-                         seed=self._source[2], lineage=self._source[3], reference_date=old.reference_date,
-                         observed_at=old.observed_at, valid_until=old.valid_until)
-        return self._run(dataset, spec, expected_counts, batch_size, None, old.input_sha256)
+        with self._audit.record(Kind.REBUILD, previous_id=publication_id) as event:
+            try:
+                old = self.publication(publication_id)
+                if old.state is not State.RETIRED:
+                    raise PublicationError()
+            except PublicationError:
+                event.finish(Outcome.DENIED, Reason.PUBLICATION)
+                raise
+            spec = BuildSpec(target_id=target_id, namespace=old.namespace, schema_version=old.schema_version,
+                             seed=self._source[2], lineage=self._source[3], reference_date=old.reference_date,
+                             observed_at=old.observed_at, valid_until=old.valid_until)
+            return self._attempt(event, dataset, spec, expected_counts, batch_size, None, old.input_sha256)
 
     def _reserve(self, publication: Publication, replay: bool) -> bool:
         key = publication.publication_id
@@ -289,7 +310,28 @@ class OfflineController:
             return writes_started
 
     def _run(self, dataset: SyntheticDataset, spec: BuildSpec, counts: dict[str, int],
-             batch_size: int, replay_id: UUID | None, original_digest: str | None) -> Candidate:
+             batch_size: int, *, replay_id: UUID | None = None) -> Candidate:
+        kind = Kind.REPLAY if replay_id else Kind.BUILD
+        with self._audit.record(kind, publication_id=replay_id) as event:
+            return self._attempt(event, dataset, spec, counts, batch_size, replay_id, None)
+
+    def _attempt(self, event, dataset, spec, counts, batch_size, replay_id, original_digest):
+        # Reserve both outcomes before opening a writer. Early failures skip verification.
+        with self._audit.record(Kind.VERIFY) as verification:
+            verification.finish(Outcome.CANCELLED)
+            try:
+                candidate = self._build(dataset, spec, counts, batch_size, replay_id, original_digest,
+                                        event, verification)
+            except BuildError as error:
+                reason = Reason.SCHEMA if error.stage == "schema" else Reason.PUBLICATION
+                if error.ingestion:
+                    reason = Reason.DATABASE
+                event.finish(Outcome.FAILED, reason)
+                raise
+            event.finish(Outcome.SUCCESS)
+            return candidate
+
+    def _build(self, dataset, spec, counts, batch_size, replay_id, original_digest, event, verification):
         stage = "preflight"
         summary = IngestionSummary()
         reserved = False
@@ -318,6 +360,8 @@ class OfflineController:
             writes_started = self._reserve(pub, replay_id is not None)
             reserved = True
             key = pub.publication_id
+            event.finish(Outcome.UNKNOWN, publication_id=key)
+            verification.finish(Outcome.CANCELLED, publication_id=key)
             stage = "target"
             binding.check(sealed=False)
             with binding.target.writer(binding.generation) as writer:
@@ -349,6 +393,7 @@ class OfflineController:
             binding.target.seal(binding.generation)
             binding.check(sealed=True)
             stage = "verification"
+            verification.finish(Outcome.UNKNOWN)
             pub = replace(pub, state=State.VERIFYING)
             with self._lock:
                 self._builds[key] = _Build(pub)
@@ -358,6 +403,7 @@ class OfflineController:
                                     len(snapshot.nodes), len(snapshot.edges), now)
             pub = replace(pub, state=State.VERIFIED, verified_at=now)
             result = Candidate(pub, summary, evidence)
+            verification.finish(Outcome.SUCCESS)
             return result
         except Exception as exc:
             if failure is not None and not isinstance(exc, DatasetIngestionError):
@@ -418,6 +464,19 @@ class OfflineController:
 
     def activate(self, publication_id: UUID, *, expected_revision: int) -> Publication:
         """Compare and swap. No external callbacks run inside the control lock except the clock."""
+        self._validate_change(publication_id, expected_revision)
+        with self._audit.record(Kind.ACTIVATE, publication_id=publication_id,
+                                expected_revision=expected_revision) as event:
+            event.finish(Outcome.UNKNOWN, Reason.PUBLICATION)
+            try:
+                active = self._activate(publication_id, expected_revision)
+            except PublicationError:
+                event.finish(Outcome.DENIED, Reason.PUBLICATION)
+                raise
+            event.finish(Outcome.SUCCESS, revision=expected_revision + 1)
+            return active
+
+    def _activate(self, publication_id: UUID, expected_revision: int) -> Publication:
         with self._lock:
             self._check_revision(expected_revision)
             build = self._builds.get(publication_id) if type(publication_id) is UUID else None
@@ -437,11 +496,21 @@ class OfflineController:
             return active
 
     def withdraw(self, *, expected_revision: int) -> None:
-        with self._lock:
-            self._check_revision(expected_revision)
-            if self._selection.publication is None:
-                raise PublicationError()
-            self._select(None)
+        if type(expected_revision) is not int or expected_revision < 0:
+            raise PublicationError()
+        with self._audit.record(Kind.WITHDRAW, expected_revision=expected_revision) as event:
+            event.finish(Outcome.UNKNOWN, Reason.PUBLICATION)
+            try:
+                with self._lock:
+                    self._check_revision(expected_revision)
+                    prior = self._selection.publication
+                    if prior is None:
+                        raise PublicationError()
+                    self._select(None)
+            except PublicationError:
+                event.finish(Outcome.DENIED, Reason.PUBLICATION)
+                raise
+            event.finish(Outcome.SUCCESS, publication_id=prior.publication_id, revision=expected_revision + 1)
 
     def _check_revision(self, revision: int) -> None:
         if type(revision) is not int or self._selection.revision != revision:

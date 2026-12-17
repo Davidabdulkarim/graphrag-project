@@ -106,7 +106,7 @@ class AuditEvent:
             if value is not None and (type(value) is not UUID or not value.int):
                 raise ValueError("Invalid audit correlation.")
         for value in (self.expected_revision, self.revision):
-            if value is not None and (type(value) is not int or not 0 <= value < 2**63):
+            if value is not None and (type(value) is not int or value < 0):
                 raise ValueError("Invalid audit revision.")
         for value, expected in ((self.reason, AuditReason), (self.purpose, AccessPurpose),
                                 (self.operation, Operation), (self.classification, InformationClass)):
@@ -190,7 +190,8 @@ class AuditRecorder:
                             "expected_revision", "purpose", "operation", "classification"}:
             raise ValueError("Invalid audit field.")
         ticket = _Reservation(AuditEvent(kind, self.reference, AuditOutcome.UNKNOWN, **fields))
-        protective = kind in (AuditEventType.WITHDRAW, AuditEventType.CLOSE, AuditEventType.RESET)
+        protective = kind in (AuditEventType.WITHDRAW, AuditEventType.CLOSE, AuditEventType.RESET,
+                              AuditEventType.RECONCILE)
         reserved = self._journal._reserve(protective)
         try:
             yield ticket
