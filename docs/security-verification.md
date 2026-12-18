@@ -60,3 +60,21 @@ for SV09–11, [audit matrix](audit-acceptance.md) for SV12–13 and
 gaps are independent projections, combined faults and multi-owner contention.
 The existing lifecycle adapter exercises committed employee and skill rows.
 Other operation families use focused transaction doubles.
+
+## Independent projections (SV01–08)
+
+[Published requests](../tests/test_security_projections.py) exercise each of
+the five subjects against every operation using explicit allowed names and
+field assertions. Alice is the employee target, Atlas the project and
+Engineering the department. Directory access in these fixtures requires the
+independently assigned Employee role. Restricted views can be empty, for
+example Clara's ownership without a roster grant. Eva receives no business
+rows. In the mixed-role case Bob cannot combine HR placement and delivery
+matching in one purpose.
+
+The paired roster test fixes only the random citation nonce and compares the
+entire authorized answer and every accepted outbound history. Another pair
+varies client industry, unapproved clients, skill assessments and candidate
+rows. Equality includes truncation and classification. Duplicate identities,
+competing singleton edges and incomplete requirements are separate integrity
+cases in the [authorization suite](../tests/test_authorization.py).
