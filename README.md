@@ -131,6 +131,8 @@ With a local Docker daemon and Docker Compose v2, run `python scripts/run_neo4j_
 
 ## Documentation
 
+- [Phase 6 security acceptance](docs/security-phase-6-acceptance.md) records the reviewed revision, remaining manual checks and [deployment requirements](docs/enterprise-deployment-readiness.md).
+
 - [Performance and resource budgets](docs/performance-and-resource-budgets.md) covers enterprise retry admission, active time and offline benchmarks. See the [WP6.7 acceptance matrix](docs/performance-acceptance.md) for reproduction and remaining deployment checks.
 - [Audit and configuration operations](docs/audit-and-configuration.md) explains required recorder injection, revision ownership and journal saturation. See the [WP6.6 offline acceptance matrix](docs/audit-acceptance.md) for verification.
 - [Neo4j ingestion guide](docs/neo4j-ingestion.md) covers architecture, configuration, CLI and Python usage, failure recovery, security boundaries, and testing.

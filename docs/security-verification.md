@@ -8,7 +8,7 @@ selection in SV03–06. V4 is PARTIAL until both manual runs are recorded.
 Other controls are NOT_APPLICABLE at V4 because the harness has no authentic
 enterprise identity, provider, operator or deployment. V5 covers every row.
 V6 is DEPLOYMENT_REQUIRED throughout. Review and final status are recorded
-separately from these control definitions.
+in the [Phase 6 acceptance record](security-phase-6-acceptance.md).
 
 ## Control inventory
 
@@ -56,9 +56,9 @@ not production entitlements.
 
 Retain the detailed [database matrix](database-governance-acceptance.md)
 for SV09–11, [audit matrix](audit-acceptance.md) for SV12–13 and
-[performance matrix](performance-acceptance.md) for SV14–15. The initial
-gaps are independent projections, combined faults and multi-owner contention.
-The existing lifecycle adapter exercises committed employee and skill rows.
+[performance matrix](performance-acceptance.md) for SV14–15. The following
+sections address independent projections, combined faults and multi-owner contention.
+The lifecycle adapter exercises committed employee, skill and placement rows.
 Other operation families use focused transaction doubles.
 
 ## Independent projections (SV01–08)
@@ -99,6 +99,7 @@ projections. It does not execute Cypher.
 | F10 | Rebuild retired content and reauthorize previous focus on a new pin. Deny after withdrawal | [Switch and rollback](../tests/test_published_retrieval.py) |
 | F11 | Reject suppressed session failures, preserve interrupts and deny partial release after withdrawal | [Session cleanup](../tests/test_published_retrieval.py), [budget exhaustion](../tests/test_resource_budgets.py) |
 | F12 | Expire authority or active time during audit. Preserve completed work and record blocked delivery when capacity permits | [Audit](../tests/test_conversation_audit.py), [release](../tests/test_resource_budgets.py) |
+| F13 | Expire a grant, identity, publication or processing approval during policy evaluation. Block the affected query, charge or answer | [Post-policy expiry](../tests/test_security_failures.py) |
 
 The [conversation tests](../tests/test_enterprise_conversation.py) additionally
 exercise external disclosure of restricted history, C3/C4 and unknown inputs,

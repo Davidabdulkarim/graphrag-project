@@ -1,5 +1,8 @@
 # Database governance acceptance
 
+See the [Phase 6 verification record](security-phase-6-acceptance.md) for
+the reviewed candidate, cross-control findings and outstanding evidence.
+
 WP6.5 covers the synthetic, single-process integration specified by [ADR 0008](adr/0008-database-and-publication-governance.md). The [operations guide](database-governance-operations.md) describes the recovery decisions. This matrix records the guarantees exercised offline and the remaining conditions for deployment.
 
 ## Offline verification matrix

@@ -1,5 +1,8 @@
 # WP6.7 offline acceptance
 
+See the [Phase 6 verification record](security-phase-6-acceptance.md) for
+the reviewed candidate, cross-control findings and outstanding evidence.
+
 Use the [budget catalogue and results](performance-and-resource-budgets.md)
 with [ADR 0010](adr/0010-performance-and-resource-budgets.md). The following
 checks use synthetic inputs and never require production credentials.

@@ -1,5 +1,8 @@
 # Authorization acceptance catalog
 
+See the [Phase 6 verification record](security-phase-6-acceptance.md) for
+the reviewed candidate, cross-control findings and outstanding evidence.
+
 These synthetic decisions specify the [WP6.1 policy](information-policy.md) under [ADR 0004](adr/0004-security-architecture.md). See [WP6.3 verification](#wp63-verification) for executable coverage.
 
 ## Fixture
