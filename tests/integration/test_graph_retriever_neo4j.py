@@ -123,6 +123,8 @@ def test_authorized_discovery_and_staffing_before_limits(constrained_graph):
     )
     names = api.suggest_entities("Employee", "Ada").value
     assert [row.identity.business_id for row in names.candidates] == [prefix + "2001"]
+    projects_found = api.suggest_entities("Project", "Atlas").value
+    assert [row.identity.business_id for row in projects_found.candidates] == [prefix + "p"]
     roster = api.get_project_staffing(prefix + "p").value
     assert [row.employee.employee_id for row in roster.assignments] == [prefix + "2001"]
     assert not roster.truncated
@@ -281,10 +283,25 @@ def test_imported_fixture_continues_after_cleanup_errors(cleanup_dataset, body_f
     ]
 
 
-def _operators(plan):
-    yield plan["operatorType"].split("@")[0]
+def _plan_nodes(plan):
+    yield plan
     for child in plan.get("children", ()):
-        yield from _operators(child)
+        yield from _plan_nodes(child)
+
+
+def _profile_totals(plans):
+    nodes = [node for plan in plans for node in _plan_nodes(plan)]
+    operators = sorted({node["operatorType"].split("@")[0] for node in nodes})
+    hits = [node.get("dbHits") for node in nodes]
+    return operators, sum(hits) if all(type(n) is int and n >= 0 for n in hits) else "unavailable"
+
+
+@pytest.mark.neo4j_offline
+def test_profile_aggregates_complete_plans_only():
+    leaf = {"operatorType": "NodeUniqueIndexSeek@neo4j", "dbHits": 3}
+    root = {"operatorType": "ProduceResults", "children": [leaf], "dbHits": 0}
+    assert _profile_totals([root, leaf]) == (["NodeUniqueIndexSeek", "ProduceResults"], 6)
+    assert _profile_totals([root, {"operatorType": "Limit"}])[1] == "unavailable"
 
 
 @pytest.fixture(autouse=True)
@@ -303,6 +320,8 @@ def profile_retrieval(request, monkeypatch):
         retrieval._EMPLOYEE_ANCHOR: "employee",
         retrieval._NAME_SCAN_QUERIES["Employee"]: "employee_names",
         retrieval._NAME_SCAN_QUERIES["Project"]: "project_names",
+        retrieval._name_scan_query("Employee", scoped=True): "scoped_employee_names",
+        retrieval._name_scan_query("Project", scoped=True): "scoped_project_names",
         retrieval._OWNERS: "owners",
         retrieval._MANAGERS: "managers",
         retrieval._ASSIGNMENTS: "assignments",
@@ -331,17 +350,17 @@ def profile_retrieval(request, monkeypatch):
         result = original(tx, "PROFILE " + query, *args, **kwargs)
         records = list(result)
         plan = result.consume().profile
-        samples.append((queries[query], len(records), (perf_counter() - start) * 1000, set(_operators(plan))))
+        samples.append((queries[query], len(records), (perf_counter() - start) * 1000, plan))
         return iter(records)
 
     monkeypatch.setattr(ManagedTransaction, "run", run)
     yield
     for name in sorted({sample[0] for sample in samples}):
-        selected = [(rows, ms, ops) for query_name, rows, ms, ops in samples if query_name == name]
-        operators = sorted(set().union(*(ops for _, _, ops in selected)))
+        selected = [(rows, ms, plan) for query_name, rows, ms, plan in samples if query_name == name]
+        operators, hits = _profile_totals(plan for _, _, plan in selected)
         print(
             f"PROFILE {request.node.name} {name} calls={len(selected)} "
-            f"rows={sum(rows for rows, _, _ in selected)} "
+            f"rows={sum(rows for rows, _, _ in selected)} db_hits={hits} "
             f"ms={sum(ms for _, ms, _ in selected):.1f} operators={','.join(operators)}"
         )
 

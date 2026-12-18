@@ -77,6 +77,7 @@ def test_hidden_rows_do_not_consume_staffing_budget(count):
     assert [a.employee.employee_id for a in expected.assignments] == keys[:100]
     assert expected.truncated == (count > 100)
 
+
 @pytest.mark.parametrize("stage", [Kind.IDENTITY, Kind.PROVIDER_STEP, Kind.QUESTION])
 def test_active_time_includes_authentication_provider_and_journal(monkeypatch, stage):
     store, audit = recorder()
@@ -152,6 +153,7 @@ def test_batch_size_does_not_change_verified_content():
         results.append((result.publication.input_sha256, graph.writes))
     assert len({digest for digest, _ in results}) == 1
     assert results[0][1] > results[1][1] >= results[2][1]
+
 
 def test_exhausted_second_read_cannot_release_partial_answer():
     journal, audit = recorder()

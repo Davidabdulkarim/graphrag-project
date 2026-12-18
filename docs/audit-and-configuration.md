@@ -4,6 +4,11 @@
 
 ## Establish a governed integration
 
+The [resource budgets](performance-and-resource-budgets.md) distinguish
+`resource_limit` (enterprise work or active time exhausted) from `capacity`
+(audit reservation unavailable). A successful question followed by a blocked
+release is not evidence that the caller received the answer.
+
 The trusted integration allocates capacity and supplies centrally assigned positive integer versions. Keep the mapping of these versions to reviewed settings and policy releases outside the journal. Record both changes and reversions with a new configuration version. A reference is an assertion, not a content hash or proof of approval.
 
 ```python

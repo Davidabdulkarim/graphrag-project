@@ -166,6 +166,12 @@ Both operations return immutable candidates with a typed business identity, an e
 
 Each operation uses `Session.execute_read()` with a callback configured by `neo4j.unit_of_work(timeout=5.0)`. It consumes records within that callback and leaves the session and driver open for the caller. A database failure raises a sanitized `RetrievalError` without returning partial results. The operations run fixed, parameterized read statements with explicit projections. Caller and database privileges govern authorization. Managed read mode, sanitized errors, and explicit projections do not control driver logging or warnings. [Neo4j managed transactions](https://neo4j.com/docs/python-manual/current/transactions/)
 
+The [enterprise resource contract](performance-and-resource-budgets.md#enterprise-admission-and-selection)
+limits callback work separately for each schema check and data read. The
+[profiling procedure](performance-acceptance.md#optional-isolated-profile)
+includes scoped employee and project discovery. Plans and row counts measure
+different work from the offline Python allocation benchmark.
+
 The single name-scan statement counts all projected physical rows toward the limit. Python counts valid exact IDs across those rows, including rows with unreadable or oversized names. The server projects IDs through 7,680 code points and Python enforces the existing 7,680-byte UTF-8 limit. The scan projects exact-label membership as a Boolean and returns only valid enum values for project status. Across 1,001 rows, the worst-case projected UTF-8 string values total 43,051,008 bytes for employees and 34,859,825 bytes for projects. The corresponding compact PackStream record bounds are 43,143,100 and 34,911,877 bytes, excluding transport framing, protocol summaries, and Python object overhead.
 
 An unreadable required name property excludes the row from text matching. When all required name properties are strings, the scan treats an oversized name as unresolved in both name modes, regardless of the other name part's text. A confirmed text match already accounts for all rows in its duplicate-ID group, so an oversized peer in that group does not trigger the limit. Other unresolved name overflow triggers `search_limit`. A matching employee whose oversized title is the only omitted value still counts as usable for ranking and truncation. Title overflow triggers the limit only when that otherwise usable candidate ranks in the first 10. Normal issue reporting and result statuses apply after these limit checks.

@@ -149,3 +149,75 @@ time after final authority verification, including after the question audit
 write. Expiry at that last boundary clears focus and records a blocked
 release with reason `resource_limit`. Previous requests remain charged.
 These are cooperative checks. They do not interrupt a blocking dependency.
+
+## Final comparison
+
+Runtime cc152dd, same environment and three-run protocol as the baseline.
+All measured read probes retained the same callback, snapshot, statement,
+row and generation-check counts. Each had one data callback and one snapshot.
+The following table reports the original final series, including outliers.
+
+| Scenario | Median µs | p95 µs | Peak bytes |
+| --- | ---: | ---: | ---: |
+| B01.identity | 24 | 34 | 7078 |
+| B02.authority.50 | 11 | 14 | 3282 |
+| B02.authority.500 | 11 | 12 | 3282 |
+| B02.authority.5000 | 15 | 18 | 3282 |
+| B03.resolve_entity.50 | 265 | 281 | 11364 |
+| B04.suggest_entities.50 | 606 | 725 | 31515 |
+| B04.suggest_entities.999 | 5938 | 6619 | 390975 |
+| B04.suggest_entities.1000 | 5883 | 6389 | 390587 |
+| B04.suggest_entities.1001 | 1166 | 1404 | 80069 |
+| B03.get_employee_projects.50 | 306 | 399 | 12702 |
+| B05.get_employee_skills.50 | 639 | 729 | 39284 |
+| B05.get_employee_skills.500 | 3104 | 3431 | 67798 |
+| B05.get_employee_skills.5000 | 26414 | 28324 | 67628 |
+| B03.get_employee_technologies.50 | 284 | 313 | 12570 |
+| B03.get_management_chain.50 | 285 | 342 | 13252 |
+| B05.get_direct_reports.50 | 660 | 792 | 43092 |
+| B05.get_direct_reports.500 | 3411 | 3909 | 139024 |
+| B05.get_direct_reports.5000 | 33494 | 38564 | 1244886 |
+| B03.get_employee_organization.50 | 295 | 348 | 14708 |
+| B03.get_department_organization.50 | 331 | 377 | 17660 |
+| B05.get_project_staffing.50 | 927 | 1317 | 48360 |
+| B05.get_project_staffing.500 | 3525 | 4141 | 83350 |
+| B05.get_project_staffing.5000 | 28401 | 31607 | 83292 |
+| B05.get_project_dependencies.50 | 672 | 794 | 44552 |
+| B05.get_project_dependencies.500 | 3576 | 4213 | 170978 |
+| B05.get_project_dependencies.5000 | 34094 | 37932 | 1768244 |
+| B03.get_project_context.50 | 367 | 504 | 18306 |
+| B06.get_recorded_skill_coverage.50 | 826 | 1121 | 49120 |
+| B06.get_recorded_skill_coverage.500 | 4381 | 5523 | 134996 |
+| B06.get_recorded_skill_coverage.5000 | 39281 | 43096 | 1306078 |
+| B07.binding | 18 | 20 | 2638 |
+| B08.initial | 3813 | 5871 | 119007 |
+| B09.followup | 4072 | 4956 | 120663 |
+| B09.revoked | 621 | 734 | 32312 |
+| B10.audit.10 | 135 | 143 | 6660 |
+| B10.audit.100 | 1192 | 1354 | 35116 |
+| B10.audit.1000 | 12738 | 15483 | 320296 |
+| B11.build.100 | 19781 | – | 1020749 |
+| B11.build.500 | 20402 | – | 1020807 |
+| B11.build.1000 | 20141 | – | 1020807 |
+| B11.replay.500 | 23388 | – | 923224 |
+| B12.rollback.500 | 21496 | – | 926774 |
+
+At 5000 generated identifiers, peak traced allocations fell by 97.3% for
+employee skills, 97.2% for staffing and 57.6% for direct reports. Team
+construction still scales with supervised identities. Evaluating authority
+with 5000 additional current projects and no restrictions used 3282 bytes
+versus 657234 before. This measures a decision on an existing snapshot.
+Restricted populations still require filtering.
+
+No median latency or allocation increase crossed its investigation threshold.
+Two p95 values did. Staffing at 50 rose from 1030 to 1317 µs and the initial
+question from 4104 to 5871 µs. Three additional isolated runs of the same
+measurement functions yielded median p95 values of 904 and 4306 µs respectively.
+Neither increase reproduced above the threshold. Retain the original values
+for future comparison. These samples cannot establish a production tail bound.
+
+The 89-entity, 484-relationship import had about 1.02 MB peak traced
+allocations at each batch size. The small fixture does not distinguish all
+batch splits. A separate 160-employee configuration tests actual write-count
+changes and digest equality. Retain 500 as the transfer default.
+See [acceptance and deployment boundaries](performance-acceptance.md).
