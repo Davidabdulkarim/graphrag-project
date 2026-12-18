@@ -279,6 +279,27 @@ def test_private_employee_placement_is_scoped_to_hr_and_excluded_from_directory_
     assert not api.get_department_organization("Engineering").value.members
 
 
+def test_department_hidden_and_inactive_rows_do_not_consume_visible_slots():
+    context, facts = setup_authority()
+    rows = data()
+    rows[g._DEPARTMENT_OFFICES] = [_related(node("Office", "office", city="Oslo", country="NO"))]
+    facts = replace(facts, memberships=facts.memberships | {Assignment("Beacon", DAY, DAY)})
+
+    def department():
+        api, _, _ = reader((context, facts), rows)
+        return api.get_department_organization("Engineering").value
+
+    expected = department()
+    assert len(expected.members) == len(expected.offices) == len(expected.projects) == 1
+    for i in range(150):
+        key = f"A{i:03}"
+        rows[g._DEPARTMENT_MEMBERS].append(_related(_employee(key)))
+        rows[g._DEPARTMENT_OFFICES].append(_related(node("Office", key, city="Oslo", country="NO")))
+        rows[g._DEPARTMENT_PROJECTS].append(_related(node("Project", key, status="active")))
+    rows[g._DEPARTMENT_PROJECTS].append(_related(node("Project", "Beacon", status="cancelled")))
+    assert department() == expected
+
+
 def test_self_visibility_does_not_publish_placement():
     context, facts = setup_authority()
     api, _, _ = reader((context, replace(facts, directory=facts.directory - {"Alice"})))

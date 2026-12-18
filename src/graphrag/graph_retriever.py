@@ -1203,20 +1203,28 @@ def get_employee_organization(session: Session, employee_id: str) -> EmployeeOrg
 def _department_endpoints(
     tx: ManagedTransaction, query: str, token: str, label: EntityType, issues: Counter[IssueCode], *fields: str,
     rejected: set[str], collection: str, include: _Include,
-    current_only: bool = False,
+    current_only: bool = False, leader: _Fields | None = None,
 ) -> tuple[list[_Fields], bool]:
-    endpoints = []
-    seen_edge = False
-    for edge in _grouped_edges(tx, query, token):
-        seen_edge = True
-        if _checked_endpoint(edge, label, issues, *fields):
+    seen_edge = leader_found = False
+
+    def eligible_endpoints():
+        nonlocal seen_edge, leader_found
+        for edge in _grouped_edges(tx, query, token):
+            seen_edge = True
+            if not _checked_endpoint(edge, label, issues, *fields):
+                rejected.add(collection)
+                continue
             if current_only and edge.endpoint["status"] not in (ProjectStatus.ACTIVE, ProjectStatus.PLANNED):
                 continue
             if include(collection, edge.endpoint["id"]):
-                endpoints.append(edge.endpoint)
-        else:
-            rejected.add(collection)
-    endpoints.sort(key=lambda node: node["id"])
+                # Membership is about the entire eligible set, including rows beyond the cutoff.
+                if leader is not None and edge.endpoint["token"] == leader["token"]:
+                    leader_found = True
+                yield edge.endpoint
+
+    endpoints = nsmallest(_RESULT_LIMIT + 1, eligible_endpoints(), key=lambda node: node["id"])
+    if leader is not None and not leader_found:
+        issues[IssueCode.LEADER_MEMBERSHIP_MISMATCH] += 1
     return endpoints, seen_edge
 
 
@@ -1239,7 +1247,8 @@ def _department_organization(
         rejected=rejected, collection="leader",
     )
     members, _ = _department_endpoints(
-        tx, _DEPARTMENT_MEMBERS, token, "Employee", issues, *_EMPLOYEE_FIELDS, rejected=rejected, collection="members", include=include,
+        tx, _DEPARTMENT_MEMBERS, token, "Employee", issues, *_EMPLOYEE_FIELDS,
+        rejected=rejected, collection="members", include=include, leader=leader_node,
     )
     offices, seen_office = _department_endpoints(
         tx, _DEPARTMENT_OFFICES, token, "Office", issues, *_OFFICE_FIELDS, rejected=rejected, collection="offices", include=include,
@@ -1256,8 +1265,6 @@ def _department_organization(
         leader = DepartmentLeader(
             _employee(leader_node), _edge("Employee", leader_node["id"], "LEADS", "Department", department_id),
         )
-        if not any(member["token"] == leader_node["token"] for member in members):
-            issues[IssueCode.LEADER_MEMBERSHIP_MISMATCH] += 1
 
     return DepartmentOrganizationResult(
         lookup, department, leader,

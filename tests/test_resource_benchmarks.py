@@ -87,6 +87,14 @@ def test_read_inventory_and_work_counts(bench):
     assert operations == set(Operation)
 
 
+def test_streamed_department_consumes_all_rows_and_preserves_leader(bench):
+    counts = {"rows": 0, "statements": 0}
+    result = bench.prepare_read("get_department_organization", 500, counts, stream_members=True)().value
+    assert counts["rows"] == 503 and counts["statements"] == 5
+    assert result.members_truncated and result.leader.employee.employee_id == "X00499"
+    assert [item.employee.employee_id for item in result.members] == [f"X{i:05}" for i in range(100)]
+
+
 def test_separate_lifetimes(bench):
     assert bench.journal(3)() == 1
     assert bench.question("initial")()

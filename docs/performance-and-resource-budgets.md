@@ -134,10 +134,11 @@ propagates through it, including schema exhaustion. The error cannot select
 partial database recovery. Driver scheduling before the callback is outside
 this counter. Local reads retain their existing retry behavior.
 
-Skills, employee projects and technologies, staffing and direct reports
-retain at most the first 101 eligible items by stable ID order during
-selection. All rows still undergo validation. Manager membership is checked
-even beyond the visible prefix. Database work, department endpoint lists,
+Skills, employee projects and technologies, staffing, direct reports and
+department members, offices and projects retain at most 101 eligible items
+per collection in stable ID order during selection. All rows still undergo
+validation. Manager and leader membership are checked even beyond the
+visible prefix. Database work, driver buffering,
 name search populations and snapshot construction can still scale with
 input size. Immutable current projects are reused only when no restriction
 applies. No permission decision is cached across checks.
@@ -229,3 +230,25 @@ allocations at each batch size. The small fixture does not distinguish all
 batch splits. A separate 160-employee configuration tests actual write-count
 changes and digest equality. Retain 500 as the transfer default.
 See [acceptance and deployment boundaries](performance-acceptance.md).
+
+## Review follow-up for streamed department membership
+
+B13 adds three scenarios to the original 42. The B03 department case varies
+the directory while returning one member. B13 generates the member rows
+during iteration in shuffled order (seed 92). The leader has the highest ID.
+Keep offices and projects fixed. Compare the same B13 harness against
+runtime 395ba61 and the bounded department selector. The table shows medians
+of three fresh processes per version with 30 timed operations per size and
+separate allocation tracing, running B13 alone.
+
+| Members | Median µs before / after | p95 µs before / after | Peak bytes before / after |
+| ---: | ---: | ---: | ---: |
+| 50 | 708 / 702 | 791 / 773 | 58,358 / 62,046 |
+| 500 | 2,829 / 2,818 | 3,313 / 3,178 | 264,548 / 109,341 |
+| 5,000 | 23,260 / 21,667 | 25,893 / 23,028 | 2,115,964 / 109,225 |
+
+The small case adds heap bookkeeping. At 5000 members peak traced allocations
+fell by 94.8%. Both versions consumed every member plus three other rows in
+five statements with seven generation checks, one snapshot and one data
+callback. These figures cover synthetic Python objects, excluding the
+prepared authority snapshot, prebuilt identifiers and any live driver.

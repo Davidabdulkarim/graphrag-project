@@ -7,7 +7,7 @@ checks use synthetic inputs and never require production credentials.
 | Control | Expected result | Permanent evidence |
 | --- | --- | --- |
 | A1 | Keep input, provider, evidence, work and time limits independent | [Chat](../tests/test_chatbot.py), [evidence](../tests/test_qa_evidence.py), [enterprise](../tests/test_enterprise_conversation.py) |
-| B1 | Separate preparation, warmup, timed work and tracing. Exercise all 13 operations | [Harness tests](../tests/test_resource_benchmarks.py), [B01–B12](../scripts/benchmark_resources.py) |
+| B1 | Separate preparation, warmup, timed work and tracing. Refuse existing traces. Exercise all 13 operations including streamed department membership | [Harness tests](../tests/test_resource_benchmarks.py), [B01–B13](../scripts/benchmark_resources.py) |
 | C1 | Three attempts per schema or logical read, fresh snapshots, one retrieval event. No authority or query work on the fourth attempt | [Admission](../tests/test_resource_budgets.py), [logical retries](../tests/test_conversation_audit.py) |
 | C2 | Preserve ordering, truncation, duplicate detection and manager checks beyond the cutoff. Hidden employees consume no visible slots | [Selection](../tests/test_graph_retriever.py), [scope](../tests/test_reporting_scope.py), [authorization](../tests/test_authorization.py), [paired workloads](../tests/test_resource_budgets.py) |
 | C3 | Expiry stops publication selection, retries, new statements, streaming and release. A completed retrieval retains its outcome when audit delays delivery | [Controlled clock and injected delays](../tests/test_resource_budgets.py) |

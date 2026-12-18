@@ -12,6 +12,7 @@ from dataclasses import replace
 from functools import partial
 from importlib.metadata import version
 from pathlib import Path
+from random import Random
 from statistics import median
 from time import perf_counter_ns
 
@@ -82,7 +83,7 @@ def authority(size):
     return lambda: auth.decide((context, facts), auth.Op.SKILLS, "Alice")
 
 
-def prepare_read(name, size, counts=None):
+def prepare_read(name, size, counts=None, *, stream_members=False):
     rows = auth.data()
     ids = [f"X{i:05}" for i in range(size)]
     reports = name == "get_direct_reports"
@@ -97,7 +98,12 @@ def prepare_read(name, size, counts=None):
         facts = replace(facts, candidates=frozenset(("Atlas", k) for k in ids))
     else:
         context, facts = auth.setup_authority()
-        if name == "get_project_staffing":
+        if stream_members:
+            # Build each endpoint during consumption so retained rows count toward peak memory.
+            rows[graph._DEPARTMENT_LEADER] = [auth._related(auth._employee(ids[-1]))]
+            Random(ingest.CONFIG.seed).shuffle(ids)
+            rows[graph._DEPARTMENT_MEMBERS] = (auth._related(auth._employee(k)) for k in ids)
+        elif name == "get_project_staffing":
             rows[graph._ASSIGNMENTS] = [auth._assignment(k) for k in ids]
         elif name == "get_project_dependencies":
             rows[graph._PREREQUISITES] = [
@@ -244,6 +250,11 @@ def scenarios():
         group = "B12" if mode == "rollback" else "B11"
         yield f"{group}.{mode}.{batch}", partial(lifecycle, dataset, counts, batch, mode), 5, {
             "entities": len(dataset.entities), "relationships": len(dataset.relationships)}
+    for size in SIZES:
+        prepare = partial(prepare_read, "get_department_organization", size, stream_members=True)
+        counters = {"rows": 0, "statements": 0}
+        prepare(counters)()
+        yield f"B13.department_members.{size}", prepare, 30, counters
 
 
 def main():
