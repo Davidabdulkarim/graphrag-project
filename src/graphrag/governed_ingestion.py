@@ -336,6 +336,7 @@ class OfflineController:
         summary = IngestionSummary()
         reserved = False
         failure = None
+        writer_error = None
         retryable = False
         result = None
         try:
@@ -365,28 +366,31 @@ class OfflineController:
             stage = "target"
             binding.check(sealed=False)
             with binding.target.writer(binding.generation) as writer:
-                stage = "schema"
-                writer.execute_read(verify_identity_constraints)
-                stage = "contents"
-                if not writes_started:
-                    writer.execute_read(_reconcile, _Snapshot((), ()))
-                else:
-                    writer.execute_read(_reconcile, snapshot, partial=True)
-                stage = "target"
-                if _generation(binding.target) != binding.generation:
-                    raise PublicationError()
-                self._fresh(pub)
-                stage = "ingestion"
-                writes_started = True
                 try:
+                    stage = "schema"
+                    writer.execute_read(verify_identity_constraints)
+                    stage = "contents"
+                    if not writes_started:
+                        writer.execute_read(_reconcile, _Snapshot((), ()))
+                    else:
+                        writer.execute_read(_reconcile, snapshot, partial=True)
+                    stage = "target"
+                    if _generation(binding.target) != binding.generation:
+                        raise PublicationError()
+                    self._fresh(pub)
+                    stage = "ingestion"
+                    writes_started = True
                     summary = _execute_prepared(writer, nodes, edges, batch_size)
-                except DatasetIngestionError as exc:
-                    # Preserve progress even when the adapter raises a second error on exit.
-                    failure = _safe_failure(exc)
-                    summary = failure.confirmed
+                except BaseException as exc:
+                    # Only propagation of this exact error preserves the original stage.
+                    writer_error = exc
+                    if stage == "ingestion" and isinstance(exc, DatasetIngestionError):
+                        failure = _safe_failure(exc)
+                        summary = failure.confirmed
                     raise
                 stage = "cleanup"
-            if stage != "cleanup":
+            if writer_error is not None:  # The writer suppressed the failure.
+                stage = "cleanup"
                 raise PublicationError()
             stage = "seal"
             binding.check(sealed=False)
@@ -406,11 +410,8 @@ class OfflineController:
             verification.finish(Outcome.SUCCESS)
             return result
         except Exception as exc:
-            if failure is not None and not isinstance(exc, DatasetIngestionError):
+            if writer_error is not None and exc is not writer_error:
                 stage = "cleanup"
-            elif isinstance(exc, DatasetIngestionError):
-                failure = _safe_failure(exc)
-                summary = failure.confirmed
             batch_failure = stage == "ingestion" and failure is not None and failure.failure_category == "database"
             if reserved and (stage == "schema" or batch_failure):
                 try:

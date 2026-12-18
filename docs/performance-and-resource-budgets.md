@@ -18,6 +18,11 @@ Bytes for text refer to UTF-8. Limits reset at the stated ownership boundary.
 | Journal lifetime | Constructor capacity in permanently claimed slots | Refuse admission, account for loss, preserve withdrawal and cleanup. Audit tests |
 | Controlled import | 500 records per batch by default | Batch size controls transfer. Preparation and reconciliation retain dataset-scale state. Ingestion tests |
 
+Clarification replies pass the question or ID byte check before classification.
+Follow-up authorization uses the same question budget. Checking an employee
+or project costs one resolution. Checking a department costs one retrieval
+and supplies no evidence for the answer.
+
 ## Measurement boundaries
 
 Track physical callbacks, statements and rows separately from scoped results.

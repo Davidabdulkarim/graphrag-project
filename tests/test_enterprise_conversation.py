@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from graphrag import graph_retriever as g, qa_tools
+from graphrag import chatbot, graph_retriever as g, qa_tools
 from graphrag.authorization import AuthorizedGraphRetriever
 from graphrag.authorization.contracts import ApprovedSummary, InformationClass as C, Product
 from graphrag.conversation import EnterpriseConversation, ConversationError
@@ -480,6 +480,51 @@ def test_unclassified_clarification_and_no_approval():
     with pytest.raises(ConversationError):
         chat.ask("?", lambda _: f"Skills of {EMP}?", script=script(Op.SKILLS, EMP))
     assert chat.remaining_requests == 20
+
+
+@pytest.mark.parametrize("mode", ["question", "selection", "id"])
+def test_oversized_clarification_never_reaches_classifier(mode):
+    classifier = Mock(return_value=C.INTERNAL)
+    chat, _, _, _, rows = environment(classify=classifier)
+    rows[g._name_scan_query("Employee", scoped=True)] = [
+        {"node": dict(rows[g._EMPLOYEE_ANCHOR][0]["node"], name_overflow=False, title_overflow=False, labels_ok=True)}
+    ] if mode == "selection" else []
+    limit = chatbot.MAX_QUESTION_BYTES if mode == "question" else chatbot.MAX_ID_BYTES
+    oversized = "å" * (limit // 2) + "x"
+    reply = Mock(side_effect=[oversized, "/cancel"])
+    with pytest.raises(ConversationError):
+        chat.ask("?" if mode == "question" else "What skills does Ada have?", reply,
+                 script=script(Op.SKILLS, "Ada", kind="full_name"))
+    assert reply.call_count == (1 if mode == "question" else 2)
+    if mode == "id":
+        assert "exact ID" in reply.call_args_list[0].args[0]
+    assert all(call.args[0] != oversized for call in classifier.call_args_list)
+
+
+def test_clarification_at_question_byte_limit_is_classified():
+    classifier = Mock(return_value=C.INTERNAL)
+    chat, *_ = environment(classify=classifier)
+    answer = f"Skills of {EMP}?".ljust(chatbot.MAX_QUESTION_BYTES)
+    assert "sql" in chat.ask("?", lambda _: answer, script=script(Op.SKILLS, EMP))
+    classifier.assert_any_call(answer)
+
+
+@pytest.mark.parametrize("topic,label,op,key,cap,anchor", [
+    ("Skills", "employee", Op.SKILLS, EMP, "MAX_RESOLUTIONS", g._EMPLOYEE_ANCHOR),
+    ("Context", "project", Op.CONTEXT, PROJECT, "MAX_RESOLUTIONS", g._PROJECT_ANCHOR),
+    ("Organization", "department", Op.DEPARTMENT, DEPT, "MAX_RETRIEVALS", g._DEPARTMENT_ANCHOR),
+], ids=["employee", "project", "department"])
+def test_followup_reauthorization_spends_question_budget(monkeypatch, topic, label, op, key, cap, anchor):
+    chat, _, _, tx, _ = environment()
+    plan = script(op, key)
+    chat.ask(f"{topic} of {key}?", unexpected, script=plan)
+    followup = f"For the same {label}, show {topic.lower()}."
+    chat.ask(followup, unexpected, script=plan)
+    tx.run.reset_mock()
+    monkeypatch.setattr(chatbot, cap, 1)
+    with pytest.raises(ConversationError):
+        chat.ask(followup, unexpected, script=plan)
+    assert sum(call.args[0] == anchor for call in tx.run.call_args_list) == 1
 
 
 def test_no_extra_resolution_without_followup_and_fresh_focus_read():

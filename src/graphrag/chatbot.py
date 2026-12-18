@@ -316,6 +316,7 @@ class _Question:
     ledger: EvidenceLedger = field(default_factory=EvidenceLedger)
     requests: int = 0
     resolutions: int = 0
+    authorization_reads: int = 0
     reads: set[tuple[str, rm.EntityIdentity]] = field(default_factory=set)
     cache: dict[_Target, rm.EntityResolutionResult] = field(default_factory=dict)
     roots: set[_Target] = field(default_factory=set)
@@ -335,6 +336,19 @@ class _Question:
     origins: dict[str, set[str]] = field(default_factory=dict)
     omissions: bool = False
     list_requested: bool = False
+
+    @property
+    def retrievals(self) -> int:
+        return len(self.reads) + self.authorization_reads
+
+    def charge_retrieval(self, key: tuple[str, rm.EntityIdentity] | None = None) -> None:
+        if self.retrievals >= MAX_RETRIEVALS:
+            raise _WorkLimit()
+        if key is None:
+            # Authorization consumes capacity without providing reusable evidence.
+            self.authorization_reads += 1
+        else:
+            self.reads.add(key)
 
     def commit_binding(self, proposed: "_Question") -> None:
         self.completed = proposed.completed
@@ -607,7 +621,7 @@ def _literal_targets(text: str) -> tuple[_Target, ...]:
 
 def _valid_text(text: str, limit: int) -> bool:
     try:
-        return bool(text.strip()) and len(text.encode("utf-8")) <= limit
+        return len(text) <= limit and bool(text.strip()) and len(text.encode("utf-8")) <= limit
     except UnicodeEncodeError:
         return False
 
@@ -1200,7 +1214,7 @@ def _continuation_cutoff(
         return None
     if min(costs) > MAX_RESOLUTIONS - question.resolutions:
         return "resolver"
-    if len(question.reads) >= MAX_RETRIEVALS:
+    if question.retrievals >= MAX_RETRIEVALS:
         return "retrieval"
     if evidence_bytes <= 0:
         return "evidence"
@@ -1574,9 +1588,7 @@ class Chat:
                 ), None)
                 duplicate = _WorkLimit(duplicate=True, incomplete=delivered_read_id is None)
                 raise duplicate
-            if len(question.reads) >= MAX_RETRIEVALS:
-                raise _WorkLimit()
-            question.reads.add(key)
+            question.charge_retrieval(key)
             anchor = identity
 
         try:
@@ -1686,7 +1698,10 @@ class Chat:
             prompt = f"No safe {intent.label} match. Enter {action} or /cancel.\nTarget: "
         expires = self._clock() + CLARIFICATION_SECONDS
         while True:
-            answer = self._read_clarification(question, prompt, reply, expires)
+            answer = self._read_clarification(question, prompt, reply, expires, limit=MAX_ID_BYTES)
+            prompt = "Invalid selection.\n" + prompt.removeprefix("Invalid selection.\n")
+            if answer is None:
+                continue
             if choices:
                 for index, (_, choice) in enumerate(choices, 1):
                     if answer.strip() == str(index):
@@ -1696,13 +1711,12 @@ class Chat:
                         if candidates:
                             tools.confirm_choice(intent.tool, result, identity)
                         return choice
-            elif _valid_text(answer, MAX_ID_BYTES) and not answer.lstrip().startswith("/"):
+            elif not answer.lstrip().startswith("/"):
                 match = _DATASET_ID.fullmatch(answer)
                 if match is None or _PREFIXES[answer[:3]] == intent.label:
                     return _Choice(_Target(intent.label, "id", answer), rm.EntityIdentity(intent.label, answer))
-            prompt = "Invalid selection.\n" + prompt.removeprefix("Invalid selection.\n")
 
-    def _read_clarification(self, question, prompt, reply, expires):
+    def _read_clarification(self, question, prompt, reply, expires, *, limit) -> str | None:
         self._time_left(question)
         started = self._clock()
         try:
@@ -1712,7 +1726,7 @@ class Chat:
             question.deadline += ended - started
         if ended >= expires:
             raise ChatError("The target clarification expired.")
-        return answer
+        return answer if _valid_text(answer, limit) else None
 
     def _verify_assertions(self, question: _Question, scope: _Scope) -> bool:
         _validate_explicit(target for assertion in scope.assertions for target in assertion)
@@ -1817,7 +1831,7 @@ class Chat:
                 result = self._reader(session).suggest(intent.label, intent.reference)
         while True:
             self._time_left(question)
-            if len(question.reads) >= MAX_RETRIEVALS:
+            if question.retrievals >= MAX_RETRIEVALS:
                 raise _WorkLimit()
             if intent.label != "Department" and question.resolutions >= MAX_RESOLUTIONS:
                 raise _WorkLimit(resource="resolver")
@@ -2005,9 +2019,9 @@ class Chat:
                 question, "Restate the full request with every intended target (for example, "
                 "Compare EMP-000001 and EMP-000002), or enter /cancel. For a project, ask for "
                 "staffing and skills to read assigned employees' skills, or ask for skill requirements.\nQuestion: ",
-                reply, self._clock() + CLARIFICATION_SECONDS,
+                reply, self._clock() + CLARIFICATION_SECONDS, limit=MAX_QUESTION_BYTES,
             )
-            scope = self._question_scope(text) if _valid_text(text, MAX_QUESTION_BYTES) else None
+            scope = self._question_scope(text) if text is not None else None
             if scope is not None:
                 _validate_explicit(_literal_targets(_authorization_text(text)))
             if scope is None or not self._verify_assertions(question, scope):
@@ -2038,7 +2052,7 @@ class Chat:
             result = self._exchange(question, revision, reply)
             if isinstance(result, str):
                 return result
-            if len(question.reads) >= MAX_RETRIEVALS:
+            if question.retrievals >= MAX_RETRIEVALS:
                 raise ChatError(_LIMIT)
             revision = result
             assert revision.correction is not None and revision.replaces is not None
@@ -2259,4 +2273,4 @@ class Chat:
                 question.completed[call.id] = replace(
                     read, members=members, members_known=not missing_assignments,
                 )
-            final_only |= len(question.reads) >= MAX_RETRIEVALS or not question.ledger.remaining_bytes
+            final_only |= question.retrievals >= MAX_RETRIEVALS or not question.ledger.remaining_bytes

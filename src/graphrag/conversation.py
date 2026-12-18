@@ -332,8 +332,11 @@ class _Turn(chatbot.Chat):
             with self._graph_session() as session:
                 reader = self._reader(session)
                 if anchor.label == "Department":
+                    self._time_left(self.question)
+                    self.question.charge_retrieval()
                     reader.read(Operation.DEPARTMENT.value, anchor.business_id)
                 else:
+                    self._charge_resolution(self.question)
                     reader.resolve(anchor.label, anchor.business_id, match_by="id")
             self.focus = (anchor,)
         return self._compatible_focus(label)
@@ -344,11 +347,13 @@ class _Turn(chatbot.Chat):
         except chatbot.ChatError:
             raise _ResourceLimit() from None
 
-    def _read_clarification(self, question, prompt, reply, expires):
+    def _read_clarification(self, question, prompt, reply, expires, *, limit):
         # Only the caller's wait pauses active time. Charge the surrounding checks.
         self.authority.check()
-        answer = super()._read_clarification(question, prompt, reply, expires)
+        answer = super()._read_clarification(question, prompt, reply, expires, limit=limit)
         self.authority.check()
+        if answer is None:
+            return None
         if answer.strip() == "/cancel":
             raise _Cancelled("Question cancelled.")
         self._record_text(answer)

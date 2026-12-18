@@ -472,6 +472,34 @@ def test_generation_change_while_opening_stops_before_writing(env):
     assert not graph.writes and not error.value.retryable
 
 
+@pytest.mark.parametrize("suppress", [False, True])
+def test_schema_failure_with_unreliable_writer_exit_is_quarantined(env, suppress):
+    service, graphs, dataset = env
+    graph = graphs["a"]
+    graph.schema = False
+    writer = graph.writer
+
+    @contextmanager
+    def broken_exit(generation):
+        try:
+            with writer(generation) as session:
+                yield session
+        except Exception:
+            if not suppress:
+                raise RuntimeError("private cleanup")
+
+    graph.writer = broken_exit
+    with pytest.raises(BuildError) as error:
+        build(service, dataset)
+    failure = error.value
+    assert graph.drained(graph.identity) and not graph.closed and not graph.writes
+    assert failure.stage == "cleanup" and not failure.retryable
+    assert service.attempts(failure.publication_id)[0].stage == "cleanup"
+    graph.writer, graph.schema = writer, True
+    with pytest.raises(BuildError):
+        service.replay_candidate(failure.publication_id, dataset, SPEC, expected_counts=COUNTS)
+
+
 def test_replay_schema_failure_on_empty_target(env):
     service, graphs, dataset = env
     graph = graphs["a"]
