@@ -1,9 +1,11 @@
 """Cross-boundary tests for pinned enterprise reads. No network resources."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import copy, deepcopy
 from dataclasses import replace
 from datetime import timedelta
+from threading import Event
 from unittest.mock import Mock
 from uuid import UUID, uuid4
 
@@ -456,6 +458,34 @@ def test_committed_placement_rechecks_grants_before_focus_reuse(stream):
     answer = chat.ask("For the same employee, show organization.", unexpected, script=plan)
     assert "Engineering" in answer and "Stockholm" not in answer and "OFF-000001" not in answer
     assert set(opened) == {targets["a"].identity} and chat.remaining_requests == 16
+
+
+@pytest.mark.parametrize("operation", ["activate", "withdraw"])
+def test_selection_change_while_reading_committed_rows(stream, operation):
+    chat, controller, targets, _, build, _, _ = stream
+    ready, resume = Event(), Event()
+    candidate = build("b") if operation == "activate" else None
+
+    def pause():
+        ready.set()
+        if not resume.wait(10):
+            raise TimeoutError()
+
+    targets["a"].after_skills = pause
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        answer = pool.submit(chat.ask, f"Skills of {EMP}?", unexpected, script=script(Op.SKILLS, EMP))
+        try:
+            assert ready.wait(10)
+            if candidate is None:
+                controller.withdraw(expected_revision=1)
+            else:
+                controller.activate(candidate, expected_revision=1)
+        finally:
+            resume.set()
+        with pytest.raises(ConversationError, match="unavailable"):
+            answer.result(timeout=10)
+    assert chat._state.focus is None and chat.remaining_requests == 19
+    assert controller.selection().revision == 2
 
 
 def test_switch_in_flight_then_rebuild_and_withdraw(stream):

@@ -37,8 +37,12 @@ def unexpected(prompt):
     pytest.fail("Unexpected clarification")
 
 
-def environment(*, roles=(E,), purpose=COLLAB, **options):
+def environment(*, roles=(E,), purpose=COLLAB, issuer=None, **options):
     context, facts = setup_authority(EMP, roles, purpose)
+    if issuer is not None:
+        owner = replace(facts.identity, issuer=issuer)
+        context = replace(context, principal=replace(context.principal, identity=owner))
+        facts = replace(facts, identity=owner)
     facts = replace(facts, directory=facts.directory | {EMP}, departments=frozenset({DEPT}),
                     current_projects=frozenset({PROJECT}), memberships=frozenset({Assignment(PROJECT, NOW.date(), NOW.date())}),
                     managed=frozenset({PROJECT}), candidates=frozenset({(PROJECT, "Erik")}),

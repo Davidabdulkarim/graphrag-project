@@ -103,3 +103,21 @@ projections. It does not execute Cypher.
 The [conversation tests](../tests/test_enterprise_conversation.py) additionally
 exercise external disclosure of restricted history, C3/C4 and unknown inputs,
 local tool isolation, offline transport, owner changes, UTC expiry and cleanup.
+
+## Operational checks (SV09–16)
+
+[Isolation tests](../tests/test_security_isolation.py) synchronize four
+conversations on separate mock sessions with one publication identity and
+one journal. The employee ID and subject are shared across issuers. Each
+fixture has a different published skill subset. Check every answer, charge
+and request correlation, deny owner substitution, inspect structured events
+and captured logs, and reject a generation change during reader cleanup.
+[Controller tests](../tests/test_published_retrieval.py) pause committed
+reads while another thread activates or withdraws the selection. Timeouts
+guard test hangs. Ordering depends on events and barriers.
+
+Existing [database failures](../tests/test_database.py), [provider tests](../tests/test_llm_adapters.py)
+and [CLI tests](../tests/test_cli.py) cover additional secret and diagnostic
+boundaries. Retain the single-process limitation and the distinction between
+caller diagnostics and independently managed service logs. See the
+[deployment register](enterprise-deployment-readiness.md) for all V6 gaps.
