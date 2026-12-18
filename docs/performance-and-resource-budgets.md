@@ -151,7 +151,12 @@ Only time inside the clarification reply callback is excluded. Its separate
 time after final authority verification, including after the question audit
 write. Expiry at that last boundary clears focus and records a blocked
 release with reason `resource_limit`. Previous requests remain charged.
-These are cooperative checks. They do not interrupt a blocking dependency.
+The same adjusted deadline governs publication selection, session entry,
+schema and data callbacks, fresh authority, each data statement, row
+consumption and delivery after audit. A timeout blocks additional work
+and preserves session cleanup. These cooperative checks cannot interrupt
+a blocking dependency or cancel driver backoff already in progress.
+Standalone published reads retain the callback limit without a chat clock.
 
 ## Final comparison
 

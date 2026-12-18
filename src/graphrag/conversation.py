@@ -92,10 +92,12 @@ class _QuestionAuthority:
         self.levels = []
 
     def snapshot(self, context, request):
+        self._binding.check_time()
         try:
             facts = self._source.snapshot(context, request)
         except Exception:
             raise AccessDenied() from None
+        self._binding.check_time()
         if (type(facts) is not AuthorizationFacts or context is not self._context
                 or facts.namespace != self._binding.publication.namespace):
             raise AccessDenied()
@@ -120,6 +122,7 @@ class _QuestionAuthority:
     def _check_publication(self):
         self._binding.check()
         now = self._clock()
+        self._binding.check_time()
         _require_current(self._context, now)
         if not self._binding.publication.published_at <= now < self._deadline:
             raise AccessDenied()
@@ -128,6 +131,7 @@ class _QuestionAuthority:
     def check(self):
         self._check_publication()
         principal = self._identity.current_principal()
+        self._binding.check_time()
         now = self._clock()
         _require_current(self._context, now)
         prior = self._context.principal
@@ -145,6 +149,7 @@ class _QuestionAuthority:
         for request, facts in self._facts.items():
             if not authorize(self._context, request, facts, now=now).allowed:
                 raise AccessDenied()
+        self._binding.check_time()
         return now
 
     def observe(self, result, request):
@@ -210,9 +215,11 @@ class _OfflineProvider:
 class _Turn(chatbot.Chat):
     """Ephemeral execution of the shared question engine. Never retained by a conversation."""
 
-    def __init__(self, state, context, binding, authority, script, classify, approval, identity, deadline):
+    def __init__(self, state, question, binding, authority, script, classify, approval, identity):
         if type(script) is not OfflineScript:
             raise AccessDenied()
+        self.question = question
+        context = question.context
         self.context = context
         self._audit = binding.graph.audit
         self._conversation_id = state.conversation_id
@@ -224,7 +231,6 @@ class _Turn(chatbot.Chat):
         self.approval = approval
         self.classify = classify
         self.levels = set()
-        self.deadline = deadline
         super().__init__(_OfflineProvider(script, classify, self.check_disclosure), binding.session,
                          context_factory=lambda: context, max_requests=state.remaining, clock=chatbot.monotonic)
 
@@ -259,6 +265,9 @@ class _Turn(chatbot.Chat):
         with self._record(Kind.DISCLOSURE) as event:
             try:
                 decision, approval = self._disclosure_decision(levels)
+            except _ResourceLimit:
+                event.finish(Outcome.DENIED, Reason.RESOURCE_LIMIT)
+                raise
             except AccessDenied:
                 event.finish(Outcome.DENIED, Reason.AUTHORITY)
                 raise
@@ -339,24 +348,15 @@ class _Turn(chatbot.Chat):
         self._time_left(question)
         return answer
 
-    def _ask(self, question, text, reply):
-        question.deadline = self.deadline
-        self._time_left(question)
-        output = super()._ask(question, text, reply)
-        # Carry the adjusted deadline through cleanup and the final audit write.
-        self.deadline = question.deadline
-        return output
-
     def check_delivery(self):
         self.authority.check()
-        if self._clock() >= self.deadline:
-            raise _ResourceLimit()
+        self._time_left(self.question)
 
     def run(self, text, reply):
-        if self._clock() >= self.deadline:
-            raise _ResourceLimit()
+        self._time_left(self.question)
         self._record_text(text)
-        output = self._run_question(self.context, text, reply)
+        self._time_left(self.question)
+        output = self._run_question(self.question, text, reply)
         self.check_delivery()
         return output
 
@@ -477,14 +477,20 @@ class EnterpriseConversation:
             turn = None
             focus = self._state.focus
             try:
-                binding = graph.bind(clock=self._clock, request_id=context.request_id,
-                                     conversation_id=self.conversation_id)
+                # All reads observe the same deadline, including pauses for caller input.
+                question = chatbot._Question(deadline, context)
+
+                def check_time():
+                    if chatbot.monotonic() >= question.deadline:
+                        raise _ResourceLimit()
+
+                binding = graph._bind(self._clock, context.request_id, self.conversation_id, check_time)
                 publication = binding.publication
                 event.finish(Outcome.UNKNOWN, publication_id=publication.publication_id)
                 if focus and focus.namespace != publication.namespace:
                     focus = None
-                turn = _Turn(replace(self._state, focus=focus), context, binding, authority,
-                             script, classify, approval, self._identity, deadline)
+                turn = _Turn(replace(self._state, focus=focus), question, binding, authority,
+                             script, classify, approval, self._identity)
                 output = turn.run(text, reply)
                 focus = _Focus(turn.focus[0], publication.publication_id, publication.namespace) if turn.focus else None
                 event.finish(Outcome.PARTIAL if output.startswith(chatbot._PARTIAL_PREFIX) else Outcome.SUCCESS)

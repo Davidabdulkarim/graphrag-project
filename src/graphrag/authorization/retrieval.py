@@ -18,7 +18,7 @@ from .contracts import (
 )
 from .permissions import LABELS
 from .policy import AuthorizationDecision, authorize
-from .published import BoundSession
+from .published import BoundSession, _untimed
 from .projections import (
     Client, ProjectContext, Provenance, RecordedMatches, ReportingPath, RosterEntry, ScopedResult, Staffing,
 )
@@ -165,6 +165,23 @@ def _free_text(op, result):
 _MAX_READ_ATTEMPTS = 3
 
 
+class _CheckedRows:
+    """Data queries consume iterables only. Keep the driver transaction private."""
+
+    def __init__(self, tx, check_time):
+        self._tx = tx
+        self._check_time = check_time
+
+    def run(self, query, **params):
+        self._check_time()
+        rows = self._tx.run(query, **params)
+        self._check_time()
+        for row in rows:
+            self._check_time()
+            yield row
+            self._check_time()
+
+
 def _bounded_read(session, operation, work):
     # The driver owns retry scheduling. Each logical read owns its counter.
     attempts = 0
@@ -234,12 +251,15 @@ class AuthorizedGraphRetriever:
             self._bound.check()
             if not self._context.created_at <= self._clock() < result.provenance.valid_until:
                 raise AccessDenied()
-        except Exception:
+        except Exception as error:
             with binding.graph.audit.record(
                 Kind.RELEASE_BLOCKED, conversation_id=binding.conversation_id,
                 request_id=self._context.request_id, publication_id=self._publication.publication_id,
                 purpose=self._purpose,
             ) as blocked:
+                if isinstance(error, _ResourceLimit):
+                    blocked.finish(Outcome.DENIED, Reason.RESOURCE_LIMIT)
+                    raise
                 blocked.finish(Outcome.DENIED, Reason.PUBLICATION if binding._invalid.is_set() else Reason.AUTHORITY)
             raise AccessDenied() from None
         return result
@@ -262,11 +282,14 @@ class AuthorizedGraphRetriever:
             self._bound.check()
             try:
                 facts = self._source.snapshot(self._context, request)
+            except _ResourceLimit:
+                raise
             except Exception:
                 event.finish(Outcome.DENIED, Reason.AUTHORITY)
                 raise AccessDenied() from None
             decision = checked(facts)
-            result = work(tx, decision)
+            check_time = self._bound._binding.check_time
+            result = work(tx if check_time is _untimed else _CheckedRows(tx, check_time), decision)
             checked(facts)
             return decision, result
 

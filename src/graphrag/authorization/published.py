@@ -14,6 +14,10 @@ from graphrag.audit import AuditEventType as Kind, AuditOutcome as Outcome, Audi
 from .contracts import AccessDenied, _ResourceLimit
 
 
+def _untimed() -> None:
+    """Standalone published reads have no conversation clock."""
+
+
 class PublishedSource(PublicationSource, Protocol):
     """Trusted adapter. current() verifies continuity and writer exclusion on every lookup."""
 
@@ -36,24 +40,36 @@ class PublishedGraph:
 
     def bind(self, *, clock: Callable[[], datetime], request_id: UUID | None = None,
              conversation_id: UUID | None = None) -> "PublicationBinding":
+        return self._bind(clock, request_id, conversation_id, _untimed)
+
+    def _bind(self, clock, request_id, conversation_id, check_time):
+        check_time()
         with self.audit.record(Kind.BIND, request_id=request_id, conversation_id=conversation_id) as event:
             try:
-                binding = self._select(clock, request_id, conversation_id)
+                binding = self._select(clock, request_id, conversation_id, check_time)
+            except _ResourceLimit:
+                event.finish(Outcome.DENIED, Reason.RESOURCE_LIMIT)
+                raise
             except AccessDenied:
                 event.finish(Outcome.DENIED, Reason.PUBLICATION)
                 raise
             event.finish(Outcome.SUCCESS, publication_id=binding.publication.publication_id)
             return binding
 
-    def _select(self, clock, request_id, conversation_id):
+    def _select(self, clock, request_id, conversation_id, check_time):
         try:
+            check_time()
             publication = require_publication(
                 self.source, namespace=self.namespace, schema_version=self.schema_version, clock=clock,
             )
+            check_time()
             generation = self.source.reader_generation(publication)
-            binding = PublicationBinding(self, publication, generation, clock, request_id, conversation_id)
+            binding = PublicationBinding(self, publication, generation, clock, request_id, conversation_id,
+                                         check_time=check_time)
             binding.check()
             return binding
+        except _ResourceLimit:
+            raise
         except Exception:
             pass
         raise AccessDenied()
@@ -70,20 +86,26 @@ class PublicationBinding:
     request_id: UUID | None
     conversation_id: UUID | None
     _invalid: Event = field(default_factory=Event, init=False, compare=False)
+    check_time: Callable[[], None] = field(default=_untimed, compare=False, kw_only=True)
 
     def check(self) -> None:
+        self.check_time()
         if (self._invalid.is_set() or type(self.publication) is not Publication
                 or type(self.generation) is not UUID or not self.generation.int):
             raise AccessDenied()
         try:
             generation = self.graph.source.reader_generation(self.publication)
+            self.check_time()
             if type(generation) is UUID and generation == self.generation:
                 require_publication(
                     self.graph.source, namespace=self.graph.namespace, schema_version=self.graph.schema_version,
                     clock=self.clock, pinned=self.publication,
                 )
+                self.check_time()
                 if not self._invalid.is_set():
                     return
+        except _ResourceLimit:
+            raise
         except Exception:
             pass
         self._invalid.set()
@@ -130,8 +152,15 @@ class PublicationBinding:
         except Exception as error:
             if primary is not None and not isinstance(primary, Exception):
                 raise primary
+            if isinstance(error, _ResourceLimit) and primary is None:
+                raise
             if error is primary:
-                self.check()
+                try:
+                    self.check()
+                except _ResourceLimit:
+                    # Preserve the original timeout through successful adapter cleanup.
+                    if not isinstance(primary, _ResourceLimit):
+                        raise
                 raise
         else:
             if primary is not None and not isinstance(primary, Exception):

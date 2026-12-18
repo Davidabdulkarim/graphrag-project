@@ -99,9 +99,92 @@ def test_active_time_includes_authentication_provider_and_journal(monkeypatch, s
     assert chat.remaining_requests == 20 - {Kind.IDENTITY: 0, Kind.PROVIDER_STEP: 1, Kind.QUESTION: 2}[stage]
     if stage == Kind.IDENTITY:
         tx.run.assert_not_called()
+        assert not any(e.kind == Kind.BIND for e in store.snapshot())
     last = store.snapshot()[-1]
     assert last.kind == (Kind.RELEASE_BLOCKED if stage == Kind.QUESTION else Kind.QUESTION)
     assert last.reason == AuditReason.RESOURCE_LIMIT and last.outcome == AuditOutcome.DENIED
+
+
+@pytest.mark.parametrize("stage", [
+    "publication", "generation", "schema_retry", "snapshot", "read_retry", "statement", "rows", "audit",
+])
+def test_expiry_blocks_next_enterprise_operation(monkeypatch, caplog, stage):
+    store, audit = recorder()
+    chat, _, source, tx, _ = environment(audit=audit)
+    publisher = chat._dependencies[0].source
+    now = 0
+    monkeypatch.setattr(chatbot, "monotonic", lambda: now)
+    late = []
+
+    def boundary(name):
+        nonlocal now
+        if now:
+            late.append(name)
+        if stage == name:
+            now = chatbot.ACTIVE_SECONDS
+
+    current, generation = publisher.current, publisher.reader_generation
+
+    def select():
+        boundary("publication")
+        return current()
+
+    def identify(publication):
+        boundary("generation")
+        return generation(publication)
+
+    publisher.current, publisher.reader_generation = select, identify
+
+    def snapshot(*args):
+        boundary("snapshot")
+        return source.snapshot.return_value
+
+    source.snapshot.side_effect = snapshot
+    run = tx.run.side_effect
+
+    def query(statement, **params):
+        boundary("schema" if statement == "SHOW CONSTRAINTS" else "data")
+        result = run(statement, **params)
+        if statement == g._EMPLOYEE_ANCHOR and source.snapshot.call_args.args[1].operation == Op.SKILLS:
+            boundary("statement")
+        if statement == g._EMPLOYEE_SKILLS and stage == "rows":
+            def rows():
+                boundary("rows")
+                yield from result
+                late.append("next row")
+            return rows()
+        return result
+
+    tx.run.side_effect = query
+
+    def execute(callback):
+        result = callback(tx)
+        schema = tx.run.call_args.args[0] == "SHOW CONSTRAINTS"
+        if stage == ("schema_retry" if schema else "read_retry"):
+            boundary(stage)
+            return callback(tx)
+        return result
+
+    publisher.session.execute_read.side_effect = execute
+    commit = store._commit
+
+    def record(event):
+        commit(event)
+        if event.kind == Kind.RETRIEVAL and stage == "audit":
+            boundary("audit")
+
+    monkeypatch.setattr(store, "_commit", record)
+    with pytest.raises(ConversationError, match="unavailable"):
+        chat.ask(f"Skills of {EMP}?", unexpected, script=script(Op.SKILLS, EMP))
+    assert now == chatbot.ACTIVE_SECONDS and not late
+    assert "Graph session cleanup failed" not in caplog.text
+    assert chat._state.focus is None
+    events = store.snapshot()
+    assert events[-1].kind == Kind.QUESTION and events[-1].reason == AuditReason.RESOURCE_LIMIT
+    if stage == "audit":
+        assert any(e.kind == Kind.RELEASE_BLOCKED and e.reason == AuditReason.RESOURCE_LIMIT for e in events)
+    if stage in ("snapshot", "read_retry", "statement", "rows"):
+        assert [e for e in events if e.kind == Kind.RETRIEVAL][-1].reason == AuditReason.RESOURCE_LIMIT
 
 
 @pytest.mark.parametrize("delay", [299, 300])

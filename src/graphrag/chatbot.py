@@ -1975,10 +1975,9 @@ class Chat:
             raise ChatError(error.issue.value) from None
         except Exception:
             raise ChatError(IdentityIssue.UNAVAILABLE.value) from None
-        return self._run_question(context, text, reply)
+        return self._run_question(_Question(self._clock() + ACTIVE_SECONDS, context), text, reply)
 
-    def _run_question(self, context, text, reply):
-        question = _Question(self._clock() + ACTIVE_SECONDS, context)
+    def _run_question(self, question, text, reply):
         try:
             return self._ask(question, text, reply)
         except ProviderError as error:
