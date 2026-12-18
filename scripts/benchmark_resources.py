@@ -36,8 +36,14 @@ READS = {
 }
 
 
+def _require_idle_tracer():
+    if tracemalloc.is_tracing():
+        raise RuntimeError("Run resource benchmarks in a separate process with tracemalloc disabled.")
+
+
 def measure(prepare, samples):
     """Prepare a fresh operation outside each timed interval and trace separately."""
+    _require_idle_tracer()
     times = []
     for i in range(5 + samples):
         work = prepare()
@@ -56,6 +62,8 @@ def measure(prepare, samples):
         del result, work
     gc.collect()
     work = prepare()
+    # A fixture may have started its own process-wide trace during preparation.
+    _require_idle_tracer()
     tracemalloc.start()
     try:
         result = work()
@@ -242,6 +250,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    try:
+        _require_idle_tracer()
+    except RuntimeError as error:
+        parser.error(str(error))
     report = dict(revision=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
                   python=platform.python_version(), platform=platform.platform(), seed=ingest.CONFIG.seed,
                   versions={dep: version(dep) for dep in ("neo4j", "pydantic", "pytest", "PyYAML", "Faker")},

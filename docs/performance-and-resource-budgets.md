@@ -39,7 +39,10 @@ Run `python -B scripts/benchmark_resources.py --output run.json` in the
 development environment three times with distinct output paths. The harness
 uses test adapters, no live services. Replay deliberately loses the first
 batch acknowledgement. The corresponding ingestion failure logs are expected.
-Use a fresh process for each run. Keep the environment and workload fixed.
+Use a fresh single-threaded process for each run with Python allocation
+tracing disabled. The harness refuses a pre-existing tracemalloc session
+to preserve its data and exclude earlier allocations from the peak.
+Keep the environment and workload fixed.
 Record the commit and check for local changes before comparing runs.
 
 B01 constructs identity, request context and a small authority fixture.

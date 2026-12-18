@@ -23,6 +23,7 @@ def bench():
     return module
 
 
+@pytest.mark.skipif(tracemalloc.is_tracing(), reason="requires exclusive tracing")
 def test_measurement_boundaries(bench, monkeypatch):
     preparations = []
     ticks = iter(t for i in range(35) for t in (0, i))
@@ -36,6 +37,42 @@ def test_measurement_boundaries(bench, monkeypatch):
     assert len(preparations) == 36
     assert (stats["median_ns"], stats["p95_ns"], stats["max_ns"]) == (19.5, 33, 34)
     assert not tracemalloc.is_tracing()
+
+
+def test_existing_trace_is_never_claimed(bench):
+    active = tracemalloc.is_tracing()
+    if not active:
+        tracemalloc.start()
+    try:
+        with pytest.raises(RuntimeError, match="tracemalloc"):
+            bench.measure(lambda: pytest.fail("unexpected setup"), 1)
+        assert tracemalloc.is_tracing()
+    finally:
+        if not active:
+            tracemalloc.stop()
+
+
+@pytest.mark.skipif(tracemalloc.is_tracing(), reason="requires exclusive tracing")
+@pytest.mark.parametrize("fixture_trace", [True, False])
+def test_trace_ownership_on_failure(bench, fixture_trace):
+    calls = 0
+
+    def prepare():
+        nonlocal calls
+        calls += 1
+        if calls < 7:
+            return lambda: None
+        if fixture_trace:
+            tracemalloc.start()
+        return lambda: pytest.fail("measurement failed")
+
+    try:
+        expected = RuntimeError if fixture_trace else pytest.fail.Exception
+        with pytest.raises(expected):
+            bench.measure(prepare, 1)
+        assert tracemalloc.is_tracing() is fixture_trace
+    finally:
+        tracemalloc.stop()
 
 
 def test_read_inventory_and_work_counts(bench):
