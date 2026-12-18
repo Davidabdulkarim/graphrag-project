@@ -276,6 +276,19 @@ class AuthorizedGraphRetriever:
             if not decision.allowed:
                 event.finish(Outcome.DENIED, Reason(decision.denial.value))
                 raise AccessDenied()
+            # Recheck the windows after potentially expensive population filtering
+            # before using this decision for a query, classification or release.
+            now = self._clock()
+            self._bound._binding.check_time()
+            if not self._context.created_at <= now < self._context.principal.valid_until:
+                event.finish(Outcome.DENIED, Reason.IDENTITY)
+                raise AccessDenied()
+            if not self._publication.published_at <= now < self._publication.valid_until:
+                event.finish(Outcome.DENIED, Reason.PUBLICATION)
+                raise AccessDenied()
+            if not facts.valid_from <= now < facts.valid_until:
+                event.finish(Outcome.DENIED, Reason.AUTHORITY)
+                raise AccessDenied()
             return decision
 
         def attempt(tx):

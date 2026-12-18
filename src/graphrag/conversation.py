@@ -149,7 +149,15 @@ class _QuestionAuthority:
         for request, facts in self._facts.items():
             if not authorize(self._context, request, facts, now=now).allowed:
                 raise AccessDenied()
-        self._binding.check_time()
+        # Evaluating large populations can outlast an earlier grant. A refresh
+        # can shorten a window beyond what was recorded in the original result.
+        if self._facts:
+            now = self._check_publication()
+            if not principal.valid_from <= now < principal.valid_until:
+                raise AccessDenied()
+            if any(not f.valid_from <= now < f.valid_until for f in self._facts.values()):
+                raise AccessDenied()
+        # Disclosure approval must be tested at this final instant too.
         return now
 
     def observe(self, result, request):

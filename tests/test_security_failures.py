@@ -1,17 +1,102 @@
 """Combined enterprise failures across publication, authority, exchange and audit."""
 
 from dataclasses import asdict, replace
+from datetime import timedelta
 from uuid import uuid4
 
 import pytest
 
-from graphrag import graph_retriever as g
+from graphrag import conversation, graph_retriever as g
+from graphrag.authorization import AccessDenied, retrieval
 from graphrag.audit import AuditEventType as Kind, AuditOutcome, AuditReason
 from graphrag.conversation import ConversationError
 from graphrag.governance import OfflineScript
 from graphrag.identity import BusinessRole as Role
 from test_audit import recorder
-from test_enterprise_conversation import EMP, Op, environment, script, unexpected
+from test_authorization import NOW, reader, setup_authority
+from test_enterprise_conversation import APPROVAL, DEST, EMP, PROJECT, Op, environment, script, unexpected
+
+
+@pytest.mark.parametrize("expires", ["skills", "refreshed_resolution", "principal", "publication", "approval"])
+def test_policy_work_outlasts_grant_after_audit(monkeypatch, expires):
+    journal, audit = recorder()
+    now = NOW
+    deadline = NOW + timedelta(seconds=30)
+    external = expires == "approval"
+    approval = replace(APPROVAL, valid_until=deadline)
+    chat, identity, source, _, _ = environment(
+        audit=audit, clock=lambda: now, approval=lambda *_: approval,
+    )
+    if expires == "publication":
+        publisher = chat._dependencies[0].source
+        publisher.active = replace(publisher.active, valid_until=deadline)
+    if expires == "principal":
+        principal = identity.current_principal.return_value
+        identity.current_principal.return_value = replace(principal, valid_until=deadline)
+
+    def snapshot(context, request):
+        facts = source.snapshot.return_value
+        if expires == "skills" and request.operation == Op.SKILLS:
+            return replace(facts, valid_until=deadline)
+        if (expires == "refreshed_resolution" and request.operation == Op.RESOLVE
+                and journal.snapshot()[-1].kind == Kind.QUESTION):
+            return replace(facts, valid_until=deadline)
+        return facts
+
+    source.snapshot.side_effect = snapshot
+    authorize = conversation.authorize
+
+    def delayed(context, request, facts, **kwargs):
+        nonlocal now
+        decision = authorize(context, request, facts, **kwargs)
+        if (request.operation == (Op.CONTEXT if external else Op.SKILLS)
+                and journal.snapshot()[-1].kind == (Kind.DISCLOSURE if external else Kind.QUESTION)):
+            now = deadline
+        return decision
+
+    monkeypatch.setattr(conversation, "authorize", delayed)
+    with pytest.raises(ConversationError, match="unavailable"):
+        if external:
+            chat.ask(f"Context of {PROJECT}?", unexpected, script=script(Op.CONTEXT, PROJECT, DEST))
+        else:
+            chat.ask(f"Skills of {EMP}?", unexpected, script=script(Op.SKILLS, EMP))
+    assert now == deadline and chat._state.focus is None
+    events = journal.snapshot()
+    if external:
+        assert chat.remaining_requests == 19
+        assert [e.outcome for e in events if e.kind == Kind.PROVIDER_STEP] == [
+            AuditOutcome.SUCCESS, AuditOutcome.DENIED,
+        ]
+    else:
+        assert chat.remaining_requests == 18
+        assert events[-2].kind == Kind.QUESTION and events[-2].outcome == AuditOutcome.SUCCESS
+        assert events[-1].kind == Kind.RELEASE_BLOCKED and events[-1].reason == AuditReason.AUTHORITY
+
+
+@pytest.mark.parametrize("expires", ["principal", "facts"])
+def test_policy_work_outlasts_authority_before_business_query(monkeypatch, expires):
+    context, facts = setup_authority()
+    now = NOW
+    deadline = NOW + timedelta(seconds=30)
+    if expires == "principal":
+        context = replace(context, principal=replace(context.principal, valid_until=deadline))
+    else:
+        facts = replace(facts, valid_until=deadline)
+    api, tx, _ = reader((context, facts), clock=lambda: now)
+    tx.run.reset_mock()
+    authorize = retrieval.authorize
+
+    def delayed(*args, **kwargs):
+        nonlocal now
+        decision = authorize(*args, **kwargs)
+        now = deadline
+        return decision
+
+    monkeypatch.setattr(retrieval, "authorize", delayed)
+    with pytest.raises(AccessDenied):
+        api.get_employee_skills("Alice")
+    assert now == deadline
+    tx.run.assert_not_called()
 
 
 @pytest.mark.parametrize("change", ["authority", "generation"])

@@ -195,12 +195,12 @@ def graph_session(rows=None):
     return session, tx
 
 
-def reader(pair, rows=None, *, classify=None):
+def reader(pair, rows=None, *, classify=None, clock=lambda: NOW):
     c, f = pair
     source = Mock()
     source.snapshot.return_value = f
     session, tx = graph_session(rows)
-    api = fixture_reader(session, context=c, source=source, purpose=f.purpose, clock=lambda: NOW,
+    api = fixture_reader(session, context=c, source=source, purpose=f.purpose, clock=clock,
                          classify=classify)
     return api, tx, source
 
