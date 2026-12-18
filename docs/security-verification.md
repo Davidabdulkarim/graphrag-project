@@ -78,3 +78,28 @@ varies client industry, unapproved clients, skill assessments and candidate
 rows. Equality includes truncation and classification. Duplicate identities,
 competing singleton edges and incomplete requirements are separate integrity
 cases in the [authorization suite](../tests/test_authorization.py).
+
+## Combined failures (SV05, SV07–12, SV14–16)
+
+The [committed placement test](../tests/test_published_retrieval.py) follows
+an employee through import, verification, publication, read, evidence and
+answer. A fresh follow-up retains the department and removes the revoked
+office. The adapter implements only fixed employee, skill and placement
+projections. It does not execute Cypher.
+
+| Cases | Injection and observable result | Evidence |
+| --- | --- | --- |
+| F01, F02 | Lose a skill grant or change generation on managed retry. No second business query, one denied logical read, one charged step and no focus | [Retry](../tests/test_security_failures.py) |
+| F03 | Revoke the role after question completion and fill the journal. Delivery stops, the lost release event is counted and close remains possible | [Saturation](../tests/test_security_failures.py) |
+| F04 | Preserve withdrawal, reset and close at capacity | [Withdrawal](../tests/test_publication_audit.py), [cleanup](../tests/test_resource_budgets.py) |
+| F05 | Expire approval during preflight audit. Deny before consuming the provider step | [Preflight](../tests/test_conversation_audit.py) |
+| F06 | Expire active time during schema or data retry. Stop before further work | [Deadlines](../tests/test_resource_budgets.py) |
+| F07 | Revoke earlier skill access on a recoverable technology failure. No partial answer or extra charge | [Recovery](../tests/test_security_failures.py) |
+| F08, F09 | Continue reading sealed content during failed import. Reconcile lost acknowledgement by publication and revision | [Committed lifecycle](../tests/test_published_retrieval.py), [lost activation](../tests/test_publication_audit.py) |
+| F10 | Rebuild retired content and reauthorize previous focus on a new pin. Deny after withdrawal | [Switch and rollback](../tests/test_published_retrieval.py) |
+| F11 | Reject suppressed session failures, preserve interrupts and deny partial release after withdrawal | [Session cleanup](../tests/test_published_retrieval.py), [budget exhaustion](../tests/test_resource_budgets.py) |
+| F12 | Expire authority or active time during audit. Preserve completed work and record blocked delivery when capacity permits | [Audit](../tests/test_conversation_audit.py), [release](../tests/test_resource_budgets.py) |
+
+The [conversation tests](../tests/test_enterprise_conversation.py) additionally
+exercise external disclosure of restricted history, C3/C4 and unknown inputs,
+local tool isolation, offline transport, owner changes, UTC expiry and cleanup.

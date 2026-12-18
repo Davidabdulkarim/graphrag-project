@@ -375,6 +375,16 @@ def stream():
     opened = []
 
     class Target(Graph):
+        def placement(self, kind, fields):
+            for edge in self.edges:
+                if edge["kind"] != kind or edge["start"]["employee_id"] != EMP:
+                    continue
+                (field, key), = edge["end_props"].items()
+                (props,) = (n["props"] for n in self.nodes
+                            if n["labels"] == edge["target"] and n["props"][field] == key)
+                yield dict(endpoint=dict(id=key, token=key, labels=edge["target"], matches=1,
+                                         **{name: props[name] for name in fields}), edge_count=1)
+
         def skill_rows(self):
             skills = {n["props"]["skill_id"]: n["props"] for n in self.nodes if n["labels"] == ["Skill"]}
             for edge in self.edges:
@@ -389,7 +399,7 @@ def stream():
         def reader(self, generation):
             assert self.sealed(generation) and self.drained(generation)
             opened.append(generation)
-            # Emulate the two fixed queries against the rows actually committed to this target.
+            # Only the fixed employee, skill and placement queries use committed rows here.
             session, tx = graph_session()
 
             def execute(query, **params):
@@ -399,7 +409,12 @@ def stream():
                     assert params["id"] == EMP
                     props = next(n["props"] for n in self.nodes if n["props"].get("employee_id") == EMP)
                     return iter([dict(node=dict(id=EMP, token=EMP, labels=["Employee"], **props))])
-                assert query == g._EMPLOYEE_SKILLS and params["token"] == EMP
+                assert params["token"] == EMP
+                if query == g._EMPLOYEE_DEPARTMENT:
+                    return self.placement("WORKS_IN", ("name",))
+                if query == g._EMPLOYEE_BASE_OFFICE:
+                    return self.placement("BASED_AT", ("name", "city", "country"))
+                assert query == g._EMPLOYEE_SKILLS
                 result = list(self.skill_rows())
                 self.after_skills()
                 return iter(result)
@@ -426,6 +441,21 @@ def stream():
     assert skills
     authority.snapshot.return_value = replace(authority.snapshot.return_value, skills=skills)
     return chat, controller, targets, opened, build, first, dataset
+
+
+def test_committed_placement_rechecks_grants_before_focus_reuse(stream):
+    chat, _, targets, opened, *_ = stream
+    authority = chat._dependencies[1]
+    original = authority.snapshot.return_value
+    authority.snapshot.return_value = replace(original, offices=frozenset({"OFF-000001"}))
+    plan = script(Op.ORGANIZATION, EMP)
+    answer = chat.ask(f"Organization of {EMP}?", unexpected, script=plan)
+    assert "Engineering" in answer and "Stockholm" in answer
+    assert "shared services" not in answer and "@example" not in answer
+    authority.snapshot.return_value = replace(original, offices=frozenset())
+    answer = chat.ask("For the same employee, show organization.", unexpected, script=plan)
+    assert "Engineering" in answer and "Stockholm" not in answer and "OFF-000001" not in answer
+    assert set(opened) == {targets["a"].identity} and chat.remaining_requests == 16
 
 
 def test_switch_in_flight_then_rebuild_and_withdraw(stream):
