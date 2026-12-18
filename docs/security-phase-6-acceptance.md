@@ -1,23 +1,26 @@
 # WP6.8 Phase 6 security acceptance record
 
-**Offline acceptance remains open. Enterprise activation is blocked.**
-Apply [ADR 0011](adr/0011-independent-security-verification.md) and the
-[control matrix](security-verification.md). This record adds documentation
-only. No manual result or owner decision is inferred from automated tests.
+**WP6.8E and Phase 6 are closed for the offline scope. Enterprise activation remains blocked.**
+On 2026-12-18 the owner approved all mandatory manual checks and directed
+closure under [ADR 0011](adr/0011-independent-security-verification.md).
+The decision covers V1–V5 within the [control matrix](security-verification.md),
+including isolated Neo4j verification. It retains the deferred APIs, synthetic
+trust boundaries and unresolved B02 timing variation described below.
 
 | Revision | Evidence |
 | --- | --- |
 | `59994f7fdf934f78f5556ebb88270935aa2a320b` | Approved WP6.7 baseline |
 | `f5eb2e605f51a4337408096652d6a42b720d6640` | WP6.8A–D, clean, tests and documentation only. V5 HOLD despite 2,678 targeted passes |
-| `9a3ccb3b27c0488e20bc7d7469caa05d1a2c47ba` | Clean corrected candidate for verification and manual runs |
+| `9a3ccb3b27c0488e20bc7d7469caa05d1a2c47ba` | Clean corrected candidate accepted by V5 |
+| `feab7760560aa132847a7d5b371009eeeb9bd009` | Clean HEAD at closure review and reference for manual instructions. Only README and documentation differ from the V5 candidate |
 
 ## Scope of verification
 
 | Controls | V1–V3 disposition within offline scope | Remaining boundary |
 | --- | --- | --- |
-| SV01–06 | VERIFIED for synthetic identity, purpose, decision, evidence and projection cases, including all five subjects across 13 operations | V4 for database selection in SV03–06. HR records (H1/H2) and operational status APIs (A1) DEFERRED |
+| SV01–06 | VERIFIED for synthetic identity, purpose, decision, evidence and projection cases, including all five subjects across 13 operations | V4 VERIFIED for database selection in SV03–06. HR records (H1/H2) and operational status APIs (A1) DEFERRED |
 | SV07–08 | VERIFIED for conversation ownership, expiry, history and simulated disclosure | Real authentication, processing approval and transport require V6 |
-| SV09–11 | VERIFIED with adapters for account routing, binding, publication and recovery | V4 PARTIAL. The committed adapter covers employee, skill and placement projections only |
+| SV09–11 | VERIFIED with adapters for account routing, binding, publication and recovery | V4 VERIFIED for isolated database cases. The committed adapter covers employee, skill and placement projections only |
 | SV12–13 | VERIFIED for local audit, saturation, sanitization and configuration | Durable evidence and secret management require V6 |
 | SV14–16 | VERIFIED for offline budgets, contention and entry points | Blocking services and multi-process capacity require V6 |
 
@@ -173,10 +176,30 @@ path calls the unchanged policy directly through `auth.decide`. Neither
 modified production path runs there. Baseline process p95 values were
 10.8, 33.0 and 10.5 microseconds. The increase is reproducible against the
 baseline median, with substantial run variation and no demonstrated cause
-in the delta. Retain this uncertainty for owner review and controlled V6
+in the delta. Retain this uncertainty for controlled V6
 measurement. No authorization check was relaxed.
 
-## Manual evidence still required
+## Manual acceptance and reproduction
+
+The owner reported the following final results and approved both Neo4j
+cleanup checks. Each row describes a separate execution.
+
+| Run | Status | Passed | Skipped | Deselected | Duration | Cleanup |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| Full offline regression | VERIFIED | 2,898 | 6 | 101 | 78.64 s | N/A |
+| V4 constrained | VERIFIED | 95 | — | — | 57.44 s | Passed |
+| V4 unconstrained | VERIFIED | 14 | — | — | 10.09 s | Passed |
+
+The owner supplied summary counts without raw logs, per-run SHA, environment,
+warning details or skip reasons. Dashes indicate unreported counts. Optional
+profiling was outside the mandatory checks and no result was supplied.
+
+At closure, local pytest collection alone selected 2,902 offline cases,
+87 constrained and 14 unconstrained. The reported offline total including
+skips was 2,904 and the constrained run reported 95 passes. The cause of
+these differences is undetermined. The decision relies on the owner's
+approved runs. Exact case correspondence would require the original
+collection lists and run metadata. No aggregate coverage count is inferred.
 
 Run from a clean checkout of the candidate or its documentation-only
 successor. Confirm the full SHA and a clean working tree. For a successor
@@ -195,14 +218,6 @@ git status --short
 # Optional profiling
 .\.venv\Scripts\python.exe scripts/run_neo4j_integration.py --retrieval --profile
 ```
-
-| Evidence | Status | Acceptance criterion |
-| --- | --- | --- |
-| Manual offline regression | PARTIAL, awaiting run | Full offline selection passes, skips and warnings accounted for |
-| V4 constrained | PARTIAL, awaiting run | Isolated runner verifies all selected live calls and teardown across required modules |
-| V4 unconstrained | PARTIAL, awaiting run | Separate fresh target verifies the selected unconstrained retrieval cases and teardown |
-| Optional profile | No result supplied | Inspect separately for scoped plans, calls, rows and database hits. Do not count as additional unique coverage |
-| Owner decision | Pending | Review all residual limitations, V4 and V5 evidence, then record explicit acceptance or rejection |
 
 Use the [isolated harness](neo4j-ingestion.md#testing) with synthetic data.
 Never point these runs at an existing business database. A passing harness

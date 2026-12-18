@@ -1,7 +1,7 @@
 # WP6.7 offline acceptance
 
 See the [Phase 6 verification record](security-phase-6-acceptance.md) for
-the reviewed candidate, cross-control findings and outstanding evidence.
+the reviewed candidate, final offline decision and remaining deployment work.
 
 Use the [budget catalogue and results](performance-and-resource-budgets.md)
 with [ADR 0010](adr/0010-performance-and-resource-budgets.md). The following
@@ -35,7 +35,7 @@ ordinary request latency.
 
 ## Deployment evidence still required
 
-WP6.8 must independently assess realistic populations, concurrent sessions,
+Deployment verification (V6) must independently assess realistic populations, concurrent sessions,
 authority service delays, pool waits, retry backoff, server CPU and memory,
 driver buffering, live provider behavior, process memory and retention.
 Determine service objectives and capacity on the intended deployment. Neither

@@ -29,6 +29,9 @@ See [ADR 0007](docs/adr/0007-conversation-ownership-and-provider-governance.md) 
 
 ## Project status
 
+**Phase 6 is complete for synthetic offline use and isolated Neo4j verification.**
+Enterprise activation remains blocked pending [deployment evidence](docs/enterprise-deployment-readiness.md).
+
 **Implemented features** include application configuration, local Neo4j connectivity, seeded generation of the initial synthetic dataset (Dataset 1), graph validation, identity constraints, and batched ingestion. Python graph retrieval covers project staffing, management chains, recorded skill coverage, employee project assignments, employee skills, and employee technology experience. The retrieval API also resolves employees and projects by exact ID or normalized full name and provides partial-name suggestions for explicit user selection.
 
 **Planned work** includes document ingestion with stable source references, OpenAI-based entity and relationship extraction, question answering, source-grounded answers, graph-path visualization, evaluation, and an incremental synthetic dataset.
@@ -131,7 +134,7 @@ With a local Docker daemon and Docker Compose v2, run `python scripts/run_neo4j_
 
 ## Documentation
 
-- [Phase 6 security acceptance](docs/security-phase-6-acceptance.md) records the reviewed revision, remaining manual checks and [deployment requirements](docs/enterprise-deployment-readiness.md).
+- [Phase 6 security acceptance](docs/security-phase-6-acceptance.md) records the reviewed revision, independent review, manual results and residual limitations.
 
 - [Performance and resource budgets](docs/performance-and-resource-budgets.md) covers enterprise retry admission, active time and offline benchmarks. See the [WP6.7 acceptance matrix](docs/performance-acceptance.md) for reproduction and remaining deployment checks.
 - [Audit and configuration operations](docs/audit-and-configuration.md) explains required recorder injection, revision ownership and journal saturation. See the [WP6.6 offline acceptance matrix](docs/audit-acceptance.md) for verification.

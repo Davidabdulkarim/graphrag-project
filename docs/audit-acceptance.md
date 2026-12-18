@@ -1,7 +1,7 @@
 # WP6.6 offline acceptance
 
 See the [Phase 6 verification record](security-phase-6-acceptance.md) for
-the reviewed candidate, cross-control findings and outstanding evidence.
+the reviewed candidate, final offline decision and remaining deployment work.
 
 Use the [operating guide](audit-and-configuration.md) and [ADR 0009](adr/0009-audit-and-configuration-governance.md) to interpret the following evidence.
 

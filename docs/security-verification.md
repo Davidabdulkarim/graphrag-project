@@ -4,7 +4,8 @@ Use [ADR 0011](adr/0011-independent-security-verification.md) for status and
 review rules. Baseline `59994f7fdf934f78f5556ebb88270935aa2a320b`.
 V1 identifies the controlling code. The V2/V3 column identifies executable
 evidence for the stated scope. V4 applies to SV09–11 and database-backed
-selection in SV03–06. V4 is PARTIAL until both manual runs are recorded.
+selection in SV03–06. V4 is VERIFIED for the owner-approved isolated runs
+in both modes, including cleanup. See the acceptance record for count differences.
 Other controls are NOT_APPLICABLE at V4 because the harness has no authentic
 enterprise identity, provider, operator or deployment. V5 covers every row.
 V6 is DEPLOYMENT_REQUIRED throughout. Review and final status are recorded
@@ -47,7 +48,7 @@ expected decisions. The following mapping preserves the original identifiers.
 | X5, X6, X7, X8 | SV02–04, SV08 | External denial, date boundaries, history and account status |
 | X9, X10 | SV02–04 | No finance grant or ranking operation. HR and delivery remain separate |
 
-All owner decisions remain pending. D01, D02, D05, D06, D07, D08, D13
+Production policy decisions remain pending. D01, D02, D05, D06, D07, D08, D13
 and D14 govern directory and personnel scope (SV01–04, SV07). D03, D04,
 D09, D10, D12 and D15 constrain commercial fields, historical and derived
 products (SV03–06). D11 and D16 govern external and unknown content
