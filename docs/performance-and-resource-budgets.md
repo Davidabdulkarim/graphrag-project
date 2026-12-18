@@ -14,7 +14,7 @@ Bytes for text refer to UTF-8. Limits reset at the stated ownership boundary.
 | Graph operation | 100 results per bounded collection, 16 management hops, 50 requirements | Scoped truncation, chain termination or assessment limit. Retrieval tests |
 | Name search | 1000 scanned rows plus overflow sentinel, 10 candidates | Search limit or scoped truncation. Authorization and retrieval tests |
 | Managed transaction | 5 s server timeout per attempt | Sanitized database failure. Driver waits are separate. Retrieval tests |
-| Enterprise read or schema check | WP6.7 target of 3 managed callbacks per logical operation | Terminal refusal before extra work. Resource tests |
+| Enterprise read or schema check | 3 managed callbacks per logical operation | Terminal refusal before extra work. Resource tests |
 | Journal lifetime | Constructor capacity in permanently claimed slots | Refuse admission, account for loss, preserve withdrawal and cleanup. Audit tests |
 | Controlled import | 500 records per batch by default | Batch size controls transfer. Preparation and reconciliation retain dataset-scale state. Ingestion tests |
 
@@ -121,3 +121,20 @@ Prioritize the full sorted collections in skills, reports and staffing and
 repeated reconstruction of the current project set. Keep the existing
 bounded selection for dependencies and coverage. The measurements do not
 establish a safe maximum authority population or dataset size.
+
+## Enterprise admission and selection
+
+The fourth callback raises a sanitized access denial before checking schema
+or requesting authority. A data read records one denied retrieval with
+`resource_limit`. The bound session records the same reason when the denial
+propagates through it, including schema exhaustion. The error cannot select
+partial database recovery. Driver scheduling before the callback is outside
+this counter. Local reads retain their existing retry behavior.
+
+Skills, employee projects and technologies, staffing and direct reports
+retain at most the first 101 eligible items by stable ID order during
+selection. All rows still undergo validation. Manager membership is checked
+even beyond the visible prefix. Database work, department endpoint lists,
+name search populations and snapshot construction can still scale with
+input size. Immutable current projects are reused only when no restriction
+applies. No permission decision is cached across checks.

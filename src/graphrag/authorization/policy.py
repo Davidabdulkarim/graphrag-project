@@ -246,7 +246,9 @@ def authorize(context: RequestContext, request: AuthorizationRequest, facts: Aut
     def permitted(label, key):
         return EntityIdentity(label, key) not in facts.restricted
 
-    current = frozenset(p for p in facts.current_projects if permitted("Project", p))
+    # Reuse the immutable set within this decision when no restriction can apply.
+    current = (frozenset(p for p in facts.current_projects if permitted("Project", p))
+               if facts.restricted else facts.current_projects)
     members = frozenset(a.project for a in facts.memberships
                         if employee and a.start <= facts.business_date <= a.end) & current
     managed = facts.managed & current if pm else frozenset()

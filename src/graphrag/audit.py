@@ -62,6 +62,7 @@ class AuditReason(StrEnum):
     RESTRICTED = "restricted"
     NO_APPROVAL = "no_approval"
     CAPACITY = "capacity"
+    RESOURCE_LIMIT = "resource_limit"
     CONFIRMED = "confirmed"
     UNCHANGED = "unchanged"
     CONFLICT = "conflict"

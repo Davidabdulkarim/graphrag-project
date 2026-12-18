@@ -11,7 +11,7 @@ from uuid import UUID
 from graphrag.publication import Publication, PublicationSource, ReaderResource, require_publication
 from graphrag.audit import AuditEventType as Kind, AuditOutcome as Outcome, AuditReason as Reason, AuditRecorder
 
-from .contracts import AccessDenied
+from .contracts import AccessDenied, _ResourceLimit
 
 
 class PublishedSource(PublicationSource, Protocol):
@@ -96,6 +96,9 @@ class PublicationBinding:
             try:
                 with self._open() as bound:
                     yield bound
+            except _ResourceLimit:
+                event.finish(Outcome.DENIED, Reason.RESOURCE_LIMIT)
+                raise
             except AccessDenied:
                 if self._invalid.is_set():
                     event.finish(Outcome.DENIED, Reason.PUBLICATION)

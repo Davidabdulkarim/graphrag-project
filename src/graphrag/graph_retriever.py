@@ -767,25 +767,30 @@ def _project_staffing(
             _employee(manager_node), _edge("Employee", manager_node["id"], "MANAGES", "Project", project_id),
         )
 
-    assignments = []
-    seen_assignment = False
-    for edge in _grouped_edges(tx, _ASSIGNMENTS, token):
-        seen_assignment = True
-        if not _checked_endpoint(edge, "Employee", issues, *_EMPLOYEE_FIELDS):
-            rejected.add("assignments")
-            continue
-        assignment = _assignment(edge, project_id)
-        if assignment is None:
-            issues[IssueCode.MALFORMED_PROPERTIES] += 1
-            rejected.add("assignments")
-        elif (include("assignments", assignment.employee.employee_id)
-              and (on_date is None or assignment.start_date <= on_date <= assignment.end_date)):
-            assignments.append(assignment)
+    seen_assignment = manager_assigned = False
+
+    def eligible_assignments():
+        nonlocal seen_assignment, manager_assigned
+        for edge in _grouped_edges(tx, _ASSIGNMENTS, token):
+            seen_assignment = True
+            if not _checked_endpoint(edge, "Employee", issues, *_EMPLOYEE_FIELDS):
+                rejected.add("assignments")
+                continue
+            assignment = _assignment(edge, project_id)
+            if assignment is None:
+                issues[IssueCode.MALFORMED_PROPERTIES] += 1
+                rejected.add("assignments")
+            elif (include("assignments", assignment.employee.employee_id)
+                  and (on_date is None or assignment.start_date <= on_date <= assignment.end_date)):
+                if manager and assignment.employee == manager.employee:
+                    manager_assigned = True
+                yield assignment
+
+    assignments = nsmallest(_RESULT_LIMIT + 1, eligible_assignments(), key=lambda item: item.employee.employee_id)
     if not seen_assignment:
         issues[IssueCode.MISSING_ASSIGNMENT] += 1
-    if manager and not any(item.employee == manager.employee for item in assignments):
+    if manager and not manager_assigned:
         issues[IssueCode.MISSING_MANAGER_ASSIGNMENT] += 1
-    assignments.sort(key=lambda item: item.employee.employee_id)
     return ProjectStaffingResult(
         lookup, project, owner, manager, tuple(assignments[:_RESULT_LIMIT]),
         _summarize(issues), len(assignments) > _RESULT_LIMIT,
@@ -1002,23 +1007,25 @@ def _employee_items(
 
     issues: Counter[IssueCode] = Counter()
     rejected: set[str] = set()
-    items = []
-    for edge in _grouped_edges(tx, query, token):
-        if not _checked_endpoint(edge, label, issues, *fields):
-            rejected.add(collection)
-            continue
-        item = parse(edge, employee_id)
-        if item is None:
-            issues[IssueCode.MALFORMED_PROPERTIES] += 1
-            rejected.add(collection)
-        elif on_date is not None and isinstance(item, EmployeeProjectAssignment) and (
-            item.project.status not in (ProjectStatus.ACTIVE, ProjectStatus.PLANNED)
-            or not item.start_date <= on_date <= item.end_date
-        ):
-            continue
-        elif include(collection, edge.endpoint["id"]):
-            items.append((edge.endpoint["id"], item))
-    items.sort(key=lambda pair: pair[0])
+
+    def eligible_items():
+        for edge in _grouped_edges(tx, query, token):
+            if not _checked_endpoint(edge, label, issues, *fields):
+                rejected.add(collection)
+                continue
+            item = parse(edge, employee_id)
+            if item is None:
+                issues[IssueCode.MALFORMED_PROPERTIES] += 1
+                rejected.add(collection)
+            elif on_date is not None and isinstance(item, EmployeeProjectAssignment) and (
+                item.project.status not in (ProjectStatus.ACTIVE, ProjectStatus.PLANNED)
+                or not item.start_date <= on_date <= item.end_date
+            ):
+                continue
+            elif include(collection, edge.endpoint["id"]):
+                yield edge.endpoint["id"], item
+
+    items = nsmallest(_RESULT_LIMIT + 1, eligible_items(), key=lambda pair: pair[0])
     return (
         lookup, employee, tuple(item for _, item in items[:_RESULT_LIMIT]),
         _summarize(issues), len(items) > _RESULT_LIMIT, frozenset(rejected),
@@ -1121,22 +1128,24 @@ def _direct_reports(tx: ManagedTransaction, employee_id: str, *, include: _Inclu
 
     issues: Counter[IssueCode] = Counter()
     rejected: set[str] = set()
-    reports = []
-    for edge in _grouped_edges(tx, _DIRECT_REPORTS, token):
-        node = edge.endpoint
-        usable = _checked_endpoint(edge, "Employee", issues, *_EMPLOYEE_FIELDS)
-        invalid_reporting = node["token"] == token or ("Employee" in node["labels"] and node["job_title"] == "CEO")
-        if invalid_reporting:
-            issues[IssueCode.INVALID_REPORTING_EDGE] += 1
-        if usable and not invalid_reporting:
-            if not include("reports", node["id"]):
-                continue
-            reports.append(DirectReport(
-                _employee(node), _edge("Employee", node["id"], "REPORTS_TO", "Employee", employee_id),
-            ))
-        else:
-            rejected.add("reports")
-    reports.sort(key=lambda item: item.employee.employee_id)
+
+    def eligible_reports():
+        for edge in _grouped_edges(tx, _DIRECT_REPORTS, token):
+            node = edge.endpoint
+            usable = _checked_endpoint(edge, "Employee", issues, *_EMPLOYEE_FIELDS)
+            invalid_reporting = node["token"] == token or ("Employee" in node["labels"] and node["job_title"] == "CEO")
+            if invalid_reporting:
+                issues[IssueCode.INVALID_REPORTING_EDGE] += 1
+            if usable and not invalid_reporting:
+                if not include("reports", node["id"]):
+                    continue
+                yield DirectReport(
+                    _employee(node), _edge("Employee", node["id"], "REPORTS_TO", "Employee", employee_id),
+                )
+            else:
+                rejected.add("reports")
+
+    reports = nsmallest(_RESULT_LIMIT + 1, eligible_reports(), key=lambda item: item.employee.employee_id)
     return DirectReportsResult(
         lookup, manager, tuple(reports[:_RESULT_LIMIT]), _summarize(issues), len(reports) > _RESULT_LIMIT,
         rejected_collections=frozenset(rejected),

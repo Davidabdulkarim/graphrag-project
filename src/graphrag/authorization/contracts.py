@@ -208,3 +208,7 @@ class AuthoritySource(Protocol):
 class AccessDenied(Exception):
     def __init__(self):
         super().__init__("Requested information is unavailable.")
+
+
+class _ResourceLimit(AccessDenied):
+    """Terminal enterprise admission failure. Never eligible for partial recovery."""

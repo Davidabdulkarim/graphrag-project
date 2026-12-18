@@ -14,7 +14,7 @@ from graphrag.retrieval_validation import (
 
 from .contracts import (
     AccessDenied, AccessPurpose, AuthoritySource, AuthorizationFacts, AuthorizationRequest,
-    InformationClass as C, Operation as Op,
+    InformationClass as C, Operation as Op, _ResourceLimit,
 )
 from .permissions import LABELS
 from .policy import AuthorizationDecision, authorize
@@ -162,6 +162,23 @@ def _free_text(op, result):
             yield assignment.role
 
 
+_MAX_READ_ATTEMPTS = 3
+
+
+def _bounded_read(session, operation, work):
+    # The driver owns retry scheduling. Each logical read owns its counter.
+    attempts = 0
+
+    def attempt(tx):
+        nonlocal attempts
+        if attempts >= _MAX_READ_ATTEMPTS:
+            raise _ResourceLimit()
+        attempts += 1
+        return work(tx)
+
+    return graph._read(session, operation, attempt)
+
+
 class AuthorizedGraphRetriever:
     """One trusted request and purpose. Acquire a fresh snapshot on each attempt."""
 
@@ -184,7 +201,7 @@ class AuthorizedGraphRetriever:
 
         session.check()
         try:
-            graph._read(self._session, "Authorization schema verification", schema)
+            _bounded_read(self._session, "Authorization schema verification", schema)
         except IdentityConstraintsError:
             raise AccessDenied() from None
         session.check()
@@ -201,6 +218,9 @@ class AuthorizedGraphRetriever:
         ) as event:
             try:
                 result = self._execute(request, work, event)
+            except _ResourceLimit:
+                event.finish(Outcome.DENIED, Reason.RESOURCE_LIMIT)
+                raise
             except AccessDenied:
                 if event.event.outcome is Outcome.UNKNOWN:
                     event.finish(Outcome.DENIED, Reason.PUBLICATION if binding._invalid.is_set() else Reason.SCOPE)
@@ -251,7 +271,7 @@ class AuthorizedGraphRetriever:
             return decision, result
 
         self._bound.check()
-        decision, result = graph._read(self._session, "Authorized retrieval", attempt)
+        decision, result = _bounded_read(self._session, "Authorized retrieval", attempt)
         checked(decision.facts)
         summaries = decision.summaries()
         classification = _classification_floor(decision, result, summaries)
