@@ -138,3 +138,14 @@ even beyond the visible prefix. Database work, department endpoint lists,
 name search populations and snapshot construction can still scale with
 input size. Immutable current projects are reused only when no restriction
 applies. No permission decision is cached across checks.
+
+## Enterprise active time
+
+The monotonic 60-second window starts at question entry and includes
+authentication, binding, classification, cleanup and completion recording.
+Only time inside the clarification reply callback is excluded. Its separate
+300-second deadline and UTC authority checks remain in force. Recheck active
+time after final authority verification, including after the question audit
+write. Expiry at that last boundary clears focus and records a blocked
+release with reason `resource_limit`. Previous requests remain charged.
+These are cooperative checks. They do not interrupt a blocking dependency.

@@ -13,7 +13,7 @@ from graphrag import chatbot, retrieval_models as rm
 from graphrag.audit import AuditEventType as Kind, AuditOutcome as Outcome, AuditReason as Reason, AuditUnavailable
 from graphrag.authorization import AccessDenied, AccessPurpose, AuthorizedGraphRetriever, PublishedGraph, authorize
 from graphrag.authorization.contracts import (
-    AuthoritySource, AuthorizationFacts, AuthorizationRequest, InformationClass, Operation,
+    AuthoritySource, AuthorizationFacts, AuthorizationRequest, InformationClass, Operation, _ResourceLimit,
 )
 from graphrag.authorization.permissions import LABELS
 from graphrag.authorization.policy import has_purpose_role
@@ -210,7 +210,7 @@ class _OfflineProvider:
 class _Turn(chatbot.Chat):
     """Ephemeral execution of the shared question engine. Never retained by a conversation."""
 
-    def __init__(self, state, context, binding, authority, script, classify, approval, identity):
+    def __init__(self, state, context, binding, authority, script, classify, approval, identity, deadline):
         if type(script) is not OfflineScript:
             raise AccessDenied()
         self.context = context
@@ -224,8 +224,9 @@ class _Turn(chatbot.Chat):
         self.approval = approval
         self.classify = classify
         self.levels = set()
+        self.deadline = deadline
         super().__init__(_OfflineProvider(script, classify, self.check_disclosure), binding.session,
-                         context_factory=lambda: context, max_requests=state.remaining)
+                         context_factory=lambda: context, max_requests=state.remaining, clock=chatbot.monotonic)
 
     def _reader(self, session):
         return _EnterpriseReader(session, self.context, self.purpose, self.authority, self.classify)
@@ -285,6 +286,9 @@ class _Turn(chatbot.Chat):
         with self._record(Kind.PROVIDER_STEP) as event:
             try:
                 step = super()._provider_step(question, exchange, declarations, staged)
+            except _ResourceLimit:
+                event.finish(Outcome.DENIED, Reason.RESOURCE_LIMIT)
+                raise
             except AccessDenied:
                 event.finish(Outcome.DENIED, Reason.AUTHORITY)
                 raise
@@ -317,21 +321,43 @@ class _Turn(chatbot.Chat):
             self.focus = (anchor,)
         return self._compatible_focus(label)
 
-    def run(self, text, reply):
-        self._record_text(text)
+    def _time_left(self, question):
+        try:
+            return super()._time_left(question)
+        except chatbot.ChatError:
+            raise _ResourceLimit() from None
 
-        def clarify(prompt):
-            self.authority.check()
-            answer = reply(prompt)
-            self.authority.check()
-            if answer.strip() == "/cancel":
-                raise _Cancelled("Question cancelled.")
-            self._record_text(answer)
-            self.authority.check()
-            return answer
-
-        output = self._run_question(self.context, text, clarify)
+    def _read_clarification(self, question, prompt, reply, expires):
+        # Only the caller's wait pauses active time. Charge the surrounding checks.
         self.authority.check()
+        answer = super()._read_clarification(question, prompt, reply, expires)
+        self.authority.check()
+        if answer.strip() == "/cancel":
+            raise _Cancelled("Question cancelled.")
+        self._record_text(answer)
+        self.authority.check()
+        self._time_left(question)
+        return answer
+
+    def _ask(self, question, text, reply):
+        question.deadline = self.deadline
+        self._time_left(question)
+        output = super()._ask(question, text, reply)
+        # Carry the adjusted deadline through cleanup and the final audit write.
+        self.deadline = question.deadline
+        return output
+
+    def check_delivery(self):
+        self.authority.check()
+        if self._clock() >= self.deadline:
+            raise _ResourceLimit()
+
+    def run(self, text, reply):
+        if self._clock() >= self.deadline:
+            raise _ResourceLimit()
+        self._record_text(text)
+        output = self._run_question(self.context, text, reply)
+        self.check_delivery()
         return output
 
 
@@ -406,6 +432,9 @@ class EnterpriseConversation:
                     except _Cancelled:
                         event.finish(Outcome.CANCELLED)
                         raise
+                    except _ResourceLimit:
+                        event.finish(Outcome.DENIED, Reason.RESOURCE_LIMIT)
+                        raise
                     except (AccessDenied, _ConversationControl):
                         event.finish(Outcome.DENIED, Reason.SCOPE)
                         raise
@@ -427,14 +456,16 @@ class EnterpriseConversation:
         # Completion of a question is observable before control returns to the caller.
         # Revalidate after the journal write while still holding conversation ownership.
         try:
-            turn.authority.check()
-        except Exception:
+            turn.check_delivery()
+        except Exception as error:
             self._state = replace(self._state, focus=None)
             with turn._record(Kind.RELEASE_BLOCKED) as event:
-                event.finish(Outcome.DENIED, Reason.AUTHORITY)
+                event.finish(Outcome.DENIED, Reason.RESOURCE_LIMIT if isinstance(error, _ResourceLimit)
+                             else Reason.AUTHORITY)
             raise
 
     def ask(self, text: str, reply: Callable[[str], str], *, script: OfflineScript) -> str:
+        deadline = chatbot.monotonic() + chatbot.ACTIVE_SECONDS
         with self._owned(Kind.QUESTION) as (context, event, release):
             if not has_purpose_role(context.principal.roles, self._state.purpose):
                 raise AccessDenied()
@@ -453,7 +484,7 @@ class EnterpriseConversation:
                 if focus and focus.namespace != publication.namespace:
                     focus = None
                 turn = _Turn(replace(self._state, focus=focus), context, binding, authority,
-                             script, classify, approval, self._identity)
+                             script, classify, approval, self._identity, deadline)
                 output = turn.run(text, reply)
                 focus = _Focus(turn.focus[0], publication.publication_id, publication.namespace) if turn.focus else None
                 event.finish(Outcome.PARTIAL if output.startswith(chatbot._PARTIAL_PREFIX) else Outcome.SUCCESS)
