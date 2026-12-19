@@ -21,7 +21,9 @@ from neo4j.time import Date
 import pytest
 import yaml
 
-from graphrag.cli import _database_logging
+from graphrag.database import _database_logging
+from graphrag.ingestion import _prepare_dataset
+from graphrag.reconciliation import GraphMismatch, _reconcile, _snapshot
 from graphrag.synthetic_data.config import load_synthetic_data_config
 from graphrag.synthetic_data.generator import generate_initial_dataset
 from graphrag.synthetic_data.graph_mapping import ENTITY_ID_FIELDS
@@ -48,7 +50,7 @@ try:
     if (Path(spec.origin).resolve() != package / "__init__.py"
             or [Path(path).resolve() for path in spec.submodule_search_locations] != [package]):
         raise RuntimeError
-    for name in ("config", "cli"):
+    for name in ("config", "cli", "database"):
         spec = importlib.util.find_spec(f"graphrag.{name}")
         if Path(spec.origin).resolve() != package / f"{name}.py":
             raise RuntimeError
@@ -409,6 +411,30 @@ def test_cli_timeout_reaps_child_without_reporting_its_output(tmp_path, monkeypa
 
 
 @pytest.mark.neo4j_live
+def test_reconcile_complete_import_and_reject_extra_labels_and_edges(cli_workspace):
+    """Run only on the dedicated instance. Full reconciliation requires an empty graph."""
+    config = load_synthetic_data_config(cli_workspace / "synthetic_data.yml")
+    dataset = generate_initial_dataset(config)
+    expected = _snapshot(*_prepare_dataset(dataset, config.reference_date, None, 500))
+    nodes = _expected_nodes(dataset)
+    with _isolated_graph(nodes) as session:
+        if session.run("MATCH (n) RETURN 1 LIMIT 1").single() is not None:
+            pytest.fail("Reconciliation requires an empty isolated graph.")
+        _run_cli(cli_workspace, stdout=_summary(len(nodes), len(nodes), len(expected.edges), len(expected.edges)))
+        session.execute_read(_reconcile, expected)
+        employee = next(key for label, key in nodes if label == "Employee")
+        session.run("MATCH (e:Employee {employee_id: $id}) SET e:Unexpected", id=employee).consume()
+        with pytest.raises(GraphMismatch):
+            session.execute_read(_reconcile, expected)
+        session.run(
+            "MATCH (e:Employee {employee_id: $id}) REMOVE e:Unexpected CREATE (e)-[:EXTRA]->(e)",
+            id=employee,
+        ).consume()
+        with pytest.raises(GraphMismatch):
+            session.execute_read(_reconcile, expected)
+
+
+@pytest.mark.neo4j_live
 def test_cli_import_replays_and_preserves_unrelated_graph(cli_workspace):
     dataset = generate_initial_dataset(load_synthetic_data_config(cli_workspace / "synthetic_data.yml"))
     nodes = _expected_nodes(dataset)
@@ -451,6 +477,7 @@ counts: {employees: 30, departments: 5, projects: 12, skills: 20, technologies: 
     )
     dataset = generate_initial_dataset(load_synthetic_data_config(config_path))
     nodes = _expected_nodes(dataset)
+    expected = _snapshot(*_prepare_dataset(dataset, date(2026, 6, 1), None, 500))
     edges = [
         _expected_edge(edge)
         for kind in RELATIONSHIP_ENDPOINTS
@@ -492,6 +519,8 @@ counts: {employees: 30, departments: 5, projects: 12, skills: 20, technologies: 
             ),
         )
         _assert_graph(session, nodes, committed + blockers)
+        with pytest.raises(GraphMismatch):
+            session.execute_read(_reconcile, expected, partial=True)
 
         result = session.run(
             "MATCH (:Employee {employee_id: $employee})-[r:WORKS_IN]->"
@@ -499,8 +528,12 @@ counts: {employees: 30, departments: 5, projects: 12, skills: 20, technologies: 
             employee=source[1], department=target[1], ids=blocker_ids,
         ).consume()
         assert result.counters.relationships_deleted == len(blocker_ids)
+        session.execute_read(_reconcile, expected, partial=True)
+        with pytest.raises(GraphMismatch):
+            session.execute_read(_reconcile, expected)
         _run_cli(
             cli_workspace, *args,
             stdout=_summary(len(nodes), 0, len(edges), len(edges) - len(committed)),
         )
         _assert_graph(session, nodes, edges)
+        session.execute_read(_reconcile, expected)

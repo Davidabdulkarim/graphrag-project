@@ -2,12 +2,14 @@
 
 from dataclasses import dataclass
 from enum import Enum
+import os
 from pathlib import Path
 import re
 from typing import Any, Literal, TextIO
+from urllib.parse import urlsplit
 
 import yaml
-from pydantic import BaseModel, ConfigDict, SecretStr
+from pydantic import BaseModel, ConfigDict, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from yaml.nodes import MappingNode, ScalarNode
 
@@ -57,17 +59,71 @@ class ApplicationConfig(BaseModel):
     gemini_free_models: tuple[str, ...] = (DEFAULT_GEMINI_MODEL, "gemini-3.6-flash")
 
 
-class Settings(BaseSettings):
-    """Runtime settings; credentials are only read from environment/.env."""
+class LocalDatabaseSettings(BaseSettings):
+    """Local synthetic development only."""
 
-    model_config = SettingsConfigDict(env_file=None, env_prefix="", extra="ignore")
+    model_config = SettingsConfigDict(env_file=None, env_prefix="", extra="ignore", hide_input_in_errors=True)
 
     neo4j_uri: str
     neo4j_username: str
-    neo4j_password: SecretStr = SecretStr("change-this-local-password")
+    neo4j_password: SecretStr
     neo4j_database: str
+
+    @field_validator("neo4j_password")
+    @classmethod
+    def require_password(cls, value: SecretStr) -> SecretStr:
+        if not value.get_secret_value().strip():
+            raise ValueError("An explicit database password is required.")
+        return value
+
+
+class Settings(LocalDatabaseSettings):
+    """Compatibility settings for existing local Python callers."""
+
     openai_api_key: SecretStr | None = None
     openai_model: str
+
+
+class DatabasePurpose(Enum):
+    SCHEMA = "SCHEMA"
+    INGESTION = "INGESTION"
+    RETRIEVAL = "RETRIEVAL"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class GovernedDatabaseSettings:
+    purpose: DatabasePurpose
+    neo4j_uri: str
+    neo4j_username: str
+    neo4j_password: SecretStr
+    neo4j_database: str
+
+
+def _secure_endpoint(uri: str) -> bool:
+    if not re.fullmatch(r"(?:neo4j|bolt)\+s://(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]+)?/?", uri):
+        return False
+    try:
+        endpoint = urlsplit(uri)
+        return bool(endpoint.hostname) and endpoint.port != 0
+    except ValueError:
+        return False
+
+
+def load_governed_database(purpose: DatabasePurpose) -> GovernedDatabaseSettings:
+    """Read exactly one process credential set. Never consult local defaults or dotenv."""
+    if type(purpose) is not DatabasePurpose:
+        raise ValueError("Invalid database purpose.")
+    prefix = f"GRAPHRAG_NEO4J_{purpose.value}_"
+    uri, username, password, database = (
+        os.environ.get(prefix + field, "") for field in ("URI", "USERNAME", "PASSWORD", "DATABASE")
+    )
+    if (
+        not _secure_endpoint(uri)
+        or not password.strip()
+        or any(not v or v != v.strip() or not v.isprintable() for v in (username, database))
+    ):
+        raise ValueError("Invalid or missing governed database configuration.")
+    return GovernedDatabaseSettings(purpose, uri, username, SecretStr(password), database)
 
 
 class _LLMEnvironment(BaseSettings):
@@ -97,8 +153,9 @@ class _YAMLConfigError(ValueError):
 class _SettingsLoader(yaml.SafeLoader):
     """Reject duplicate explicit keys while keeping YAML merge precedence."""
 
-    def __init__(self, stream):
+    def __init__(self, stream, label):
         super().__init__(stream)
+        self._label = label
         self._flattened_mappings: set[MappingNode] = set()
 
     def flatten_mapping(self, node: MappingNode) -> None:
@@ -115,17 +172,19 @@ class _SettingsLoader(yaml.SafeLoader):
             else:
                 key = self.construct_object(key_node)
             if key in keys:
-                raise _YAMLConfigError("config.yml contains a duplicate YAML setting.")
+                raise _YAMLConfigError(f"{self._label} contains a duplicate YAML setting.")
             keys.add(key)
         super().flatten_mapping(node)
         self._flattened_mappings.add(node)
 
 
-def _read_yaml_document(stream: TextIO) -> Any:
+def _read_yaml_document(stream: TextIO, *, synthetic: bool = False) -> Any:
+    """Use a fixed diagnostic label even for caller-supplied paths."""
+    label = "synthetic_data.yml" if synthetic else "config.yml"
     loader = None
     try:
         try:
-            loader = _SettingsLoader(stream)
+            loader = _SettingsLoader(stream, label)
             root = loader.get_single_node()
         except (yaml.YAMLError, ValueError, OverflowError, RecursionError):
             # Scanning can raise native decoding and numeric conversion errors.
@@ -133,9 +192,11 @@ def _read_yaml_document(stream: TextIO) -> Any:
         else:
             # PyYAML represents an empty document with explicit markers as a zero-width scalar.
             if root is None or root.start_mark.index == root.end_mark.index:
+                if synthetic:
+                    raise _YAMLConfigError("synthetic_data.yml must contain a YAML mapping")
                 return {}
             if not isinstance(root, MappingNode):
-                raise _YAMLConfigError("config.yml must contain a YAML mapping of settings.")
+                raise _YAMLConfigError(f"{label} must contain a YAML mapping of settings.")
             try:
                 return loader.construct_document(root)
             except _YAMLConfigError:
@@ -151,7 +212,7 @@ def _read_yaml_document(stream: TextIO) -> Any:
             loader.dispose()
 
     # Raise outside the handlers so YAML source details are absent from the exception chain.
-    raise ValueError("config.yml contains invalid YAML.") from None
+    raise ValueError(f"{label} contains invalid YAML.") from None
 
 
 def _load_application_config(config_path: str | Path | None) -> ApplicationConfig:
@@ -169,6 +230,19 @@ def _load_application_config(config_path: str | Path | None) -> ApplicationConfi
         raise ValueError(f"Sensitive settings must be stored in .env, not config.yml: {names}")
 
     return ApplicationConfig.model_validate(config_data)
+
+
+def load_local_database(
+    config_path: str | Path | None = None,
+    env_file: str | Path | None = None,
+) -> LocalDatabaseSettings:
+    """Resolve local CLI database settings without adding provider keys to the result."""
+    config = _load_application_config(config_path)
+    return LocalDatabaseSettings(
+        neo4j_uri=config.neo4j_uri, neo4j_username=config.neo4j_username,
+        neo4j_database=config.neo4j_database, _env_file=env_file or PROJECT_ROOT / ".env",
+        _env_file_encoding="utf-8",
+    )
 
 
 def load_settings(

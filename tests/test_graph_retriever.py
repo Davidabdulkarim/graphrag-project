@@ -1,3 +1,4 @@
+from collections import Counter
 from dataclasses import FrozenInstanceError, replace
 from datetime import date
 from unittest.mock import Mock, call
@@ -367,22 +368,36 @@ def test_employee_organization_preserves_independent_office_and_counts_missing_l
     )
 
 
+def test_department_selection_retains_only_the_visible_prefix_and_overflow_sentinel():
+    rows = (_related(_employee(f"e{i:03}")) for i in reversed(range(500)))
+    _, tx = _session({retrieval._DEPARTMENT_MEMBERS: rows})
+    selected, seen = retrieval._department_endpoints(
+        tx, retrieval._DEPARTMENT_MEMBERS, "token-d", "Employee", Counter(), *retrieval._EMPLOYEE_FIELDS,
+        rejected=set(), collection="members", include=lambda collection, key: key >= "e100",
+    )
+    assert seen and [node["id"] for node in selected] == [f"e{i:03}" for i in range(100, 201)]
+
+
 @pytest.mark.parametrize("overflow", ["members", "offices", "projects"])
-def test_department_organization_caps_collections_independently(overflow):
-    leader = _employee("member-100" if overflow == "members" else "member-099")
+@pytest.mark.parametrize("extra", [1, 401])
+def test_department_organization_caps_collections_independently(overflow, extra):
+    def indices(collection):
+        return reversed(range(100 + (extra if overflow == collection else 0)))
+
+    leader = _employee(f"member-{next(indices('members')):03}")
     responses = {
         retrieval._DEPARTMENT_ANCHOR: [{"node": _organization_node("Department", "d", name="Operations")}],
         retrieval._DEPARTMENT_LEADER: [_related(leader)],
         retrieval._DEPARTMENT_MEMBERS: [
-            _related(_employee(f"member-{i:03}")) for i in reversed(range(100 + (overflow == "members")))
+            _related(_employee(f"member-{i:03}")) for i in indices("members")
         ],
         retrieval._DEPARTMENT_OFFICES: [
             _related(_organization_node("Office", f"office-{i:03}", name="HQ", city="Oslo", country="Norway"))
-            for i in reversed(range(100 + (overflow == "offices")))
+            for i in indices("offices")
         ],
         retrieval._DEPARTMENT_PROJECTS: [
             _related(_organization_node("Project", f"project-{i:03}", name="Payroll", status="cancelled"))
-            for i in reversed(range(100 + (overflow == "projects")))
+            for i in indices("projects")
         ] + [_related(_organization_node("Project", "z-invalid", name="Bad", status="unknown"), competing=True)],
     }
     session, tx = _session(responses)

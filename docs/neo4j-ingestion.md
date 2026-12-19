@@ -37,12 +37,12 @@ The [dataset orchestrator](../src/graphrag/ingestion.py) validates and serialize
 
 ## Configuration and usage
 
-Follow the [README quickstart](../README.md#quickstart) to install the package and start Neo4j. Use `docker compose stop neo4j` to stop the service while keeping its data. The Compose file publishes the Browser and Bolt ports without specifying a host bind address and stores data in a named volume.
+Follow the [README quickstart](../README.md#quickstart) to install the package and start Neo4j. Use `docker compose stop neo4j` to stop the service while keeping its data. The Compose file binds Browser and Bolt to `127.0.0.1` and stores data in a named volume.
 
 | Source | Role |
 | --- | --- |
 | [`config.yml`](../config.yml) | Application URI, username, database, and OpenAI model. The default URI is `bolt://localhost:7687` and the default database is `neo4j`. |
-| [`.env.example`](../.env.example) | Template for `.env`. The application reads secret settings from the environment or `.env`, with environment values taking precedence. Use a local password in place of the development default. Keep credentials out of the URI. |
+| [`.env.example`](../.env.example) | Template for local `.env`. The process environment takes precedence. Set a nonblank `NEO4J_PASSWORD` explicitly. Keep credentials out of the URI. |
 | [`docker-compose.yml`](../docker-compose.yml) | Local Neo4j service. Compose interpolates `NEO4J_USERNAME` and `NEO4J_PASSWORD` independently of the application YAML. Keep the application and container credentials aligned. The persistent volume carries existing database state across restarts. |
 | [`synthetic_data.yml`](../synthetic_data.yml) | Seed, reference date, initial fraction, and combined entity count targets. The generator derives per-type counts for Dataset 1. The CLI generates that dataset in memory. |
 
@@ -57,7 +57,62 @@ python -m graphrag.cli import-synthetic --help
 
 Batch size is a positive integer and defaults to 500. It limits rows per type batch, while the prepared dataset stays in memory. The database user needs permission to create and inspect constraints and write data. The default `check-db` success message is `Connected to Neo4j successfully (bolt://localhost:7687).` Successful standalone constraint initialization prints `Neo4j identity constraints initialized and verified.`
 
-### Python APIs
+## Database access separation
+
+The CLI remains local and synthetic. Its database loader resolves the YAML endpoint, user and database plus the local password. It returns no provider keys. Existing Python callers of `load_settings()` retain their combined local settings API and must also supply the password. Local `import-synthetic` still initializes constraints. Never point the local CLI at a governed target.
+
+The [database module](../src/graphrag/database.py) exposes separate Python entry points for trusted services. Inject only the selected account's four process variables by appending `URI`, `DATABASE`, `USERNAME` and `PASSWORD` to the indicated prefix. No YAML, dotenv or local fallback applies. Use a bare `neo4j+s://` or `bolt+s://` endpoint with a trusted certificate. Embedded credentials, query strings and paths are rejected.
+
+| Entry point | Environment prefix | Required database capabilities |
+| --- | --- | --- |
+| `initialize_governed_constraints()` | `GRAPHRAG_NEO4J_SCHEMA_` | Create and inspect identity constraints on the provisioned candidate |
+| `ingestion_session()` | `GRAPHRAG_NEO4J_INGESTION_` | Inspect constraints, match endpoints, merge records and replace properties on the candidate only |
+| `retrieval_session()` | `GRAPHRAG_NEO4J_RETRIEVAL_` | Inspect constraints and read the selected published target only |
+
+Use the two session factories as context managers. The writer runs read-only constraint verification before handing out a session. A missing or mismatched constraint stops setup. The reader requests read routing. These low-level APIs do not select a publication or implement user authorization. Enterprise reads require the [publication binding](adr/0008-database-and-publication-governance.md) and a trusted generation-aware adapter.
+
+Provision distinct accounts and enforce grants at the database. Keep admin and writer credentials out of reader processes. Restrict both setup and writer connections to the same isolated candidate. Verify that readers cannot write or modify schema and writers cannot administer schema or touch published targets. Configuration separation and read routing cannot establish those guarantees. The local Community stack does not test the privilege matrix.
+
+Invalid service configuration raises a fixed `ValueError` before driver creation. Setup and schema errors raise `DatabaseAccessError`. A `DatabaseCleanupError` after normal completion does not imply rollback. Preserve confirmed counts and reconcile before retry. Caller exceptions retain their original diagnostics even if cleanup also fails. Sanitize those at the application boundary.
+
+## Governed candidates
+
+Pass the [versioned audit recorder](audit-and-configuration.md#establish-a-governed-integration) as
+`audit=` when constructing the controller. A build requires capacity for both the attempt and its verification.
+
+Follow the [operating procedures](database-governance-operations.md) for recovery decisions. See the [acceptance matrix](database-governance-acceptance.md) for offline evidence and deployment prerequisites.
+
+Use the [offline controller](../src/graphrag/governed_ingestion.py) with a dedicated trusted target mapping. The [stateful test resource](../tests/test_governed_ingestion.py) demonstrates the adapter contract. There is no live target provider in this package. The local CLI and standalone writers cannot establish publication eligibility.
+
+Construct one `OfflineController` per publication stream with a fixed namespace, graph schema version, synthetic seed, approved identity lineage and trusted UTC clock. Supply explicit `BuildSpec` values from that source. The lineage is a trusted assertion of stable subject mappings. The controller cannot derive it or authenticate a seed from generated models. A changed mapping requires a separate namespace and a trusted source decision.
+
+The provider must pin the same generation across schema inspection, writer access, sealing and complete read-only verification. For a database adapter, require exclusive resource ownership, complete visibility even during the initial emptiness check, and read-after-write visibility across sessions. A filtered account can hide unexpected records. A raw session factory with credentials alone cannot satisfy this contract.
+
+Given a trusted controller, input and specification, the following operations are separate.
+
+```python
+prior = controller.selection()
+candidate = controller.build_candidate(dataset, spec, expected_counts=initial_counts(config))
+publication = controller.activate(
+    candidate.publication.publication_id, expected_revision=prior.revision,
+)
+```
+
+The controller validates and serializes the dataset once. Its immutable comparison snapshot and the private batch parameters come from the same prepared rows. The [v1 format](../src/graphrag/reconciliation.py) starts with ASCII `graphrag-graph-v1` and a zero byte. Node and edge groups each start with an unsigned 64-bit big-endian count. Each record contains its identity array and property object, each prefixed by the same width byte length. Records sort by graph identity. Compact UTF-8 JSON preserves Unicode spelling, sorts property names and tags scalar values by type. Dates use ISO calendar text and finite floats use hexadecimal text. The digest excludes operational metadata and batch size.
+
+The verifier scans every node and directed edge using a limit of the expected count plus one. It compares exact labels, mapped identities, property types and values, including relationship revision. Duplicate or unexpected records fail immediately. A successful build returns VERIFIED with evidence and the confirmed attempt summary. It never implicitly activates the candidate.
+
+| Condition | Action |
+| --- | --- |
+| Build failure | Inspect `BuildError.stage`, `confirmed`, `ingestion` and `retryable`. Only reserved attempts have a publication ID. Use `attempts(id)` for per-attempt diagnostics. Never sum creation counts across attempts. |
+| Recoverable schema or batch failure | Resolve the cause and call `replay_candidate(id, dataset, spec, expected_counts=...)`. The original binding, source window and content must match. A previous schema failure alone still requires an empty graph. A partial import must be an exact subset before full sequential replay. |
+| Uncertain writer exclusion, unexpected data or failed verification | Quarantine the target. Build on a new isolated generation. No automatic deletion or timed takeover is provided. |
+| Lost activation acknowledgement | Call `reconcile_activation(id, expected_revision=prior.revision)`. CONFIRMED means the intended selection succeeded. UNCHANGED permits an explicit retry with fresh checks. CONFLICT requires reviewing the new selection. Never automatically overwrite it. |
+| Withdrawal or rollback | Use `withdraw(expected_revision=...)` to retire the selection. Use `rebuild_retired(id, new_target_id, dataset, expected_counts=...)` to verify the original input on a fresh target. Activation remains separate. |
+
+`selection()` reports control state even after expiry. Use [PublishedGraph](neo4j-retrieval.md#authorized-python-retrieval) with the controller for offline enterprise reads. Supply a separate `Target.reader(generation)` context manager that yields a `ReaderResource` for the actual opened generation. Keep the read-only retrieval role separate from the complete reconciliation view. Metadata and attempt records exist in memory only.
+
+## Python APIs
 
 This code fragment assumes that `session` is an open Neo4j session. The caller opens and closes it.
 
@@ -128,7 +183,7 @@ Commit `1a2c047` changed [`HAS_EXPERIENCE_WITH` generation](../src/graphrag/synt
 
 ## Security and diagnostic boundaries
 
-- Keep secrets in ignored `.env` files or the process environment. The application rejects the credential fields in `config.yml`. Use a plain endpoint in the URI and pass credentials through their dedicated settings. Compose provides a local setup with a published Bolt port and a development password fallback.
+- Keep local secrets in ignored `.env` files or the process environment. The application rejects credential fields in `config.yml`. Compose requires an explicit password. The health check passes credentials through the container environment and suppresses command output. Docker administrators can still inspect container secrets. Changing `.env` does not rotate a password in an existing volume.
 - Cypher row values are parameterized. Dynamic query identifiers come from code-controlled schema mappings. Preflight validates models, graph references, and supported Neo4j property values, including finite floats and signed 64-bit integers. Datetime values with time components are rejected.
 - CLI failures use sanitized stderr diagnostics. Exit code `0` indicates success, `2` indicates invalid arguments, and `1` indicates an operational failure. The library’s `graphrag.ingestion` logger records controlled fields such as stage, type, batch number, counts, failure category, and commit outcome. It leaves global logging configuration to the calling application. Chained exception causes and full tracebacks can expose raw details, even when the public message is sanitized.
 - CLI database commands filter records from `neo4j`, `neo4j.auth_management`, `neo4j.io`, `neo4j.notifications`, `neo4j.pool`, and `neo4j.session` from driver setup through cleanup. These filters act on those origins for all Neo4j clients in the same process, including other threads, until the final active CLI database command finishes. Configured handlers still receive sanitized ingestion records and unrelated logs.

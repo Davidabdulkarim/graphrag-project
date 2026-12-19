@@ -197,7 +197,7 @@ _DEPARTMENT_ANCHOR = (
 _NAME_FIELDS = {"Employee": ("first_name", "last_name"), "Project": ("name",)}
 
 
-def _name_scan_query(label: _ResolutionEntityType) -> str:
+def _name_scan_query(label: _ResolutionEntityType, *, scoped: bool = False) -> str:
     name_fields = _NAME_FIELDS[label]
     fields = (*name_fields, "job_title" if label == "Employee" else "status")
     guarded = ", ".join(
@@ -217,8 +217,17 @@ def _name_scan_query(label: _ResolutionEntityType) -> str:
         statuses = ", ".join(repr(status.value) for status in ProjectStatus)
         summary = f"status: CASE WHEN status IN [{statuses}] THEN status END"
     identifier = ENTITY_ID_FIELDS[label]
+    population = f"WHERE node.{identifier} IN $eligible " if scoped else ""
+    if scoped and label == "Project":
+        population += "AND node.status IN ['active', 'planned'] "
+        # Check identity across all statuses without putting inactive peers in the name scan.
+        guarded += (
+            f", EXISTS {{ MATCH (peer:Project {{{identifier}: node.{identifier}}}) "
+            "WHERE peer <> node } AS duplicate"
+        )
+        summary += ", duplicate: duplicate"
     return (
-        f"MATCH (node:{label}) WITH node LIMIT $row_limit "
+        f"MATCH (node:{label}) {population}WITH node LIMIT $row_limit "
         f"WITH size(labels(node)) = 1 AS labels_ok, {guarded} "
         f"RETURN {{id: CASE WHEN size({identifier}) <= {_MAX_GRAPH_ID_UTF8_BYTES} THEN {identifier} END, "
         f"labels_ok: labels_ok, {names}, name_overflow: {readable} AND ({oversized}), {summary}}} AS node"
@@ -527,9 +536,14 @@ def _name_scan_id(row: _Fields) -> str | None:
 
 
 def _find_name_matches(
-    tx: ManagedTransaction, entity_type: _ResolutionEntityType, query: tuple[str, ...], *, partial: bool,
+    tx: ManagedTransaction, entity_type: _ResolutionEntityType, query: tuple[str, ...], *, partial: bool, eligible: frozenset[str] | None = None,
 ) -> _NameMatches | None:
-    rows = [record["node"] for record in tx.run(_NAME_SCAN_QUERIES[entity_type], row_limit=_NAME_SEARCH_LIMIT + 1)]
+    if eligible is None:
+        records = tx.run(_NAME_SCAN_QUERIES[entity_type], row_limit=_NAME_SEARCH_LIMIT + 1)
+    else:
+        records = tx.run(_name_scan_query(entity_type, scoped=True),
+                         eligible=sorted(eligible), row_limit=_NAME_SEARCH_LIMIT + 1)
+    rows = [record["node"] for record in records]
     if len(rows) > _NAME_SEARCH_LIMIT:
         return None
 
@@ -556,8 +570,10 @@ def _find_name_matches(
         if identifier is None:
             issues[IssueCode.MALFORMED_ENDPOINT] += 1
             continue
-        if identity_counts[identifier] > 1:
+        if identity_counts[identifier] > 1 or row.get("duplicate", False):
             duplicate_ids.add(identifier)
+            continue
+        if eligible is not None and entity_type == "Project" and row["status"] not in ("active", "planned"):
             continue
         if not row["labels_ok"]:
             issues[IssueCode.MALFORMED_ENDPOINT] += 1
@@ -592,8 +608,9 @@ def _find_name_matches(
 
 def _resolve_full_name(
     tx: ManagedTransaction, entity_type: _ResolutionEntityType, query: tuple[str, ...],
+    *, eligible: frozenset[str] | None = None,
 ) -> EntityResolutionResult:
-    matches = _find_name_matches(tx, entity_type, query, partial=False)
+    matches = _find_name_matches(tx, entity_type, query, partial=False, eligible=eligible)
     if matches is None:
         return EntityResolutionResult(EntityResolutionStatus.SEARCH_LIMIT)
     if len(matches.candidates) > 1:
@@ -609,8 +626,9 @@ def _resolve_full_name(
 
 def _suggest_by_name(
     tx: ManagedTransaction, entity_type: _ResolutionEntityType, query: tuple[str, ...],
+    *, eligible: frozenset[str] | None = None,
 ) -> EntitySuggestionsResult:
-    matches = _find_name_matches(tx, entity_type, query, partial=True)
+    matches = _find_name_matches(tx, entity_type, query, partial=True, eligible=eligible)
     if matches is None:
         return EntitySuggestionsResult(EntitySuggestionsStatus.SEARCH_LIMIT)
     if matches.candidates:
@@ -721,7 +739,17 @@ def _assignment(edge: _GroupedEdge, project_id: str) -> ProjectAssignment | None
     )
 
 
-def _project_staffing(tx: ManagedTransaction, project_id: str) -> ProjectStaffingResult:
+# Private collection selectors run before ranking. Local reads retain all valid facts.
+_Include = Callable[[str, str], bool]
+
+
+def _all_items(collection: str, identifier: str) -> bool:
+    return True
+
+
+def _project_staffing(
+    tx: ManagedTransaction, project_id: str, *, include: _Include = _all_items, on_date: date | None = None,
+) -> ProjectStaffingResult:
     lookup, project, token = _project_anchor(tx, project_id)
     if project is None or token is None:
         return ProjectStaffingResult(lookup)
@@ -739,24 +767,30 @@ def _project_staffing(tx: ManagedTransaction, project_id: str) -> ProjectStaffin
             _employee(manager_node), _edge("Employee", manager_node["id"], "MANAGES", "Project", project_id),
         )
 
-    assignments = []
-    seen_assignment = False
-    for edge in _grouped_edges(tx, _ASSIGNMENTS, token):
-        seen_assignment = True
-        if not _checked_endpoint(edge, "Employee", issues, *_EMPLOYEE_FIELDS):
-            rejected.add("assignments")
-            continue
-        assignment = _assignment(edge, project_id)
-        if assignment is None:
-            issues[IssueCode.MALFORMED_PROPERTIES] += 1
-            rejected.add("assignments")
-        else:
-            assignments.append(assignment)
+    seen_assignment = manager_assigned = False
+
+    def eligible_assignments():
+        nonlocal seen_assignment, manager_assigned
+        for edge in _grouped_edges(tx, _ASSIGNMENTS, token):
+            seen_assignment = True
+            if not _checked_endpoint(edge, "Employee", issues, *_EMPLOYEE_FIELDS):
+                rejected.add("assignments")
+                continue
+            assignment = _assignment(edge, project_id)
+            if assignment is None:
+                issues[IssueCode.MALFORMED_PROPERTIES] += 1
+                rejected.add("assignments")
+            elif (include("assignments", assignment.employee.employee_id)
+                  and (on_date is None or assignment.start_date <= on_date <= assignment.end_date)):
+                if manager and assignment.employee == manager.employee:
+                    manager_assigned = True
+                yield assignment
+
+    assignments = nsmallest(_RESULT_LIMIT + 1, eligible_assignments(), key=lambda item: item.employee.employee_id)
     if not seen_assignment:
         issues[IssueCode.MISSING_ASSIGNMENT] += 1
-    if manager and not any(item.employee == manager.employee for item in assignments):
+    if manager and not manager_assigned:
         issues[IssueCode.MISSING_MANAGER_ASSIGNMENT] += 1
-    assignments.sort(key=lambda item: item.employee.employee_id)
     return ProjectStaffingResult(
         lookup, project, owner, manager, tuple(assignments[:_RESULT_LIMIT]),
         _summarize(issues), len(assignments) > _RESULT_LIMIT,
@@ -787,7 +821,7 @@ def get_project_staffing(session: Session, project_id: str) -> ProjectStaffingRe
 
 def _dependency_items(
     tx: ManagedTransaction, project_id: str, token: str, issues: Counter[IssueCode],
-    rejected: set[str], *, incoming: bool,
+    rejected: set[str], *, incoming: bool, include: _Include, current_only: bool,
 ) -> Iterator[ProjectDependency]:
     query = _DEPENDENTS if incoming else _PREREQUISITES
     for edge in _grouped_edges(tx, query, token):
@@ -802,11 +836,17 @@ def _dependency_items(
             rejected.add("dependents" if incoming else "prerequisites")
             continue
         neighbor = ProjectSummary(node["id"], node["name"], ProjectStatus(node["status"]))
+        if current_only and neighbor.status not in (ProjectStatus.ACTIVE, ProjectStatus.PLANNED):
+            continue
         source, target = (neighbor.project_id, project_id) if incoming else (project_id, neighbor.project_id)
+        if not include("dependents" if incoming else "prerequisites", neighbor.project_id):
+            continue
         yield ProjectDependency(neighbor, _edge("Project", source, "DEPENDS_ON", "Project", target))
 
 
-def _project_dependencies(tx: ManagedTransaction, project_id: str) -> ProjectDependenciesResult:
+def _project_dependencies(
+    tx: ManagedTransaction, project_id: str, *, include: _Include = _all_items, current_only: bool = False,
+) -> ProjectDependenciesResult:
     lookup, project, token = _project_anchor(tx, project_id)
     if project is None or token is None:
         return ProjectDependenciesResult(lookup)
@@ -814,11 +854,13 @@ def _project_dependencies(tx: ManagedTransaction, project_id: str) -> ProjectDep
     issues: Counter[IssueCode] = Counter()
     rejected: set[str] = set()
     prerequisites = nsmallest(
-        _RESULT_LIMIT + 1, _dependency_items(tx, project_id, token, issues, rejected, incoming=False),
+        _RESULT_LIMIT + 1, _dependency_items(tx, project_id, token, issues, rejected, incoming=False,
+                                            include=include, current_only=current_only),
         key=lambda item: item.project.project_id,
     )
     dependents = nsmallest(
-        _RESULT_LIMIT + 1, _dependency_items(tx, project_id, token, issues, rejected, incoming=True),
+        _RESULT_LIMIT + 1, _dependency_items(tx, project_id, token, issues, rejected, incoming=True,
+                                            include=include, current_only=current_only),
         key=lambda item: item.project.project_id,
     )
     return ProjectDependenciesResult(
@@ -890,7 +932,10 @@ def _context_requirements(
         )
 
 
-def _project_context(tx: ManagedTransaction, project_id: str) -> ProjectContextResult:
+def _project_context(
+    tx: ManagedTransaction, project_id: str, *, include: _Include = _all_items,
+    client_field: Callable[[str, str, str], bool] | None = None,
+) -> ProjectContextResult:
     lookup, node = _anchor(tx, _PROJECT_CONTEXT_ANCHOR, project_id, "Project")
     if node is None:
         return ProjectContextResult(lookup)
@@ -903,15 +948,23 @@ def _project_context(tx: ManagedTransaction, project_id: str) -> ProjectContextR
     token = node["token"]
     details = _project_details(node, issues, rejected)
     owner = _project_owner(tx, project_id, token, issues, rejected)
+
+    def client_value(endpoint: _Fields, field: str) -> str | None:
+        if client_field is not None and not client_field("Client", endpoint["id"], field):
+            return None
+        value = endpoint.get(field)
+        return value if _text(value) else None
+
+    required = _CLIENT_FIELDS if client_field is None else ("name",)
     client_edges = _project_context_endpoints(
-        tx, _PROJECT_CLIENTS, token, issues, "Client", _CLIENT_FIELDS, rejected=rejected, collection="clients",
+        tx, _PROJECT_CLIENTS, token, issues, "Client", required, rejected=rejected, collection="clients",
     )
     clients = nsmallest(_RESULT_LIMIT + 1, (
         ProjectClient(
-            endpoint["id"], endpoint["name"], endpoint["industry"], endpoint["country"],
+            endpoint["id"], endpoint["name"], client_value(endpoint, "industry"), client_value(endpoint, "country"),
             _edge("Project", project_id, "DELIVERED_FOR", "Client", endpoint["id"]),
         )
-        for endpoint in (edge.endpoint for edge in client_edges)
+        for endpoint in (edge.endpoint for edge in client_edges) if include("clients", endpoint["id"])
     ), key=lambda item: item.client_id)
     technology_edges = _project_context_endpoints(
         tx, _PROJECT_TECHNOLOGIES, token, issues, "Technology", _TECHNOLOGY_FIELDS,
@@ -922,10 +975,11 @@ def _project_context(tx: ManagedTransaction, project_id: str) -> ProjectContextR
             endpoint["id"], endpoint["name"], endpoint["category"],
             _edge("Project", project_id, "USES_TECHNOLOGY", "Technology", endpoint["id"]),
         )
-        for endpoint in (edge.endpoint for edge in technology_edges)
+        for endpoint in (edge.endpoint for edge in technology_edges) if include("technologies", endpoint["id"])
     ), key=lambda item: item.technology_id)
     requirements = nsmallest(
-        _RESULT_LIMIT + 1, _context_requirements(tx, project_id, token, issues, rejected),
+        _RESULT_LIMIT + 1, (item for item in _context_requirements(tx, project_id, token, issues, rejected)
+                            if include("requirements", item.skill_id)),
         key=lambda item: item.skill_id,
     )
     return ProjectContextResult(
@@ -944,7 +998,8 @@ def get_project_context(session: Session, project_id: str) -> ProjectContextResu
 
 def _employee_items(
     tx: ManagedTransaction, employee_id: str, query: str, label: EntityType,
-    parse: Callable[[_GroupedEdge, str], _T | None], *fields: str, collection: str,
+    parse: Callable[[_GroupedEdge, str], _T | None], *fields: str, collection: str, include: _Include,
+    on_date: date | None = None,
 ) -> tuple[LookupStatus, EmployeeSummary | None, tuple[_T, ...], tuple[DataIssue, ...], bool, frozenset[str]]:
     lookup, employee, token = _employee_anchor(tx, employee_id)
     if token is None:
@@ -952,18 +1007,25 @@ def _employee_items(
 
     issues: Counter[IssueCode] = Counter()
     rejected: set[str] = set()
-    items = []
-    for edge in _grouped_edges(tx, query, token):
-        if not _checked_endpoint(edge, label, issues, *fields):
-            rejected.add(collection)
-            continue
-        item = parse(edge, employee_id)
-        if item is None:
-            issues[IssueCode.MALFORMED_PROPERTIES] += 1
-            rejected.add(collection)
-        else:
-            items.append((edge.endpoint["id"], item))
-    items.sort(key=lambda pair: pair[0])
+
+    def eligible_items():
+        for edge in _grouped_edges(tx, query, token):
+            if not _checked_endpoint(edge, label, issues, *fields):
+                rejected.add(collection)
+                continue
+            item = parse(edge, employee_id)
+            if item is None:
+                issues[IssueCode.MALFORMED_PROPERTIES] += 1
+                rejected.add(collection)
+            elif on_date is not None and isinstance(item, EmployeeProjectAssignment) and (
+                item.project.status not in (ProjectStatus.ACTIVE, ProjectStatus.PLANNED)
+                or not item.start_date <= on_date <= item.end_date
+            ):
+                continue
+            elif include(collection, edge.endpoint["id"]):
+                yield edge.endpoint["id"], item
+
+    items = nsmallest(_RESULT_LIMIT + 1, eligible_items(), key=lambda pair: pair[0])
     return (
         lookup, employee, tuple(item for _, item in items[:_RESULT_LIMIT]),
         _summarize(issues), len(items) > _RESULT_LIMIT, frozenset(rejected),
@@ -981,9 +1043,12 @@ def _employee_project_assignment(edge: _GroupedEdge, employee_id: str) -> Employ
     )
 
 
-def _employee_projects(tx: ManagedTransaction, employee_id: str) -> EmployeeProjectsResult:
+def _employee_projects(
+    tx: ManagedTransaction, employee_id: str, *, include: _Include = _all_items, on_date: date | None = None,
+) -> EmployeeProjectsResult:
     return EmployeeProjectsResult(*_employee_items(
-        tx, employee_id, _EMPLOYEE_PROJECTS, "Project", _employee_project_assignment, "name", collection="assignments",
+        tx, employee_id, _EMPLOYEE_PROJECTS, "Project", _employee_project_assignment, "name",
+        collection="assignments", include=include, on_date=on_date,
     ))
 
 
@@ -993,7 +1058,10 @@ def get_employee_projects(session: Session, employee_id: str) -> EmployeeProject
     return _read(session, "Employee projects retrieval", lambda tx: _employee_projects(tx, employee_id))
 
 
-def _management_chain(tx: ManagedTransaction, employee_id: str) -> ManagementChainResult:
+def _management_chain(
+    tx: ManagedTransaction, employee_id: str, *, include: _Include = _all_items,
+    continue_from: Callable[[str], bool] | None = None,
+) -> ManagementChainResult:
     lookup, start, token = _employee_anchor(tx, employee_id)
     if start is None or token is None:
         return ManagementChainResult(lookup)
@@ -1021,13 +1089,19 @@ def _management_chain(tx: ManagedTransaction, employee_id: str) -> ManagementCha
         if token in visited:
             termination = ChainTermination.CYCLE
             break
+        manager = _employee(manager_node)
+        if not include("hops", manager.employee_id):
+            termination = None
+            break
         if len(hops) == _MANAGEMENT_DEPTH:
             termination = ChainTermination.DEPTH_LIMIT
             break
-        manager = _employee(manager_node)
         hops.append(ManagementHop(
             manager, _edge("Employee", current.employee_id, "REPORTS_TO", "Employee", manager.employee_id),
         ))
+        if continue_from is not None and not continue_from(manager.employee_id):
+            termination = None
+            break
         visited.add(token)
         current = manager
 
@@ -1047,27 +1121,31 @@ def get_management_chain(session: Session, employee_id: str) -> ManagementChainR
     return _read(session, "Management chain retrieval", lambda tx: _management_chain(tx, employee_id))
 
 
-def _direct_reports(tx: ManagedTransaction, employee_id: str) -> DirectReportsResult:
+def _direct_reports(tx: ManagedTransaction, employee_id: str, *, include: _Include = _all_items) -> DirectReportsResult:
     lookup, manager, token = _employee_anchor(tx, employee_id)
     if token is None:
         return DirectReportsResult(lookup)
 
     issues: Counter[IssueCode] = Counter()
     rejected: set[str] = set()
-    reports = []
-    for edge in _grouped_edges(tx, _DIRECT_REPORTS, token):
-        node = edge.endpoint
-        usable = _checked_endpoint(edge, "Employee", issues, *_EMPLOYEE_FIELDS)
-        invalid_reporting = node["token"] == token or ("Employee" in node["labels"] and node["job_title"] == "CEO")
-        if invalid_reporting:
-            issues[IssueCode.INVALID_REPORTING_EDGE] += 1
-        if usable and not invalid_reporting:
-            reports.append(DirectReport(
-                _employee(node), _edge("Employee", node["id"], "REPORTS_TO", "Employee", employee_id),
-            ))
-        else:
-            rejected.add("reports")
-    reports.sort(key=lambda item: item.employee.employee_id)
+
+    def eligible_reports():
+        for edge in _grouped_edges(tx, _DIRECT_REPORTS, token):
+            node = edge.endpoint
+            usable = _checked_endpoint(edge, "Employee", issues, *_EMPLOYEE_FIELDS)
+            invalid_reporting = node["token"] == token or ("Employee" in node["labels"] and node["job_title"] == "CEO")
+            if invalid_reporting:
+                issues[IssueCode.INVALID_REPORTING_EDGE] += 1
+            if usable and not invalid_reporting:
+                if not include("reports", node["id"]):
+                    continue
+                yield DirectReport(
+                    _employee(node), _edge("Employee", node["id"], "REPORTS_TO", "Employee", employee_id),
+                )
+            else:
+                rejected.add("reports")
+
+    reports = nsmallest(_RESULT_LIMIT + 1, eligible_reports(), key=lambda item: item.employee.employee_id)
     return DirectReportsResult(
         lookup, manager, tuple(reports[:_RESULT_LIMIT]), _summarize(issues), len(reports) > _RESULT_LIMIT,
         rejected_collections=frozenset(rejected),
@@ -1124,21 +1202,35 @@ def get_employee_organization(session: Session, employee_id: str) -> EmployeeOrg
 
 def _department_endpoints(
     tx: ManagedTransaction, query: str, token: str, label: EntityType, issues: Counter[IssueCode], *fields: str,
-    rejected: set[str], collection: str,
+    rejected: set[str], collection: str, include: _Include,
+    current_only: bool = False, leader: _Fields | None = None,
 ) -> tuple[list[_Fields], bool]:
-    endpoints = []
-    seen_edge = False
-    for edge in _grouped_edges(tx, query, token):
-        seen_edge = True
-        if _checked_endpoint(edge, label, issues, *fields):
-            endpoints.append(edge.endpoint)
-        else:
-            rejected.add(collection)
-    endpoints.sort(key=lambda node: node["id"])
+    seen_edge = leader_found = False
+
+    def eligible_endpoints():
+        nonlocal seen_edge, leader_found
+        for edge in _grouped_edges(tx, query, token):
+            seen_edge = True
+            if not _checked_endpoint(edge, label, issues, *fields):
+                rejected.add(collection)
+                continue
+            if current_only and edge.endpoint["status"] not in (ProjectStatus.ACTIVE, ProjectStatus.PLANNED):
+                continue
+            if include(collection, edge.endpoint["id"]):
+                # Membership is about the entire eligible set, including rows beyond the cutoff.
+                if leader is not None and edge.endpoint["token"] == leader["token"]:
+                    leader_found = True
+                yield edge.endpoint
+
+    endpoints = nsmallest(_RESULT_LIMIT + 1, eligible_endpoints(), key=lambda node: node["id"])
+    if leader is not None and not leader_found:
+        issues[IssueCode.LEADER_MEMBERSHIP_MISMATCH] += 1
     return endpoints, seen_edge
 
 
-def _department_organization(tx: ManagedTransaction, department_id: str) -> DepartmentOrganizationResult:
+def _department_organization(
+    tx: ManagedTransaction, department_id: str, *, include: _Include = _all_items, current_only: bool = False,
+) -> DepartmentOrganizationResult:
     lookup, node = _anchor(tx, _DEPARTMENT_ANCHOR, department_id, "Department")
     if node is None:
         return DepartmentOrganizationResult(lookup)
@@ -1155,13 +1247,15 @@ def _department_organization(tx: ManagedTransaction, department_id: str) -> Depa
         rejected=rejected, collection="leader",
     )
     members, _ = _department_endpoints(
-        tx, _DEPARTMENT_MEMBERS, token, "Employee", issues, *_EMPLOYEE_FIELDS, rejected=rejected, collection="members",
+        tx, _DEPARTMENT_MEMBERS, token, "Employee", issues, *_EMPLOYEE_FIELDS,
+        rejected=rejected, collection="members", include=include, leader=leader_node,
     )
     offices, seen_office = _department_endpoints(
-        tx, _DEPARTMENT_OFFICES, token, "Office", issues, *_OFFICE_FIELDS, rejected=rejected, collection="offices",
+        tx, _DEPARTMENT_OFFICES, token, "Office", issues, *_OFFICE_FIELDS, rejected=rejected, collection="offices", include=include,
     )
     projects, _ = _department_endpoints(
-        tx, _DEPARTMENT_PROJECTS, token, "Project", issues, "name", "status", rejected=rejected, collection="projects",
+        tx, _DEPARTMENT_PROJECTS, token, "Project", issues, "name", "status", rejected=rejected,
+        collection="projects", include=include, current_only=current_only,
     )
     if not seen_office:
         issues[IssueCode.MISSING_DEPARTMENT_OFFICE] += 1
@@ -1171,8 +1265,6 @@ def _department_organization(tx: ManagedTransaction, department_id: str) -> Depa
         leader = DepartmentLeader(
             _employee(leader_node), _edge("Employee", leader_node["id"], "LEADS", "Department", department_id),
         )
-        if not any(member["token"] == leader_node["token"] for member in members):
-            issues[IssueCode.LEADER_MEMBERSHIP_MISMATCH] += 1
 
     return DepartmentOrganizationResult(
         lookup, department, leader,
@@ -1229,9 +1321,9 @@ def _employee_skill(edge: _GroupedEdge, employee_id: str) -> EmployeeSkill | Non
     )
 
 
-def _employee_skills(tx: ManagedTransaction, employee_id: str) -> EmployeeSkillsResult:
+def _employee_skills(tx: ManagedTransaction, employee_id: str, *, include: _Include = _all_items) -> EmployeeSkillsResult:
     return EmployeeSkillsResult(*_employee_items(
-        tx, employee_id, _EMPLOYEE_SKILLS, "Skill", _employee_skill, *_CATALOG_FIELDS, collection="skills",
+        tx, employee_id, _EMPLOYEE_SKILLS, "Skill", _employee_skill, *_CATALOG_FIELDS, collection="skills", include=include,
     ))
 
 
@@ -1252,10 +1344,10 @@ def _employee_technology(edge: _GroupedEdge, employee_id: str) -> EmployeeTechno
     )
 
 
-def _employee_technologies(tx: ManagedTransaction, employee_id: str) -> EmployeeTechnologiesResult:
+def _employee_technologies(tx: ManagedTransaction, employee_id: str, *, include: _Include = _all_items) -> EmployeeTechnologiesResult:
     return EmployeeTechnologiesResult(*_employee_items(
         tx, employee_id, _EMPLOYEE_TECHNOLOGIES, "Technology", _employee_technology, *_CATALOG_FIELDS,
-        collection="technologies",
+        collection="technologies", include=include,
     ))
 
 
@@ -1339,7 +1431,7 @@ def _skill_candidates(
             ))
 
 
-def _recorded_skill_coverage(tx: ManagedTransaction, project_id: str) -> RecordedSkillCoverageResult:
+def _recorded_skill_coverage(tx: ManagedTransaction, project_id: str, *, include: _Include = _all_items) -> RecordedSkillCoverageResult:
     lookup, project, token = _project_anchor(tx, project_id)
     if project is None or token is None:
         return RecordedSkillCoverageResult(lookup)
@@ -1362,8 +1454,11 @@ def _recorded_skill_coverage(tx: ManagedTransaction, project_id: str) -> Recorde
         )
 
     rejected: set[str] = set()
+    if not all(include("requirements", item.skill_id) for item in requirements.values()):
+        return RecordedSkillCoverageResult(lookup, project, CoverageAssessment.INDETERMINATE)
     candidates = nsmallest(
-        _RESULT_LIMIT + 1, _skill_candidates(tx, requirements, issues, rejected),
+        _RESULT_LIMIT + 1, (item for item in _skill_candidates(tx, requirements, issues, rejected)
+                            if include("candidates", item.employee.employee_id)),
         key=lambda candidate: candidate.employee.employee_id,
     )
     return RecordedSkillCoverageResult(

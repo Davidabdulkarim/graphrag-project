@@ -382,8 +382,8 @@ class ProjectDetails:
 class ProjectClient:
     client_id: str
     name: str
-    industry: str
-    country: str
+    industry: str | None
+    country: str | None
     evidence: EdgeEvidence
 
 

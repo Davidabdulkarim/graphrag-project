@@ -1,81 +1,20 @@
 """Command-line entry point for local GraphRAG operations."""
 
 import argparse
-from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
-import logging
+from contextlib import ExitStack
 import re
 import sys
-from threading import Lock
-
-from neo4j import GraphDatabase, Session
 
 from graphrag.chatbot import MAX_PROCESS_REQUESTS, MIN_QUESTION_REQUESTS, Chat, ChatError, provider_diagnostic
-from graphrag.config import LLMConfigIssue, LLMConfigurationError, Settings, get_settings
+from graphrag.config import LLMConfigIssue, LLMConfigurationError, load_local_database
+from graphrag.database import local_chat_sessions, local_session
 from graphrag.constraints import initialize_constraints
+from graphrag.identity import ExecutionMode, IdentityError, local_context, require_local_chat
 from graphrag.ingestion import DatasetIngestionError, IngestionSummary, ingest_dataset
 from graphrag.llm import open_provider
 from graphrag.llm.contracts import ProviderError
 from graphrag.synthetic_data.config import load_synthetic_data_config
 from graphrag.synthetic_data.generator import generate_initial_dataset, initial_counts
-
-
-_NEO4J_LOG_ORIGINS = (
-    "neo4j",
-    "neo4j.auth_management",
-    "neo4j.io",
-    "neo4j.notifications",
-    "neo4j.pool",
-    "neo4j.session",
-)
-_database_logging_lock = Lock()
-_database_logging_scopes = 0
-_database_logging_cleanup = ExitStack()
-
-
-@contextmanager
-def _database_logging() -> Iterator[None]:
-    """Mute verified driver origins before handler dispatch during CLI database work."""
-    global _database_logging_scopes
-
-    with _database_logging_lock:
-        if _database_logging_scopes == 0:
-            def drop_driver_record(_record: logging.LogRecord) -> bool:
-                return False
-
-            with ExitStack() as setup:
-                for name in _NEO4J_LOG_ORIGINS:
-                    logger = logging.getLogger(name)
-                    setup.callback(logger.removeFilter, drop_driver_record)
-                    logger.addFilter(drop_driver_record)
-
-                # Keep the default CLI diagnostic without a separate lastResort
-                # message. Configured handlers still receive ingestion records.
-                ingestion = logging.getLogger("graphrag.ingestion")
-                handler = logging.NullHandler()
-                setup.callback(ingestion.removeHandler, handler)
-                ingestion.addHandler(handler)
-                _database_logging_cleanup.enter_context(setup.pop_all())
-        _database_logging_scopes += 1
-
-    try:
-        yield
-    finally:
-        with _database_logging_lock:
-            _database_logging_scopes -= 1
-            if _database_logging_scopes == 0:
-                _database_logging_cleanup.close()
-
-
-@contextmanager
-def _database_session(settings: Settings) -> Iterator[Session]:
-    with _database_logging():
-        with GraphDatabase.driver(
-            settings.neo4j_uri,
-            auth=(settings.neo4j_username, settings.neo4j_password.get_secret_value()),
-        ) as driver:
-            with driver.session(database=settings.neo4j_database) as session:
-                yield session
 
 
 def _connection_success(uri: str) -> str:
@@ -93,7 +32,7 @@ def check_database() -> int:
     """Verify that Neo4j is reachable and credentials are accepted."""
 
     try:
-        settings = get_settings()
+        settings = load_local_database()
     except Exception as exc:
         print(
             f"Configuration error ({type(exc).__name__}). "
@@ -103,7 +42,7 @@ def check_database() -> int:
         return 1
 
     try:
-        with _database_session(settings) as session:
+        with local_session(settings) as session:
             session.run("RETURN 1").consume()
     except Exception as exc:
         print(
@@ -121,7 +60,7 @@ def init_constraints() -> int:
     """Create and verify uniqueness constraints for mapped entity identities."""
 
     try:
-        settings = get_settings()
+        settings = load_local_database()
     except Exception as exc:
         print(
             f"Configuration error ({type(exc).__name__}). "
@@ -131,7 +70,7 @@ def init_constraints() -> int:
         return 1
 
     try:
-        with _database_session(settings) as session:
+        with local_session(settings) as session:
             initialize_constraints(session)
     except Exception as exc:
         print(
@@ -190,7 +129,7 @@ def _import_synthetic(synthetic_config: str | None, batch_size: int) -> int:
         return _fail("Synthetic dataset generation failed. Check the synthetic configuration.")
 
     try:
-        settings = get_settings()
+        settings = load_local_database()
     except Exception:
         return _fail("Application configuration failed. Check config.yml and environment/.env settings.")
 
@@ -198,7 +137,7 @@ def _import_synthetic(synthetic_config: str | None, batch_size: int) -> int:
     summary: IngestionSummary | None = None
     constraints_ready = False
     try:
-        with _database_session(settings) as session:
+        with local_session(settings) as session:
             try:
                 initialize_constraints(session)
                 constraints_ready = True
@@ -265,7 +204,11 @@ def _chat_input(prompt: str) -> str:
     return text
 
 
-def _chat(*, live: bool, allow_paid: bool, confirm_gemini_free_tier: bool, max_requests: int) -> int:
+def _chat(*, mode: ExecutionMode, live: bool, allow_paid: bool, confirm_gemini_free_tier: bool, max_requests: int) -> int:
+    try:
+        require_local_chat(mode)
+    except IdentityError as error:
+        return _fail(error.issue.value)
     if not live:
         return _fail("Live model requests require --live.")
     failure = None
@@ -283,19 +226,11 @@ def _chat(*, live: bool, allow_paid: bool, confirm_gemini_free_tier: bool, max_r
                         return _fail(error.issue.value)
                     raise
                 stage = "Chat database setup failed. Check the application settings and database availability."
-                settings = get_settings()
-                resources.enter_context(_database_logging())
-                driver = resources.enter_context(GraphDatabase.driver(
-                    settings.neo4j_uri,
-                    auth=(settings.neo4j_username, settings.neo4j_password.get_secret_value()),
-                    connection_timeout=2.0, connection_acquisition_timeout=3.0, max_transaction_retry_time=0.0,
-                ))
-
-                def session():
-                    return driver.session(database=settings.neo4j_database)
+                settings = load_local_database()
+                session = resources.enter_context(local_chat_sessions(settings))
 
                 stage = "Chat failed."
-                chat = Chat(provider, session, max_requests=max_requests)
+                chat = Chat(provider, session, context_factory=local_context, max_requests=max_requests)
                 while chat.remaining_requests >= MIN_QUESTION_REQUESTS:
                     try:
                         question = _chat_input("Question (/cancel, /reset, /quit): ")
@@ -371,7 +306,11 @@ def main() -> None:
     commands.add_parser(
         "init-constraints", help="Initialize Neo4j identity constraints", allow_abbrev=False,
     )
-    chat = commands.add_parser("chat", help="Ask natural-language graph questions", allow_abbrev=False)
+    chat = commands.add_parser(
+        "chat", help="Ask questions in local development mode",
+        description="Local development with synthetic data only. No user authentication or access filtering.",
+        allow_abbrev=False,
+    )
     chat.add_argument("--live", action="store_true", help="Authorize live model requests")
     billing = chat.add_mutually_exclusive_group()
     billing.add_argument("--allow-paid", action="store_true", help="Authorize OpenAI charges")
@@ -398,7 +337,7 @@ def main() -> None:
     if args.command == "init-constraints":
         raise SystemExit(init_constraints())
     if args.command == "chat":
-        raise SystemExit(_chat(live=args.live, allow_paid=args.allow_paid,
+        raise SystemExit(_chat(mode=ExecutionMode.LOCAL, live=args.live, allow_paid=args.allow_paid,
                                confirm_gemini_free_tier=args.confirm_gemini_free_tier,
                                max_requests=args.max_requests))
     raise SystemExit(_import_synthetic(args.synthetic_config, args.batch_size))

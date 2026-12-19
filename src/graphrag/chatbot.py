@@ -14,6 +14,8 @@ from neo4j.exceptions import DriverError, Neo4jError, UnsupportedServerProduct
 from graphrag import graph_retriever as graph
 from graphrag import qa_tools as tools
 from graphrag import retrieval_models as rm
+from graphrag.identity import IdentityError, IdentityIssue, RequestContext, require_local_chat
+from graphrag.authorization.projections import ScopedResult
 from graphrag.llm.contracts import (
     MAX_TIMEOUT_SECONDS, SUBMIT_ANSWER, Provider, ProviderError, ToolCall, validate_tool_arguments,
 )
@@ -104,6 +106,7 @@ _STOP_NOTICES = {
     "evidence": "The evidence budget prevented delivering all results.",
 }
 _INSUFFICIENT = "The available evidence is insufficient to answer the question."
+_PARTIAL_PREFIX = "Partial answer\n"
 _DATABASE_OMISSION = "A database read failed, so some requested information is unavailable."
 _LIMIT = "The question's work budget is exhausted."
 _CLARIFY = "Please clarify the intended target or request."
@@ -309,9 +312,11 @@ class _ReusedName:
 @dataclass
 class _Question:
     deadline: float
+    context: RequestContext
     ledger: EvidenceLedger = field(default_factory=EvidenceLedger)
     requests: int = 0
     resolutions: int = 0
+    authorization_reads: int = 0
     reads: set[tuple[str, rm.EntityIdentity]] = field(default_factory=set)
     cache: dict[_Target, rm.EntityResolutionResult] = field(default_factory=dict)
     roots: set[_Target] = field(default_factory=set)
@@ -331,6 +336,19 @@ class _Question:
     origins: dict[str, set[str]] = field(default_factory=dict)
     omissions: bool = False
     list_requested: bool = False
+
+    @property
+    def retrievals(self) -> int:
+        return len(self.reads) + self.authorization_reads
+
+    def charge_retrieval(self, key: tuple[str, rm.EntityIdentity] | None = None) -> None:
+        if self.retrievals >= MAX_RETRIEVALS:
+            raise _WorkLimit()
+        if key is None:
+            # Authorization consumes capacity without providing reusable evidence.
+            self.authorization_reads += 1
+        else:
+            self.reads.add(key)
 
     def commit_binding(self, proposed: "_Question") -> None:
         self.completed = proposed.completed
@@ -371,7 +389,7 @@ class _Question:
 
 @dataclass(frozen=True)
 class _FoundRead:
-    result: RetrievalResult
+    result: RetrievalResult | ScopedResult
     read: _CompletedRead
     binding: _Question
 
@@ -603,7 +621,7 @@ def _literal_targets(text: str) -> tuple[_Target, ...]:
 
 def _valid_text(text: str, limit: int) -> bool:
     try:
-        return bool(text.strip()) and len(text.encode("utf-8")) <= limit
+        return len(text) <= limit and bool(text.strip()) and len(text.encode("utf-8")) <= limit
     except UnicodeEncodeError:
         return False
 
@@ -1083,7 +1101,7 @@ def _render_delivered_answer(
         return tools.render_submission(answer), answer
     output = ("\n" if flat else "\n\n").join(rendered)
     if incomplete:
-        output = "Partial answer\n" + output
+        output = _PARTIAL_PREFIX + output
     return output, tools.ValidatedSubmission(
         tools.TerminalStatus.ANSWERED, mode, excerpt_refs=tuple(dict.fromkeys(cited)),
     )
@@ -1196,7 +1214,7 @@ def _continuation_cutoff(
         return None
     if min(costs) > MAX_RESOLUTIONS - question.resolutions:
         return "resolver"
-    if len(question.reads) >= MAX_RETRIEVALS:
+    if question.retrievals >= MAX_RETRIEVALS:
         return "retrieval"
     if evidence_bytes <= 0:
         return "evidence"
@@ -1271,11 +1289,13 @@ class Chat:
 
     def __init__(
         self, provider: Provider, session: Callable[[], AbstractContextManager[Session]], *,
+        context_factory: Callable[[], RequestContext],
         max_requests: int = MAX_PROCESS_REQUESTS, clock: Callable[[], float] = monotonic,
     ):
         if type(max_requests) is not int or not 1 <= max_requests <= MAX_PROCESS_REQUESTS:
             raise ValueError("Invalid chat request limit.")
         self._provider = provider
+        self._context_factory = context_factory
         self._session = session
         self._clock = clock
         self._max_requests = max_requests
@@ -1335,6 +1355,9 @@ class Chat:
 
     def _compatible_focus(self, label: str) -> tuple[rm.EntityIdentity, ...]:
         return tuple(item for item in self.focus if item.label == label)
+
+    def _followup_focus(self, label: str) -> tuple[rm.EntityIdentity, ...]:
+        return self._compatible_focus(label)
 
     def _context(self, text: str, correction: _Target | None) -> str:
         reference = _BACK_REFERENCE.match(text)
@@ -1458,6 +1481,21 @@ class Chat:
             raise _WorkLimit(resource="resolver")
         question.resolutions += 1
 
+    def _reader(self, session) -> tools.QuestionReader:
+        return tools.LocalReader(session)
+
+    def _before_step(self, exchange, declarations, staged):
+        """Local execution has no enterprise disclosure policy."""
+
+    def _provider_step(self, question, exchange, declarations, staged):
+        self._before_step(exchange, declarations, staged)
+        timeout = min(MAX_TIMEOUT_SECONDS, self._time_left(question))
+        if staged is not None:
+            question.ledger.mark_submitted(staged)
+        question.requests += 1
+        self._requests += 1
+        return exchange.step(declarations, staged.result if staged else None, timeout=timeout)
+
     def _resolve(self, question, session, label, reference, *, match_by, fresh=False, cache=None):
         if cache is None:
             cache = question.cache
@@ -1466,7 +1504,7 @@ class Chat:
             return cache[key]
         self._charge_resolution(question)
         try:
-            result = graph.resolve_entity(session, label, reference, match_by=match_by)
+            result = self._reader(session).resolve(label, reference, match_by=match_by)
         except ValueError:
             raise tools.ToolValidationError("Invalid retrieval reference.") from None
         self._time_left(question)
@@ -1550,9 +1588,7 @@ class Chat:
                 ), None)
                 duplicate = _WorkLimit(duplicate=True, incomplete=delivered_read_id is None)
                 raise duplicate
-            if len(question.reads) >= MAX_RETRIEVALS:
-                raise _WorkLimit()
-            question.reads.add(key)
+            question.charge_retrieval(key)
             anchor = identity
 
         try:
@@ -1560,6 +1596,7 @@ class Chat:
                 try:
                     result = tools.dispatch_retrieval(
                         session, call, intent=intent, evidence=question.ledger, resolve=resolve, before_read=before_read,
+                        reader=self._reader(session),
                     )
                 except graph.RetrievalError as error:
                     if anchor is not None:
@@ -1597,7 +1634,7 @@ class Chat:
             self._time_left(question)
             if anchor is None:
                 return result
-            if result.lookup == rm.LookupStatus.FOUND:
+            if isinstance(result, ScopedResult) or result.lookup == rm.LookupStatus.FOUND:
                 assert binding is not None
                 if authorization.root is not None:
                     binding.roots = binding.roots | {authorization.root}
@@ -1661,7 +1698,10 @@ class Chat:
             prompt = f"No safe {intent.label} match. Enter {action} or /cancel.\nTarget: "
         expires = self._clock() + CLARIFICATION_SECONDS
         while True:
-            answer = self._read_clarification(question, prompt, reply, expires)
+            answer = self._read_clarification(question, prompt, reply, expires, limit=MAX_ID_BYTES)
+            prompt = "Invalid selection.\n" + prompt.removeprefix("Invalid selection.\n")
+            if answer is None:
+                continue
             if choices:
                 for index, (_, choice) in enumerate(choices, 1):
                     if answer.strip() == str(index):
@@ -1671,13 +1711,12 @@ class Chat:
                         if candidates:
                             tools.confirm_choice(intent.tool, result, identity)
                         return choice
-            elif _valid_text(answer, MAX_ID_BYTES) and not answer.lstrip().startswith("/"):
+            elif not answer.lstrip().startswith("/"):
                 match = _DATASET_ID.fullmatch(answer)
                 if match is None or _PREFIXES[answer[:3]] == intent.label:
                     return _Choice(_Target(intent.label, "id", answer), rm.EntityIdentity(intent.label, answer))
-            prompt = "Invalid selection.\n" + prompt.removeprefix("Invalid selection.\n")
 
-    def _read_clarification(self, question, prompt, reply, expires):
+    def _read_clarification(self, question, prompt, reply, expires, *, limit) -> str | None:
         self._time_left(question)
         started = self._clock()
         try:
@@ -1687,7 +1726,7 @@ class Chat:
             question.deadline += ended - started
         if ended >= expires:
             raise ChatError("The target clarification expired.")
-        return answer
+        return answer if _valid_text(answer, limit) else None
 
     def _verify_assertions(self, question: _Question, scope: _Scope) -> bool:
         _validate_explicit(target for assertion in scope.assertions for target in assertion)
@@ -1789,10 +1828,10 @@ class Chat:
                 and len("".join(graph._name_tokens(intent.reference))) >= 2):
             with self._graph_session() as session:
                 self._charge_resolution(question)
-                result = tools.suggest_targets(session, intent.label, intent.reference)
+                result = self._reader(session).suggest(intent.label, intent.reference)
         while True:
             self._time_left(question)
-            if len(question.reads) >= MAX_RETRIEVALS:
+            if question.retrievals >= MAX_RETRIEVALS:
                 raise _WorkLimit()
             if intent.label != "Department" and question.resolutions >= MAX_RESOLUTIONS:
                 raise _WorkLimit(resource="resolver")
@@ -1909,7 +1948,7 @@ class Chat:
             if isinstance(result, _FoundRead):
                 return result, decision if replacement is not None else None, selected != proposed
 
-            if result.lookup != rm.LookupStatus.NOT_FOUND:
+            if isinstance(result, ScopedResult) or result.lookup != rm.LookupStatus.NOT_FOUND:
                 raise ChatError("The selected target could not be verified. " + _CLARIFY)
 
             # Continue clarification without committing the unsuccessful replacement.
@@ -1941,7 +1980,18 @@ class Chat:
             raise ChatError("Enter a nonblank question of at most 2 KiB in UTF-8.")
         if self.remaining_requests < MIN_QUESTION_REQUESTS:
             raise ChatError("There is insufficient request budget for retrieval and delivery.")
-        question = _Question(self._clock() + ACTIVE_SECONDS)
+        try:
+            context = self._context_factory()
+            if type(context) is not RequestContext:
+                raise IdentityError(IdentityIssue.INVALID)
+            require_local_chat(context.mode)
+        except IdentityError as error:
+            raise ChatError(error.issue.value) from None
+        except Exception:
+            raise ChatError(IdentityIssue.UNAVAILABLE.value) from None
+        return self._run_question(_Question(self._clock() + ACTIVE_SECONDS, context), text, reply)
+
+    def _run_question(self, question, text, reply):
         try:
             return self._ask(question, text, reply)
         except ProviderError as error:
@@ -1957,8 +2007,11 @@ class Chat:
             error.__context__ = None
             raise
 
+    def _question_scope(self, text: str) -> _Scope | None:
+        return _requested_scope(text)
+
     def _ask(self, question: _Question, text: str, reply: Callable[[str], str]) -> str:
-        scope = _requested_scope(text)
+        scope = self._question_scope(text)
         if scope is not None:
             _validate_explicit(_literal_targets(_authorization_text(text)))
         if scope is None or not self._verify_assertions(question, scope):
@@ -1966,9 +2019,9 @@ class Chat:
                 question, "Restate the full request with every intended target (for example, "
                 "Compare EMP-000001 and EMP-000002), or enter /cancel. For a project, ask for "
                 "staffing and skills to read assigned employees' skills, or ask for skill requirements.\nQuestion: ",
-                reply, self._clock() + CLARIFICATION_SECONDS,
+                reply, self._clock() + CLARIFICATION_SECONDS, limit=MAX_QUESTION_BYTES,
             )
-            scope = _requested_scope(text) if _valid_text(text, MAX_QUESTION_BYTES) else None
+            scope = self._question_scope(text) if text is not None else None
             if scope is not None:
                 _validate_explicit(_literal_targets(_authorization_text(text)))
             if scope is None or not self._verify_assertions(question, scope):
@@ -1982,7 +2035,7 @@ class Chat:
             raise ChatError(_CLARIFY)
         if back_reference := _BACK_REFERENCE.match(text):
             label = back_reference[1].title()
-            focus = self._compatible_focus(label)
+            focus = self._followup_focus(label)
             if len(focus) == 1 and all(target.label != label for target in _literal_targets(_authorization_text(text))):
                 root = _Target(focus[0].label, "id", focus[0].business_id)
                 question.roots.add(root)
@@ -1999,7 +2052,7 @@ class Chat:
             result = self._exchange(question, revision, reply)
             if isinstance(result, str):
                 return result
-            if len(question.reads) >= MAX_RETRIEVALS:
+            if question.retrievals >= MAX_RETRIEVALS:
                 raise ChatError(_LIMIT)
             revision = result
             assert revision.correction is not None and revision.replaces is not None
@@ -2050,12 +2103,7 @@ class Chat:
             if correction_pending is not None:
                 eligible = tuple(tool for tool in eligible if tool.name == revision.tool)
             declarations = (terminal,) if final_only else (*eligible, terminal)
-            timeout = min(MAX_TIMEOUT_SECONDS, self._time_left(question))
-            if staged is not None:
-                question.ledger.mark_submitted(staged)
-            question.requests += 1
-            self._requests += 1
-            step = exchange.step(declarations, staged.result if staged else None, timeout=timeout)
+            step = self._provider_step(question, exchange, declarations, staged)
             self._time_left(question)
             call = step.call
             validate_tool_arguments(call.name, call.arguments, declarations)
@@ -2225,4 +2273,4 @@ class Chat:
                 question.completed[call.id] = replace(
                     read, members=members, members_known=not missing_assignments,
                 )
-            final_only |= len(question.reads) >= MAX_RETRIEVALS or not question.ledger.remaining_bytes
+            final_only |= question.retrievals >= MAX_RETRIEVALS or not question.ledger.remaining_bytes

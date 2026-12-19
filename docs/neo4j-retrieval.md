@@ -2,6 +2,50 @@
 
 The synchronous Python API serves the local portfolio application from a completed Dataset 1 import. Call retrieval while ingestion is idle. Earlier batches can remain committed after a failed import, and records omitted from a later import can remain stored. A successful read does not certify graph completeness. [Ingestion replay and property ownership](neo4j-ingestion.md#failure-replay-and-property-ownership)
 
+## Authorized Python retrieval
+
+The functions below remain local, unfiltered reads. Trusted application integrations use
+`graphrag.authorization.AuthorizedGraphRetriever` with an enterprise context, an approved
+purpose, a read-only authority source and an aware UTC clock. See [ADR 0006](adr/0006-information-authorization.md).
+The reader verifies the mapped entity uniqueness constraints using read-only schema access
+before authority lookup or graph-data reads. Missing or mismatched constraints fail closed.
+Provision them separately with `initialize_constraints`; do not grant the application DDL
+privileges.
+
+```python
+from datetime import UTC, datetime
+from graphrag.authorization import AccessPurpose, AuthorizedGraphRetriever, PublishedGraph
+
+graph = PublishedGraph(controller, namespace=trusted_namespace, schema_version="1.0", audit=audit)
+binding = graph.bind(clock=lambda: datetime.now(UTC), request_id=context.request_id)
+with binding.session() as session:
+    reader = AuthorizedGraphRetriever(
+        session, context=context, source=authority_source, purpose=AccessPurpose.DELIVERY,
+    )
+    result = reader.get_project_staffing("PRJ-000001")
+roster = result.value.assignments
+```
+
+Supply the [integration's audit recorder](audit-and-configuration.md#establish-a-governed-integration).
+Use one binding per question. Open all sessions through that binding and discard results if
+any check or session exit fails. A failed publication check permanently invalidates that binding.
+After [recovery](database-governance-operations.md#decide-whether-reads-can-continue), start a new
+question with a fresh binding. A raw session is rejected. The binding supplies the reader clock.
+Configure the expected namespace independently and require every `AuthorizationFacts.namespace`
+to match. Supply `graph=graph` to `EnterpriseConversation` for question-level reauthorization,
+evidence expiry and disclosure checks. A standalone result grants no right to later disclosure.
+
+All thirteen operations retain their business
+arguments. Results contain a scoped `value` and independently authorized `summaries`.
+Staffing, project context, reporting paths and skill matches use narrower projections.
+Treat absent values as unavailable within this view. A denied operation or unavailable
+anchor raises `AccessDenied`. Do not retry through the local functions. This interface
+has no built-in authentication or production authority source. The offline enterprise
+conversation uses this path. The local CLI remains separate.
+Constraint verification occurs when a reader is constructed, so reuse the reader for
+operations that share a session rather than rebuilding it for each operation. The database
+role used by enterprise reads must not be able to drop the verified constraints.
+
 ## Python API
 
 ```python
@@ -121,6 +165,12 @@ Both operations return immutable candidates with a typed business identity, an e
 | 5-second transaction timeout | The database receives a timeout for each managed transaction attempt. The caller's driver governs retries, connection acquisition, and the overall retry window. |
 
 Each operation uses `Session.execute_read()` with a callback configured by `neo4j.unit_of_work(timeout=5.0)`. It consumes records within that callback and leaves the session and driver open for the caller. A database failure raises a sanitized `RetrievalError` without returning partial results. The operations run fixed, parameterized read statements with explicit projections. Caller and database privileges govern authorization. Managed read mode, sanitized errors, and explicit projections do not control driver logging or warnings. [Neo4j managed transactions](https://neo4j.com/docs/python-manual/current/transactions/)
+
+The [enterprise resource contract](performance-and-resource-budgets.md#enterprise-admission-and-selection)
+limits callback work separately for each schema check and data read. The
+[profiling procedure](performance-acceptance.md#optional-isolated-profile)
+includes scoped employee and project discovery. Plans and row counts measure
+different work from the offline Python allocation benchmark.
 
 The single name-scan statement counts all projected physical rows toward the limit. Python counts valid exact IDs across those rows, including rows with unreadable or oversized names. The server projects IDs through 7,680 code points and Python enforces the existing 7,680-byte UTF-8 limit. The scan projects exact-label membership as a Boolean and returns only valid enum values for project status. Across 1,001 rows, the worst-case projected UTF-8 string values total 43,051,008 bytes for employees and 34,859,825 bytes for projects. The corresponding compact PackStream record bounds are 43,143,100 and 34,911,877 bytes, excluding transport framing, protocol summaries, and Python object overhead.
 

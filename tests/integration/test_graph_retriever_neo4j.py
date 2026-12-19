@@ -1,6 +1,7 @@
 """Opt-in live retrieval tests for a dedicated Neo4j instance."""
 
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 import os
 from time import perf_counter, sleep
 from types import SimpleNamespace
@@ -12,6 +13,10 @@ from neo4j.exceptions import Neo4jError
 
 from graphrag import graph_retriever as retrieval
 from graphrag import retrieval_models as rm
+from graphrag.authorization import AccessDenied, AccessPurpose, AuthorizationFacts
+from publication_fixture import fixture_reader
+from graphrag.identity import AuthenticatedPrincipal, BusinessRole, ExecutionMode, PrincipalId, RequestContext
+from graphrag.synthetic_data.schema import EmploymentStatus
 from graphrag.constraints import initialize_constraints
 from graphrag.graph_retriever import get_management_chain, get_project_staffing, get_recorded_skill_coverage
 from graphrag.ingestion import ingest_dataset
@@ -83,6 +88,69 @@ def unconstrained_graph(graph):
 def _run(graph, query, **params):
     session, prefix = graph
     session.run(query, prefix=prefix, **params).consume()
+
+
+@pytest.mark.neo4j_live
+def test_authorized_discovery_and_staffing_before_limits(constrained_graph):
+    session, prefix = constrained_graph
+    _run(constrained_graph, """
+        CREATE (p:Project {project_id: $prefix + 'p', name: 'Atlas', status: 'active', retrieval_fixture: $prefix})
+        WITH p UNWIND range(1000, 2001) AS ordinal
+        CREATE (e:Employee {employee_id: $prefix + toString(ordinal), first_name: 'Ada',
+                            last_name: 'Ng', job_title: 'Engineer', retrieval_fixture: $prefix})
+        CREATE (e)-[:WORKS_ON """ + _ASSIGNMENT + """]->(p)
+    """)
+    with pytest.raises(Neo4jError):
+        session.run(
+            "CREATE (:Employee {employee_id: $id, first_name: 'Duplicate', last_name: 'Identity', "
+            "job_title: 'Engineer', retrieval_fixture: $prefix})",
+            id=prefix + "2001", prefix=prefix,
+        ).consume()
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    end = now + timedelta(hours=1)
+    identity = PrincipalId("integration", prefix)
+    roles = frozenset({BusinessRole.EMPLOYEE, BusinessRole.PROJECT_MANAGER})
+    principal = AuthenticatedPrincipal(identity, roles, now, end, prefix + "2001")
+    purpose = AccessPurpose.DELIVERY
+    projects = frozenset({prefix + "p"})
+    facts = AuthorizationFacts(
+        identity, purpose, now, end, now.date(), EmploymentStatus.ACTIVE, namespace="synthetic",
+        directory=frozenset({prefix + "2001"}), current_projects=projects, managed=projects,
+    )
+    api = fixture_reader(
+        session, context=RequestContext(ExecutionMode.ENTERPRISE, now, principal),
+        source=SimpleNamespace(snapshot=lambda context, request: facts), purpose=purpose, clock=lambda: now,
+    )
+    names = api.suggest_entities("Employee", "Ada").value
+    assert [row.identity.business_id for row in names.candidates] == [prefix + "2001"]
+    projects_found = api.suggest_entities("Project", "Atlas").value
+    assert [row.identity.business_id for row in projects_found.candidates] == [prefix + "p"]
+    roster = api.get_project_staffing(prefix + "p").value
+    assert [row.employee.employee_id for row in roster.assignments] == [prefix + "2001"]
+    assert not roster.truncated
+
+
+@pytest.mark.neo4j_live
+@pytest.mark.neo4j_unconstrained
+def test_authorized_retriever_rejects_unconstrained_database(unconstrained_graph):
+    session, prefix = unconstrained_graph
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    end = now + timedelta(hours=1)
+    identity = PrincipalId("integration", prefix)
+    principal = AuthenticatedPrincipal(
+        identity, frozenset({BusinessRole.EMPLOYEE}), now, end, prefix + "employee",
+    )
+    context = RequestContext(ExecutionMode.ENTERPRISE, now, principal)
+    purpose = AccessPurpose.COLLABORATION
+    facts = AuthorizationFacts(
+        identity, purpose, now, end, now.date(), EmploymentStatus.ACTIVE, namespace="synthetic",
+    )
+    source = SimpleNamespace(snapshot=lambda *_: pytest.fail("Authority must not be queried"))
+
+    with pytest.raises(AccessDenied):
+        fixture_reader(
+            session, context=context, source=source, purpose=purpose, clock=lambda: now,
+        )
 
 
 @contextmanager
@@ -215,10 +283,25 @@ def test_imported_fixture_continues_after_cleanup_errors(cleanup_dataset, body_f
     ]
 
 
-def _operators(plan):
-    yield plan["operatorType"].split("@")[0]
+def _plan_nodes(plan):
+    yield plan
     for child in plan.get("children", ()):
-        yield from _operators(child)
+        yield from _plan_nodes(child)
+
+
+def _profile_totals(plans):
+    nodes = [node for plan in plans for node in _plan_nodes(plan)]
+    operators = sorted({node["operatorType"].split("@")[0] for node in nodes})
+    hits = [node.get("dbHits") for node in nodes]
+    return operators, sum(hits) if all(type(n) is int and n >= 0 for n in hits) else "unavailable"
+
+
+@pytest.mark.neo4j_offline
+def test_profile_aggregates_complete_plans_only():
+    leaf = {"operatorType": "NodeUniqueIndexSeek@neo4j", "dbHits": 3}
+    root = {"operatorType": "ProduceResults", "children": [leaf], "dbHits": 0}
+    assert _profile_totals([root, leaf]) == (["NodeUniqueIndexSeek", "ProduceResults"], 6)
+    assert _profile_totals([root, {"operatorType": "Limit"}])[1] == "unavailable"
 
 
 @pytest.fixture(autouse=True)
@@ -237,6 +320,8 @@ def profile_retrieval(request, monkeypatch):
         retrieval._EMPLOYEE_ANCHOR: "employee",
         retrieval._NAME_SCAN_QUERIES["Employee"]: "employee_names",
         retrieval._NAME_SCAN_QUERIES["Project"]: "project_names",
+        retrieval._name_scan_query("Employee", scoped=True): "scoped_employee_names",
+        retrieval._name_scan_query("Project", scoped=True): "scoped_project_names",
         retrieval._OWNERS: "owners",
         retrieval._MANAGERS: "managers",
         retrieval._ASSIGNMENTS: "assignments",
@@ -265,17 +350,17 @@ def profile_retrieval(request, monkeypatch):
         result = original(tx, "PROFILE " + query, *args, **kwargs)
         records = list(result)
         plan = result.consume().profile
-        samples.append((queries[query], len(records), (perf_counter() - start) * 1000, set(_operators(plan))))
+        samples.append((queries[query], len(records), (perf_counter() - start) * 1000, plan))
         return iter(records)
 
     monkeypatch.setattr(ManagedTransaction, "run", run)
     yield
     for name in sorted({sample[0] for sample in samples}):
-        selected = [(rows, ms, ops) for query_name, rows, ms, ops in samples if query_name == name]
-        operators = sorted(set().union(*(ops for _, _, ops in selected)))
+        selected = [(rows, ms, plan) for query_name, rows, ms, plan in samples if query_name == name]
+        operators, hits = _profile_totals(plan for _, _, plan in selected)
         print(
             f"PROFILE {request.node.name} {name} calls={len(selected)} "
-            f"rows={sum(rows for rows, _, _ in selected)} "
+            f"rows={sum(rows for rows, _, _ in selected)} db_hits={hits} "
             f"ms={sum(ms for _, ms, _ in selected):.1f} operators={','.join(operators)}"
         )
 
@@ -421,6 +506,11 @@ def test_reporting_chain_preserves_direction_and_checks_depth(constrained_graph,
     ) == tuple((prefix + str(i), prefix + str(i + 1)) for i in range(min(depth, 16)))
     ceo = get_management_chain(session, prefix + str(depth))
     assert ceo.hops == () and ceo.termination == ChainTermination.REACHED_CEO
+    if depth == 17:
+        scoped = session.execute_read(
+            retrieval._management_chain, prefix + "0", include=lambda _, key: key != prefix + "17",
+        )
+        assert scoped.hops == result.hops and scoped.termination is None
 
 
 @pytest.mark.parametrize(
@@ -1016,6 +1106,16 @@ def test_project_dependencies_and_project_context_handle_malformed_records(const
         "token", "labels", "id", "name", "status", "description", "priority", "start_date", "end_date",
     }
     assert anchor["id"] == project_id
+
+    _run(constrained_graph, """
+        MATCH (c:Client {client_id: $prefix + 'client-000'})
+        REMOVE c.country SET c.industry = 42
+    """)
+    local = retrieval.get_project_context(session, project_id)
+    assert not local.clients_truncated and local.clients[0].client_id == prefix + "client-001"
+    scoped = session.execute_read(retrieval._project_context, project_id, client_field=lambda *_: False)
+    assert scoped.clients_truncated and scoped.clients[0].client_id == prefix + "client-000"
+    assert scoped.clients[0].industry is scoped.clients[0].country is None
 
 
 @pytest.mark.neo4j_live
@@ -1717,6 +1817,48 @@ def test_entity_resolution_names_bound_entire_label_and_leave_exact_id_available
 
 @pytest.mark.neo4j_live
 @pytest.mark.neo4j_unconstrained
+def test_scoped_project_name_scan_limit_and_global_duplicates(unconstrained_graph):
+    session, prefix = unconstrained_graph
+    _run(unconstrained_graph, """
+        UNWIND range(1, 1002) AS i
+        CREATE (:Project {project_id: $prefix + toString(i), retrieval_fixture: $prefix,
+                         name: CASE WHEN i = 1 OR i > 1000 THEN 'Atlas' ELSE 'Other' END,
+                         status: CASE i WHEN 1 THEN 'planned' WHEN 1001 THEN 'completed'
+                                        WHEN 1002 THEN 'cancelled' ELSE 'active' END})
+        """)
+    # The authority still lists two projects whose graph status has changed.
+    eligible = frozenset(prefix + str(i) for i in range(1, 1003))
+
+    def search(reader, text):
+        return session.execute_read(reader, "Project", retrieval._validate_name(text), eligible=eligible)
+
+    resolved = search(retrieval._resolve_full_name, "Atlas")
+    assert resolved.status == EntityResolutionStatus.FOUND
+    assert resolved.candidates[0].identity.business_id == prefix + "1"
+    assert [c.identity for c in search(retrieval._suggest_by_name, "At").candidates] == [resolved.candidates[0].identity]
+
+    _run(unconstrained_graph, """
+        CREATE (:Project:Extra {project_id: $prefix + '1', name: 'Other', status: 'completed',
+                                retrieval_fixture: $prefix})
+    """)
+    resolved_after_peer = search(retrieval._resolve_full_name, "Atlas")
+    suggested_after_peer = search(retrieval._suggest_by_name, "At")
+    assert resolved_after_peer.status == EntityResolutionStatus.INDETERMINATE
+    assert suggested_after_peer.status == EntitySuggestionsStatus.INDETERMINATE
+    assert not resolved_after_peer.candidates and not suggested_after_peer.candidates
+    assert session.execute_read(
+        retrieval._resolve_exact_id, "Project", prefix + "1",
+    ).status == EntityResolutionStatus.INDETERMINATE
+
+    _run(unconstrained_graph, """
+        MATCH (p:Project {project_id: $prefix + '1001'}) SET p.status = 'active'
+    """)
+    assert search(retrieval._resolve_full_name, "Atlas").status == EntityResolutionStatus.SEARCH_LIMIT
+    assert search(retrieval._suggest_by_name, "At").status == EntitySuggestionsStatus.SEARCH_LIMIT
+
+
+@pytest.mark.neo4j_live
+@pytest.mark.neo4j_unconstrained
 def test_entity_resolution_names_reject_duplicates_outside_the_name_match(unconstrained_graph):
     session, prefix = unconstrained_graph
     _run(unconstrained_graph, """
@@ -1791,3 +1933,304 @@ def test_managed_read_timeout_reaches_server(constrained_graph, monkeypatch):
                 retrieval._read(session, "Timeout probe", work)
     assert len(failures) == 1
     assert failures[0].endswith(".TransactionTimedOutClientConfiguration")
+
+
+def _reporting_graph(graph, employees, edges):
+    _run(
+        graph,
+        """
+        UNWIND $employees AS employee
+        CREATE (:Employee {
+            employee_id: $prefix + employee,
+            first_name: 'Ada',
+            last_name: 'Ng',
+            job_title: 'Engineer',
+            retrieval_fixture: $prefix
+        })
+        """,
+        employees=list(employees),
+    )
+
+    _run(
+        graph,
+        """
+        UNWIND $edges AS edge
+        MATCH (source:Employee {
+            employee_id: $prefix + edge[0]
+        })
+        MATCH (target:Employee {
+            employee_id: $prefix + edge[1]
+        })
+        CREATE (source)-[:REPORTS_TO]->(target)
+        """,
+        edges=[list(edge) for edge in edges],
+    )
+
+
+def _reporting_authority(
+    graph,
+    purpose,
+    *,
+    team=(),
+    hr=(),
+    published=(),
+    restricted=(),
+    expiry=None,
+    clock=None,
+    session_override=None,
+):
+    session, prefix = graph
+
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    end = now + timedelta(hours=1)
+    deadline = now + timedelta(minutes=1)
+
+    identity = PrincipalId("integration", prefix)
+
+    principal = AuthenticatedPrincipal(
+        identity,
+        frozenset({
+            BusinessRole.EMPLOYEE,
+            BusinessRole.DEPARTMENT_MANAGER,
+            BusinessRole.HR_SPECIALIST,
+        }),
+        now,
+        deadline if expiry == "identity" else end,
+        prefix + "caller",
+    )
+
+    department = prefix + "department"
+
+    facts = AuthorizationFacts(
+        identity,
+        purpose,
+        now,
+        deadline if expiry == "grant" else end,
+        now.date(),
+        EmploymentStatus.ACTIVE,
+        namespace="synthetic",
+        directory=frozenset(
+            prefix + employee
+            for employee in ("a", *published)
+        ),
+        departments=frozenset({department}),
+        led=frozenset({department}),
+        supervised=frozenset(
+            (department, prefix + employee)
+            for employee in ("a", *team)
+        ),
+        hr_population=frozenset(
+            prefix + employee
+            for employee in ("a", *hr)
+        ),
+        restricted=frozenset(
+            EntityIdentity("Employee", prefix + employee)
+            for employee in restricted
+        ),
+    )
+
+    return fixture_reader(
+        session if session_override is None else session_override,
+        context=RequestContext(
+            ExecutionMode.ENTERPRISE,
+            now,
+            principal,
+        ),
+        source=SimpleNamespace(
+            snapshot=lambda context, request: facts
+        ),
+        purpose=purpose,
+        clock=clock if clock is not None else lambda: now,
+    )
+
+
+@pytest.mark.neo4j_live
+@pytest.mark.parametrize("edges,expected", [
+    pytest.param((("a", "b"), ("b", "c"), ("c", "b")), ("b", "c"), id="cycle-after-prefix"),
+    pytest.param((("a", "b"), ("a", "c")), (), id="two-managers"),
+    pytest.param((("a", "b"), ("a", "d")), (), id="hidden-competitor"),
+    pytest.param((("a", "b"), ("a", "b")), (), id="duplicate-edge"),
+])
+def test_reporting_chain_relationship_cardinality(constrained_graph, edges, expected):
+    _, prefix = constrained_graph
+    _reporting_graph(constrained_graph, ("a", "b", "c", "d", "caller"), edges)
+    api = _reporting_authority(constrained_graph, AccessPurpose.PERSONNEL, team=("b", "c"))
+    response = api.get_management_chain(prefix + "a")
+    assert tuple(h.manager.employee_id for h in response.value.hops) == tuple(prefix + key for key in expected)
+    assert tuple((h.evidence.source.business_id, h.evidence.target.business_id)
+                 for h in response.value.hops) == tuple(
+        (prefix + start, prefix + end) for start, end in zip(("a", *expected), expected)
+    )
+    assert not response.value.truncated
+    assert "termination" not in prepare_evidence(response).payload
+
+
+@pytest.mark.neo4j_live
+@pytest.mark.parametrize("purpose,expected", [
+    (AccessPurpose.PERSONNEL, ("b", "c")),
+    (AccessPurpose.HR, ("b",)),
+])
+def test_reporting_chain_uses_only_active_purpose(constrained_graph, purpose, expected):
+    _, prefix = constrained_graph
+    _reporting_graph(constrained_graph, ("a", "b", "c", "d", "caller"), (("a", "b"), ("b", "c"), ("c", "d")))
+    api = _reporting_authority(constrained_graph, purpose, team=("b",), hr=("c", "d"), published=("b", "c", "d"))
+    path = api.get_management_chain(prefix + "a").value
+    assert tuple(h.manager.employee_id for h in path.hops) == tuple(prefix + key for key in expected)
+    assert not path.truncated
+
+
+@pytest.mark.neo4j_live
+@pytest.mark.parametrize("restricted", [False, True], ids=["published-next-hop", "restricted-next-hop"])
+def test_reporting_chain_depth_disclosure(constrained_graph, restricted):
+    _, prefix = constrained_graph
+    managers = tuple(f"manager-{i}" for i in range(1, 17))
+    edges = zip(("a", *managers), (*managers, "next"))
+    _reporting_graph(constrained_graph, ("a", "caller", *managers, "next"), edges)
+    api = _reporting_authority(constrained_graph, AccessPurpose.HR, hr=managers, published=("next",),
+                               restricted=("next",) if restricted else ())
+    response = api.get_management_chain(prefix + "a")
+    assert tuple(h.manager.employee_id for h in response.value.hops) == tuple(prefix + key for key in managers)
+    assert response.value.truncated is (not restricted)
+    payload = prepare_evidence(response).payload
+    assert "termination" not in payload
+    assert payload["source_truncated"]["hops"] is (not restricted)
+
+
+@pytest.mark.neo4j_live
+@pytest.mark.parametrize("purpose,expiry,phase", [
+    (AccessPurpose.HR, "grant", "traversal"),
+    (AccessPurpose.PERSONNEL, "identity", "transaction"),
+])
+def test_reporting_chain_expiry(constrained_graph, purpose, expiry, phase):
+    session, prefix = constrained_graph
+
+    _reporting_graph(
+        constrained_graph,
+        ("a", "b", "c", "caller"),
+        (("a", "b"), ("b", "c")),
+    )
+
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    deadline = now + timedelta(minutes=1)
+
+    visited = []
+
+    class TransactionProxy:
+        def __init__(self, transaction):
+            self._transaction = transaction
+
+        def __getattr__(self, name):
+            return getattr(self._transaction, name)
+
+        def run(self, query, *args, **kwargs):
+            nonlocal now
+
+            result = self._transaction.run(
+                query, *args, **kwargs
+            )
+
+            if query == retrieval._REPORTS_TO:
+                visited.append(query)
+
+                if phase == "traversal":
+                    now = deadline
+
+            return result
+
+    class SessionProxy:
+        def __getattr__(self, name):
+            return getattr(session, name)
+
+        def execute_read(self, callback, *args, **kwargs):
+            nonlocal now
+
+            previous_count = len(visited)
+
+            result = session.execute_read(
+                lambda tx: callback(
+                    TransactionProxy(tx), *args, **kwargs
+                )
+            )
+
+            if (
+                phase == "transaction"
+                and len(visited) > previous_count
+            ):
+                now = deadline
+
+            return result
+
+    api = _reporting_authority(
+        constrained_graph,
+        purpose,
+        team=("b", "c"),
+        hr=("b", "c"),
+        expiry=expiry,
+        clock=lambda: now,
+        session_override=SessionProxy(),
+    )
+
+    assert now < deadline
+
+    with pytest.raises(AccessDenied):
+        api.get_management_chain(prefix + "a")
+
+    assert now == deadline
+    assert visited
+
+
+@pytest.mark.neo4j_live
+def test_reporting_chain_external_edges_do_not_change_evidence(constrained_graph):
+    _, prefix = constrained_graph
+    _reporting_graph(constrained_graph, ("a", "b", "c", "d", "caller"), (("a", "b"),))
+    api = _reporting_authority(constrained_graph, AccessPurpose.HR, published=("b",))
+    baseline = api.get_management_chain(prefix + "a")
+    baseline_payload = prepare_evidence(baseline).payload
+
+    assert tuple(
+        hop.manager.employee_id
+        for hop in baseline.value.hops
+    ) == (prefix + "b",)
+
+    assert not baseline.value.truncated
+
+    scenarios = (
+        ("c",),
+        ("a",),
+        ("b",),
+        ("c", "d"),
+        ("c", "c"),
+        (),
+    )
+
+    for targets in scenarios:
+        _run(
+            constrained_graph,
+            """
+            MATCH (source:Employee {
+                employee_id: $prefix + 'b'
+            })-[relationship:REPORTS_TO]->()
+            DELETE relationship
+            """,
+        )
+
+        _run(
+            constrained_graph,
+            """
+            UNWIND $targets AS target_id
+            MATCH (source:Employee {
+                employee_id: $prefix + 'b'
+            })
+            MATCH (target:Employee {
+                employee_id: $prefix + target_id
+            })
+            CREATE (source)-[:REPORTS_TO]->(target)
+            """,
+            targets=list(targets),
+        )
+
+        response = api.get_management_chain(prefix + "a")
+
+        assert response.value == baseline.value
+        assert response.provenance == baseline.provenance
+        assert prepare_evidence(response).payload == baseline_payload

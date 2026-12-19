@@ -17,7 +17,7 @@ import neo4j
 import pytest
 from pydantic import SecretStr
 
-from graphrag import cli, chatbot, ingestion, llm, qa_evidence, qa_tools, retrieval_models as rm
+from graphrag import cli, database, chatbot, ingestion, llm, qa_evidence, qa_tools, retrieval_models as rm
 from graphrag.config import LLMSettings
 from graphrag.llm.contracts import Exchange, ModelStep, ToolCall
 
@@ -26,7 +26,7 @@ from graphrag.llm.contracts import Exchange, ModelStep, ToolCall
 def test_chat_rejects_bad_usage_before_resources(monkeypatch, capsys, args, status):
     monkeypatch.setattr(sys, "argv", ["graphrag", "chat", *args])
     monkeypatch.setattr(cli, "open_provider", lambda **kw: pytest.fail("Unexpected provider"))
-    monkeypatch.setattr(cli, "get_settings", lambda: pytest.fail("Unexpected settings access"))
+    monkeypatch.setattr(cli, "load_local_database", lambda: pytest.fail("Unexpected settings access"))
     with pytest.raises(SystemExit) as error:
         cli.main()
     assert error.value.code == status
@@ -37,8 +37,8 @@ def test_chat_rejects_bad_usage_before_resources(monkeypatch, capsys, args, stat
 def test_chat_rejects_out_of_range_request_budget_before_resources(monkeypatch, capsys, budget):
     monkeypatch.setattr(sys, "argv", ["graphrag", "chat", "--live", "--max-requests", budget])
     monkeypatch.setattr(cli, "open_provider", lambda **kw: pytest.fail("Unexpected provider"))
-    monkeypatch.setattr(cli, "get_settings", lambda: pytest.fail("Unexpected settings access"))
-    monkeypatch.setattr(cli.GraphDatabase, "driver", lambda *a, **kw: pytest.fail("Unexpected database driver"))
+    monkeypatch.setattr(cli, "load_local_database", lambda: pytest.fail("Unexpected settings access"))
+    monkeypatch.setattr(database.GraphDatabase, "driver", lambda *a, **kw: pytest.fail("Unexpected database driver"))
     with pytest.raises(SystemExit) as error:
         cli.main()
     assert error.value.code == 2
@@ -74,8 +74,8 @@ def test_chat_reports_only_vetted_configuration_errors(
     monkeypatch.setattr(cli, "open_provider", lambda **kw: llm.open_provider(
         config_path=config, env_file=tmp_path / "missing.env", **kw,
     ))
-    monkeypatch.setattr(cli, "get_settings", lambda: pytest.fail("Unexpected database setup"))
-    assert cli._chat(live=True, allow_paid=paid, confirm_gemini_free_tier=free, max_requests=2) == 1
+    monkeypatch.setattr(cli, "load_local_database", lambda: pytest.fail("Unexpected database setup"))
+    assert cli._chat(mode=cli.ExecutionMode.LOCAL, live=True, allow_paid=paid, confirm_gemini_free_tier=free, max_requests=2) == 1
     output = capsys.readouterr()
     assert output.out == ""
     assert expected in output.err and "private" not in output.err
@@ -89,8 +89,8 @@ def test_chat_provider_rejection_never_loads_database_settings(monkeypatch, caps
         yield
 
     monkeypatch.setattr(cli, "open_provider", reject)
-    monkeypatch.setattr(cli, "get_settings", lambda: pytest.fail("Unexpected settings access"))
-    assert cli._chat(live=True, allow_paid=True, confirm_gemini_free_tier=False, max_requests=20) == 1
+    monkeypatch.setattr(cli, "load_local_database", lambda: pytest.fail("Unexpected settings access"))
+    assert cli._chat(mode=cli.ExecutionMode.LOCAL, live=True, allow_paid=True, confirm_gemini_free_tier=False, max_requests=20) == 1
     assert "secret-configuration" not in capsys.readouterr().err
 
 
@@ -110,7 +110,7 @@ def test_chat_reports_the_selected_provider_extra_when_sdk_cannot_load(monkeypat
     monkeypatch.setattr(builtins, "__import__", import_without_sdk)
     settings = LLMSettings(provider, "test-model", SecretStr("test-key"))
     monkeypatch.setattr(llm, "load_llm_settings", lambda **_: settings)
-    monkeypatch.setattr(cli, "get_settings", lambda: pytest.fail("Unexpected settings access"))
+    monkeypatch.setattr(cli, "load_local_database", lambda: pytest.fail("Unexpected settings access"))
     monkeypatch.setattr(sys, "argv", ["graphrag", "chat", "--live", authorization])
     with pytest.raises(SystemExit) as error:
         cli.main()
@@ -209,11 +209,11 @@ def test_chat_closes_resources_and_reset_preserves_requests(monkeypatch, capsys,
         return reply
 
     monkeypatch.setattr(cli, "open_provider", provider)
-    monkeypatch.setattr(cli, "get_settings", lambda: SimpleNamespace(
+    monkeypatch.setattr(cli, "load_local_database", lambda: SimpleNamespace(
         neo4j_uri="bolt://unused", neo4j_username="neo4j", neo4j_password=SecretStr("fake"),
         neo4j_database="test-db",
     ))
-    monkeypatch.setattr(cli.GraphDatabase, "driver", driver)
+    monkeypatch.setattr(database.GraphDatabase, "driver", driver)
     monkeypatch.setattr("builtins.input", input_reply)
     if stop in ("minimum_budget", "quit"):
         budget = "2" if stop == "minimum_budget" else "20"
@@ -222,7 +222,7 @@ def test_chat_closes_resources_and_reset_preserves_requests(monkeypatch, capsys,
             cli.main()
         assert error.value.code == code
     else:
-        assert cli._chat(live=True, allow_paid=True, confirm_gemini_free_tier=False, max_requests=4) == code
+        assert cli._chat(mode=cli.ExecutionMode.LOCAL, live=True, allow_paid=True, confirm_gemini_free_tier=False, max_requests=4) == code
     assert events[:2] == ["provider", "driver"] and events[-2:] == ["driver closed", "provider closed"]
     request_counts = {"budget": 3, "minimum_budget": 2, "session_exit": 1}
     assert events.count("request") == request_counts.get(stop, int(double_failure))
@@ -290,15 +290,15 @@ def test_chat_output_handles_relationship_excerpt_and_unicode_prompt(monkeypatch
 
     monkeypatch.setattr(cli, "Chat", lambda *a, **k: SimpleNamespace(remaining_requests=20, ask=ask))
     monkeypatch.setattr(cli, "open_provider", lambda **k: nullcontext(object()))
-    monkeypatch.setattr(cli, "get_settings", lambda: SimpleNamespace(
+    monkeypatch.setattr(cli, "load_local_database", lambda: SimpleNamespace(
         neo4j_uri="bolt://unused", neo4j_username="neo4j", neo4j_password=SecretStr("fake"),
     ))
-    monkeypatch.setattr(cli.GraphDatabase, "driver", lambda *a, **k: nullcontext(object()))
+    monkeypatch.setattr(database.GraphDatabase, "driver", lambda *a, **k: nullcontext(object()))
     monkeypatch.setattr("builtins.input", input_reply)
     with TextIOWrapper(BytesIO(), encoding=encoding, errors="strict", write_through=True) as stream:
         with monkeypatch.context() as local:
             local.setattr(sys, "stdout", stream)
-            assert cli._chat(live=True, allow_paid=True, confirm_gemini_free_tier=False, max_requests=20) == 0
+            assert cli._chat(mode=cli.ExecutionMode.LOCAL, live=True, allow_paid=True, confirm_gemini_free_tier=False, max_requests=20) == 0
         output = stream.buffer.getvalue().decode(encoding)
         assert stream.encoding == encoding and stream.errors == "strict"
     assert asked == ["first question", "second question"]
@@ -321,14 +321,14 @@ def test_scope_clarification_keeps_cli_interrupt_commands(monkeypatch, capsys, c
         pytest.fail("A scope clarification must not open a graph session or provider exchange.")
 
     monkeypatch.setattr(cli, "open_provider", lambda **k: nullcontext(SimpleNamespace(open_exchange=unexpected_work)))
-    monkeypatch.setattr(cli, "get_settings", lambda: SimpleNamespace(
+    monkeypatch.setattr(cli, "load_local_database", lambda: SimpleNamespace(
         neo4j_uri="bolt://unused", neo4j_username="neo4j", neo4j_password=SecretStr("fake"),
     ))
-    monkeypatch.setattr(cli.GraphDatabase, "driver", lambda *a, **k: nullcontext(
+    monkeypatch.setattr(database.GraphDatabase, "driver", lambda *a, **k: nullcontext(
         SimpleNamespace(session=unexpected_work),
     ))
     monkeypatch.setattr("builtins.input", input_reply)
-    assert cli._chat(live=True, allow_paid=True, confirm_gemini_free_tier=False, max_requests=20) == 0
+    assert cli._chat(mode=cli.ExecutionMode.LOCAL, live=True, allow_paid=True, confirm_gemini_free_tier=False, max_requests=20) == 0
     assert not capsys.readouterr().err
 
 
@@ -343,8 +343,8 @@ def test_check_database_queries_configured_database(monkeypatch, capsys):
     session = MagicMock()
     driver.__enter__.return_value = driver
     driver.session.return_value.__enter__.return_value = session
-    monkeypatch.setattr(cli, "get_settings", lambda: settings)
-    monkeypatch.setattr(cli.GraphDatabase, "driver", lambda *args, **kwargs: driver)
+    monkeypatch.setattr(cli, "load_local_database", lambda: settings)
+    monkeypatch.setattr(database.GraphDatabase, "driver", lambda *args, **kwargs: driver)
 
     result = cli.check_database()
 
@@ -363,8 +363,8 @@ def test_check_database_reports_connection_error(monkeypatch, capsys):
     )
     driver = MagicMock()
     driver.__enter__.side_effect = RuntimeError("database unavailable password=db-secret api_key=api-secret")
-    monkeypatch.setattr(cli, "get_settings", lambda: settings)
-    monkeypatch.setattr(cli.GraphDatabase, "driver", lambda *args, **kwargs: driver)
+    monkeypatch.setattr(cli, "load_local_database", lambda: settings)
+    monkeypatch.setattr(database.GraphDatabase, "driver", lambda *args, **kwargs: driver)
 
     result = cli.check_database()
 
@@ -378,7 +378,7 @@ def test_check_database_reports_connection_error(monkeypatch, capsys):
 def test_check_database_reports_configuration_error(monkeypatch, capsys):
     monkeypatch.setattr(
         cli,
-        "get_settings",
+        "load_local_database",
         lambda: (_ for _ in ()).throw(RuntimeError("invalid configuration password=super-secret-api-key")),
     )
 
@@ -399,8 +399,8 @@ def test_init_constraints_uses_configured_database(monkeypatch, capsys):
     session = MagicMock()
     driver.__enter__.return_value = driver
     driver.session.return_value.__enter__.return_value = session
-    monkeypatch.setattr(cli, "get_settings", lambda: settings)
-    monkeypatch.setattr(cli.GraphDatabase, "driver", lambda *args, **kwargs: driver)
+    monkeypatch.setattr(cli, "load_local_database", lambda: settings)
+    monkeypatch.setattr(database.GraphDatabase, "driver", lambda *args, **kwargs: driver)
     initialize = MagicMock()
     monkeypatch.setattr(cli, "initialize_constraints", initialize)
 
@@ -420,8 +420,8 @@ def test_init_constraints_reports_database_error(monkeypatch, capsys):
     driver = MagicMock()
     driver.__enter__.return_value = driver
     driver.session.return_value.__enter__.return_value = MagicMock()
-    monkeypatch.setattr(cli, "get_settings", lambda: settings)
-    monkeypatch.setattr(cli.GraphDatabase, "driver", lambda *args, **kwargs: driver)
+    monkeypatch.setattr(cli, "load_local_database", lambda: settings)
+    monkeypatch.setattr(database.GraphDatabase, "driver", lambda *args, **kwargs: driver)
     monkeypatch.setattr(
         cli,
         "initialize_constraints",
@@ -440,7 +440,7 @@ def test_init_constraints_reports_database_error(monkeypatch, capsys):
 def test_init_constraints_reports_configuration_error(monkeypatch, capsys):
     monkeypatch.setattr(
         cli,
-        "get_settings",
+        "load_local_database",
         lambda: (_ for _ in ()).throw(RuntimeError("invalid configuration password=super-secret-api-key")),
     )
 
@@ -460,7 +460,7 @@ def _run_cli(monkeypatch, *args):
 @pytest.fixture
 def import_mocks(monkeypatch):
     mocks = MagicMock()
-    mocks.get_settings.return_value = SimpleNamespace(
+    mocks.load_local_database.return_value = SimpleNamespace(
         neo4j_uri="bolt://localhost:7687", neo4j_username="neo4j",
         neo4j_password=SecretStr("configured-secret"), neo4j_database="test-db",
     )
@@ -468,16 +468,16 @@ def import_mocks(monkeypatch):
     mocks.initial_counts.return_value = {"employees": 4}
     mocks.ingest_dataset.return_value = cli.IngestionSummary(7, 2, 9, 3)
     for name in (
-        "get_settings", "load_synthetic_data_config", "generate_initial_dataset",
+        "load_local_database", "load_synthetic_data_config", "generate_initial_dataset",
         "initial_counts", "initialize_constraints", "ingest_dataset",
     ):
         original = getattr(mocks, name)
         replacement = create_autospec(getattr(cli, name), return_value=original.return_value)
         mocks.attach_mock(replacement, name)
         monkeypatch.setattr(cli, name, replacement)
-    driver = create_autospec(cli.GraphDatabase.driver)
+    driver = create_autospec(database.GraphDatabase.driver)
     mocks.attach_mock(driver, "driver")
-    monkeypatch.setattr(cli.GraphDatabase, "driver", driver)
+    monkeypatch.setattr(database.GraphDatabase, "driver", driver)
     return mocks
 
 
@@ -565,7 +565,7 @@ def test_existing_cli_command_dispatch(monkeypatch, command, handler, exit_code)
     ("load_synthetic_data_config", "Synthetic configuration failed"),
     ("generate_initial_dataset", "Synthetic dataset generation failed"),
     ("initial_counts", "Synthetic dataset generation failed"),
-    ("get_settings", "Application configuration failed"),
+    ("load_local_database", "Application configuration failed"),
     ("driver", "Neo4j connection or session setup failed"),
     ("initialize_constraints", "Neo4j identity constraint initialization or verification failed"),
     ("ingest_dataset", "Confirmed progress is unavailable"),
@@ -575,7 +575,7 @@ def test_import_failure_stops_and_sanitizes_output(monkeypatch, capsys, import_m
     assert _run_cli(monkeypatch, "import-synthetic", "--synthetic-config", "path-secret.yml") == 1
     if step != "ingest_dataset":
         import_mocks.ingest_dataset.assert_not_called()
-    if step in {"load_synthetic_data_config", "generate_initial_dataset", "initial_counts", "get_settings"}:
+    if step in {"load_synthetic_data_config", "generate_initial_dataset", "initial_counts", "load_local_database"}:
         import_mocks.driver.assert_not_called()
     captured = capsys.readouterr()
     assert captured.out == ""
@@ -701,7 +701,7 @@ def test_import_missing_summary_has_safe_operational_failure(monkeypatch, capsys
     "neo4j://localhost\nuri-secret",
 ])
 def test_check_db_success_omits_uri_with_sensitive_components(monkeypatch, capsys, import_mocks, uri):
-    import_mocks.get_settings.return_value.neo4j_uri = uri
+    import_mocks.load_local_database.return_value.neo4j_uri = uri
     assert _run_cli(monkeypatch, "check-db") == 0
     captured = capsys.readouterr()
     assert captured.out == "Connected to Neo4j successfully.\n"
@@ -716,7 +716,7 @@ def test_database_commands_contain_driver_logs_and_restore_logging(
     threshold = logging.root.manager.disable
 
     def emit(phase):
-        for name in cli._NEO4J_LOG_ORIGINS:
+        for name in database._NEO4J_LOG_ORIGINS:
             logging.getLogger(name).error("driver-secret %s", phase)
         logging.getLogger("neo4j_other").error("unrelated %s", phase)
 
@@ -754,7 +754,7 @@ def test_database_commands_contain_driver_logs_and_restore_logging(
 
     configured = {}
     try:
-        for name in cli._NEO4J_LOG_ORIGINS:
+        for name in database._NEO4J_LOG_ORIGINS:
             logger = logging.getLogger(name)
             handler = MagicMock(spec=logging.Handler, level=logging.NOTSET)
             existing_filter = logging.Filter()
@@ -934,7 +934,7 @@ def _scan_logging_origins(source: str | bytes, filename: str) -> tuple[dict[str,
 
 
 def _assert_logger_inventory(origins: dict[str, list[str]], unreviewed: list[str]) -> None:
-    expected = set(cli._NEO4J_LOG_ORIGINS)
+    expected = set(database._NEO4J_LOG_ORIGINS)
     unexpected = {name: locations for name, locations in origins.items() if name not in expected}
     missing = expected - origins.keys()
     missing_legacy_routes = set()
@@ -1046,7 +1046,7 @@ def test_logging_inventory_flags_extra_dynamic_lookup_in_watcher(watcher_source)
 
 @pytest.fixture(params=[False, True], ids=["current-inventory", "legacy-inventory"])
 def logger_inventory(request):
-    origins = {name: ["fixture.py:1"] for name in cli._NEO4J_LOG_ORIGINS}
+    origins = {name: ["fixture.py:1"] for name in database._NEO4J_LOG_ORIGINS}
     if request.param:
         del origins["neo4j.session"]
         origins["neo4j.pool"] += ["_sync/work/session.py:70", "_async/work/session.py:70"]
@@ -1071,7 +1071,7 @@ def test_logging_inventory_rejects_drift_in_both_profiles(logger_inventory, prob
 
 
 def test_logging_inventory_requires_both_legacy_session_routes():
-    origins = {name: ["fixture.py:1"] for name in cli._NEO4J_LOG_ORIGINS if name != "neo4j.session"}
+    origins = {name: ["fixture.py:1"] for name in database._NEO4J_LOG_ORIGINS if name != "neo4j.session"}
     origins["neo4j.pool"].append("_sync/work/session.py:70")
     with pytest.raises(AssertionError, match=r"missing legacy session routes: .*_async/work/session.py"):
         _assert_logger_inventory(origins, [])
@@ -1083,7 +1083,7 @@ def test_overlapping_database_logging_scopes_survive_exception(caplog):
     logger = logging.getLogger("neo4j.io")
 
     def run_overlapping_scope():
-        with cli._database_logging():
+        with database._database_logging():
             entered.set()
             assert first_exited.wait(timeout=5)
             logger.error("driver-secret after first scope")
@@ -1093,7 +1093,7 @@ def test_overlapping_database_logging_scopes_survive_exception(caplog):
     with ThreadPoolExecutor(max_workers=1) as executor:
         try:
             with pytest.raises(RuntimeError, match="first scope"):
-                with cli._database_logging():
+                with database._database_logging():
                     worker = executor.submit(run_overlapping_scope)
                     assert entered.wait(timeout=5)
                     raise RuntimeError("first scope")
@@ -1109,7 +1109,7 @@ def test_overlapping_database_logging_scopes_survive_exception(caplog):
 
 
 def test_database_logging_rolls_back_partial_setup(monkeypatch):
-    loggers = [logging.getLogger(name) for name in cli._NEO4J_LOG_ORIGINS]
+    loggers = [logging.getLogger(name) for name in database._NEO4J_LOG_ORIGINS]
     original = [tuple(logger.filters) for logger in loggers]
 
     def fail_setup(_handler):
@@ -1118,10 +1118,10 @@ def test_database_logging_rolls_back_partial_setup(monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(ingestion.logger, "addHandler", fail_setup)
         with pytest.raises(RuntimeError, match="handler setup failed"):
-            with cli._database_logging():
+            with database._database_logging():
                 pytest.fail("scope opened after logging setup failed")
     assert [tuple(logger.filters) for logger in loggers] == original
-    with cli._database_logging():
+    with database._database_logging():
         assert all(tuple(logger.filters) != before for logger, before in zip(loggers, original))
     assert [tuple(logger.filters) for logger in loggers] == original
 

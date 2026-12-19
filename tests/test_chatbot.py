@@ -6,6 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from graphrag.identity import local_context
 from graphrag import chatbot, qa_evidence, retrieval_models as rm
 from graphrag.llm.contracts import Exchange, ModelStep, ProviderError, ToolCall, validate_tool_arguments
 
@@ -140,9 +141,11 @@ class Harness:
         self.exchanges.append(exchange)
         return exchange
 
-    def chat(self, *scripts, max_requests=20):
+    def chat(self, *scripts, max_requests=20, context_factory=local_context):
         self.scripts.extend(scripts)
-        return chatbot.Chat(self, self.session, clock=lambda: self.now, max_requests=max_requests)
+        return chatbot.Chat(
+            self, self.session, context_factory=context_factory, clock=lambda: self.now, max_requests=max_requests,
+        )
 
     def reply(self, answer, *, elapsed=0):
         def read(prompt):
@@ -400,7 +403,7 @@ def test_explicit_target_wins_and_successful_resolution_is_cached(harness):
 
 
 def test_explicit_id_keeps_independent_authorization_when_a_name_is_cached(harness):
-    question = chatbot._Question(60)
+    question = chatbot._Question(60, local_context())
     named = chatbot._Target("Employee", "full_name", "Ada Ng")
     exact = chatbot._Target("Employee", "id", ADA.business_id)
     question.cache[named] = rm.EntityResolutionResult(FOUND, (candidate(ADA),))
@@ -464,14 +467,19 @@ def test_scope_restatement_checks_input_size_and_expiry(harness, elapsed):
     harness.resolve.assert_not_called()
 
 
-def test_scope_restatement_runs_as_the_same_question_without_spending_provider_budget(harness):
+def test_scope_restatement_runs_as_the_same_question_without_spending_provider_budget(harness, observed_questions):
     def finish(declarations, result, timeout):
         assert timeout == 15
         assert "Current mode is normal" in declarations[0].description
         return terminal(result=result)
 
-    chat = harness.chat([retrieve(ADA.business_id), finish], max_requests=2)
+    context = local_context()
+    factory = Mock(return_value=context)
+    chat = harness.chat([retrieve(ADA.business_id), finish], max_requests=2, context_factory=factory)
     assert chat.ask("What skills do they have?", harness.reply("Skills of EMP-000001?", elapsed=299))
+    factory.assert_called_once_with()
+    assert observed_questions[0].context is context
+    assert str(context.request_id) not in repr((harness.contexts, harness.exchanges[0].steps))
     assert len(harness.exchanges) == 1 and chat.remaining_requests == 0
     assert "Skills of EMP-000001?" in harness.contexts[0]
     harness.resolve.assert_called_once()
@@ -980,7 +988,7 @@ def test_citations_cannot_hide_an_employee_in_the_displayed_answer(harness):
 def test_delivery_requires_matching_operation_and_subject(tool, anchor):
     target = chatbot._Target("Project", "id", PROJECT.business_id)
     work = chatbot._Work(target, CONTEXT, collections=frozenset({"technologies"}))
-    question = chatbot._Question(deadline=60, required=(work,))
+    question = chatbot._Question(deadline=60, context=local_context(), required=(work,))
     read = chatbot._CompletedRead(tool, anchor, chatbot._Authorization())
     with pytest.raises(chatbot.ChatError, match="not authorized"):
         chatbot._delivery_collections(question, read)
@@ -1206,7 +1214,7 @@ def test_missing_topic_remains_required_even_when_missing_from_read(tool):
     identity = {"Project": PROJECT, "Employee": ADA, "Department": rm.EntityIdentity("Department", "DEP-000001")}[label]
     target = chatbot._Target(label, "id", identity.business_id)
     work = chatbot._Work(target, tool)
-    question = chatbot._Question(deadline=60, required=(work,), delivered={"read"})
+    question = chatbot._Question(deadline=60, context=local_context(), required=(work,), delivered={"read"})
     topics = chatbot._ANSWER_COLLECTIONS[tool]
     read = chatbot._CompletedRead(tool, identity, chatbot._Authorization(), covered_collections=topics)
     question.completed["read"] = read
@@ -3079,7 +3087,7 @@ def test_name_aliases_require_verification_for_coverage_and_focus(harness, verif
 
 
 def test_disagreeing_verified_name_aliases_do_not_collapse_to_one_subject():
-    question = chatbot._Question(60)
+    question = chatbot._Question(60, local_context())
     for name, identity in (("Ada Ng", ADA), ("ADA NG", GRACE)):
         question.confirmed_names[chatbot._Target("Employee", "full_name", name)] = chatbot._Target(
             "Employee", "id", identity.business_id,
@@ -3089,7 +3097,7 @@ def test_disagreeing_verified_name_aliases_do_not_collapse_to_one_subject():
 
 
 def test_cache_hint_does_not_authorize_an_exact_id_or_cover_a_named_subject(harness):
-    question = chatbot._Question(60)
+    question = chatbot._Question(60, local_context())
     target = chatbot._Target("Employee", "full_name", "Ada Ng")
     question.cache[target] = rm.EntityResolutionResult(FOUND, (candidate(ADA),))
     question.required = (chatbot._Work(target, SKILLS),)
@@ -3925,7 +3933,7 @@ def test_employee_role_and_project_evidence_keep_independent_scope(harness, obse
 def test_indirect_provenance_follows_recorded_origins_and_leaves_independent_reads():
     first = chatbot._Target("Project", "id", PROJECT.business_id)
     independent = chatbot._Target("Employee", "id", GRACE.business_id)
-    question = chatbot._Question(60)
+    question = chatbot._Question(60, local_context())
     question.completed.update({
         "root": chatbot._CompletedRead(STAFFING, PROJECT, chatbot._Authorization(root=first)),
         "dependent": chatbot._CompletedRead(SKILLS, ADA, chatbot._Authorization(origins=frozenset({"root"}))),
@@ -4447,7 +4455,7 @@ def test_comparison_counts_authored_targets_across_topics():
     exact = chatbot._Target("Employee", "id", ADA.business_id)
     name = chatbot._Target("Employee", "full_name", "Ada Ng")
     question = chatbot._Question(
-        60, comparison=True, required=(chatbot._Work(exact, SKILLS), chatbot._Work(exact, PROJECTS)),
+        60, local_context(), comparison=True, required=(chatbot._Work(exact, SKILLS), chatbot._Work(exact, PROJECTS)),
     )
     assert not chatbot._conflicting_comparison(question)
     question.required += (chatbot._Work(name, SKILLS),)

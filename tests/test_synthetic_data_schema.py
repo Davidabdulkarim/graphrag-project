@@ -43,6 +43,42 @@ counts: {employees: 3, departments: 1, projects: 1, skills: 1, technologies: 1, 
 """
 
 
+@pytest.mark.parametrize("key", ["seed", "reference_date", "schema_version", "counts", "employees"])
+def test_duplicate_explicit_configuration_is_rejected(tmp_path, key):
+    path = tmp_path / "custom.yml"
+    text = _CUSTOM_CONFIG_YAML + f"{key}: private-marker\n"
+    if key == "employees":
+        text = _CUSTOM_CONFIG_YAML.replace("employees: 3", "employees: 3, employees: 4")
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(ValueError, match="synthetic_data.yml contains a duplicate YAML setting") as error:
+        load_synthetic_data_config(path)
+    assert "private-marker" not in str(error.value)
+
+
+@pytest.mark.parametrize("invalid", [b"seed: [private-marker", b"seed: private-marker\xff"])
+def test_synthetic_parser_hides_input(tmp_path, invalid):
+    path = tmp_path / "custom.yml"
+    path.write_bytes(invalid)
+    with pytest.raises(ValueError) as error:
+        load_synthetic_data_config(path)
+    assert str(error.value) == "synthetic_data.yml contains invalid YAML."
+    assert error.value.__context__ is error.value.__cause__ is None
+
+
+@pytest.mark.parametrize("field", ["seed: 17", "employees: 3"])
+def test_boolean_is_not_a_seed_or_count(tmp_path, field):
+    path = tmp_path / "custom.yml"
+    path.write_text(_CUSTOM_CONFIG_YAML.replace(field, field.split(":")[0] + ": true"), encoding="utf-8")
+    with pytest.raises(ValidationError):
+        load_synthetic_data_config(path)
+
+
+def test_explicit_synthetic_seed_overrides_merged_default(tmp_path):
+    path = tmp_path / "custom.yml"
+    path.write_text("<<: {seed: 100}\n" + _CUSTOM_CONFIG_YAML, encoding="utf-8")
+    assert load_synthetic_data_config(path).seed == 17
+
+
 @pytest.mark.parametrize("absolute", [False, True], ids=["relative", "absolute"])
 def test_loads_custom_configuration(tmp_path, monkeypatch, absolute):
     config_directory = tmp_path / "configs"

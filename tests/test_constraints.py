@@ -4,7 +4,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from graphrag.constraints import constraint_name, initialize_constraints
+from graphrag.constraints import constraint_name, initialize_constraints, verify_identity_constraints
 from graphrag.synthetic_data.graph_mapping import ENTITY_ID_FIELDS
 
 
@@ -72,6 +72,29 @@ def test_mismatched_constraint_fails_verification():
 
     with pytest.raises(RuntimeError, match="unexpected definition"):
         initialize_constraints(session)
+
+
+def test_verification_is_read_only():
+    session = MagicMock()
+    session.run.return_value.data.return_value = records()
+
+    verify_identity_constraints(session)
+
+    session.run.assert_called_once_with("SHOW CONSTRAINTS")
+
+
+def test_read_only_verification_rejects_missing_and_mismatched_constraints():
+    missing = MagicMock()
+    missing.run.return_value.data.return_value = records()[:-1]
+    with pytest.raises(RuntimeError, match="verification failed: missing"):
+        verify_identity_constraints(missing)
+
+    mismatched_records = records()
+    mismatched_records[0]["properties"] = ["wrong_id"]
+    mismatched = MagicMock()
+    mismatched.run.return_value.data.return_value = mismatched_records
+    with pytest.raises(RuntimeError, match="unexpected definition"):
+        verify_identity_constraints(mismatched)
 
 
 def test_database_errors_propagate():
