@@ -1,0 +1,83 @@
+"""Durable publication admission. This capability never exposes journal reads."""
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Iterator
+
+from sqlalchemy import text
+from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.exc import SQLAlchemyError
+
+from graphrag.audit import (
+    AuditEvent, AuditEventType as Kind, AuditOutcome as Outcome, AuditReason as Reason,
+    AuditUnavailable, ConfigurationReference, _Reservation,
+)
+
+_LIFECYCLE = {Kind.BUILD, Kind.REBUILD, Kind.REPLAY, Kind.VERIFY, Kind.ACTIVATE,
+              Kind.WITHDRAW, Kind.RECONCILE}
+
+
+class Ticket(_Reservation):
+    def __init__(self, event: AuditEvent, reserved: bool):
+        super().__init__(event)
+        self.pending = reserved
+
+    def complete_in(self, connection: Connection) -> None:
+        """Transfer completion to the caller's transaction, including uncertain commit."""
+        if not self.pending:
+            return
+        self.pending = False
+        event = self.event
+        try:
+            done = connection.execute(text("""
+                SELECT publication.finish_event(:id,:kind,:pub,:result,:reason,:revision)
+            """), dict(id=event.event_id, kind=event.kind.value, pub=event.publication_id,
+                       result=event.outcome.value, reason=event.reason.value if event.reason else None,
+                       revision=event.revision)).scalar_one()
+        except SQLAlchemyError:
+            raise AuditUnavailable() from None
+        if not done:
+            raise AuditUnavailable()
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class LifecycleJournal:
+    engine: Engine
+    reference: ConfigurationReference
+
+    @contextmanager
+    def record(self, kind: Kind, **fields) -> Iterator[Ticket]:
+        if type(kind) is not Kind or kind not in _LIFECYCLE or fields.keys() - {
+            "publication_id", "previous_id", "expected_revision",
+        }:
+            raise ValueError("Invalid publication event.")
+        event = AuditEvent(kind, self.reference, Outcome.UNKNOWN, **fields)
+        try:
+            with self.engine.begin() as conn:
+                reserved = conn.execute(text("""
+                    SELECT publication.reserve_event(:id,:started,:config,:policy,:kind,:pub,:prior,:expected)
+                """), dict(id=event.event_id, started=event.started_at,
+                           config=self.reference.configuration_version, policy=self.reference.policy_version,
+                           kind=kind.value, pub=event.publication_id, prior=event.previous_id,
+                           expected=event.expected_revision)).scalar_one()
+        except SQLAlchemyError:
+            raise AuditUnavailable() from None
+        if not reserved and kind not in (Kind.WITHDRAW, Kind.RECONCILE):
+            raise AuditUnavailable()
+        ticket = Ticket(event, reserved)
+        try:
+            yield ticket
+        except AuditUnavailable:
+            ticket.finish(Outcome.DENIED, Reason.CAPACITY)
+            raise
+        except Exception:
+            if ticket.event.outcome is Outcome.UNKNOWN and ticket.event.reason is None:
+                ticket.finish(Outcome.FAILED)
+            raise
+        finally:
+            if ticket.pending:
+                try:
+                    with self.engine.begin() as conn:
+                        ticket.complete_in(conn)
+                except SQLAlchemyError:
+                    raise AuditUnavailable() from None

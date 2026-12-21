@@ -16,15 +16,15 @@ from graphrag.persistence.migrate import head
 
 
 def test_single_migration_head():
-    assert head() == "0001_boundaries"
+    assert head() == "0002_publication_audit"
 
 
 @pytest.mark.parametrize("account,database,revisions", [
-    ("postgres", "graphrag", ["0001_boundaries"]),
-    ("graphrag_reader", "other", ["0001_boundaries"]),
+    ("postgres", "graphrag", [head()]),
+    ("graphrag_reader", "other", [head()]),
     ("graphrag_reader", "graphrag", []),
     ("graphrag_reader", "graphrag", ["unknown"]),
-    ("graphrag_reader", "graphrag", ["0001_boundaries", "other"]),
+    ("graphrag_reader", "graphrag", [head(), "other"]),
 ])
 def test_refuse_wrong_connection_or_revision(account, database, revisions):
     connection = Mock()
@@ -154,7 +154,7 @@ def test_repeated_upgrade_requires_successful_probe(monkeypatch, capsys):
 
     def docker(args, env, **kwargs):
         if "run" in args:
-            steps.append(args[-1])
+            steps.append("baseline" if "-c" in args else args[-1])
             if steps.count("probe") == 3:
                 raise runner.RunnerError("final probe failed")
         if "down" in args:
@@ -165,5 +165,5 @@ def test_repeated_upgrade_requires_successful_probe(monkeypatch, capsys):
     monkeypatch.setattr(runner, "_docker", docker)
     with pytest.raises(runner.RunnerError, match="final probe failed"):
         runner.run(False)
-    assert steps == ["unmigrated", "migrate", "probe", "probe", "migrate", "probe", "down"]
+    assert steps == ["unmigrated", "baseline", "migrate", "probe", "probe", "migrate", "probe", "down"]
     assert "integration passed" not in capsys.readouterr().out

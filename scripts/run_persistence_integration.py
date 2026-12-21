@@ -38,6 +38,9 @@ def run(identity: bool) -> None:
         compose("build", "migrate")
         compose("up", "--wait", "postgres")
         compose("run", "--rm", "--no-deps", "probe", "python", "probe.py", "unmigrated")
+        compose("run", "--rm", "--no-deps", "migrate", "python", "-c",
+                "import os; from graphrag.persistence.migrate import upgrade; "
+                "upgrade(os.environ['MIGRATOR_PASSWORD'], revision='0001_boundaries')")
         compose("run", "--rm", "--no-deps", "migrate")
         compose("run", "--rm", "--no-deps", "probe")
         compose("restart", "postgres")
@@ -45,6 +48,8 @@ def run(identity: bool) -> None:
         compose("run", "--rm", "--no-deps", "probe")
         compose("run", "--rm", "--no-deps", "migrate")
         compose("run", "--rm", "--no-deps", "probe")
+        compose("run", "--rm", "--no-deps", "probe", "python", "-m", "pytest",
+                "-q", "--tb=short", "check_lifecycle.py")
         if identity:
             compose("up", "--wait", "keycloak")
     finally:

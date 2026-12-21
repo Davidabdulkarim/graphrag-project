@@ -1,5 +1,7 @@
 **
 !pyproject.toml
-!src/graphrag/__init__.py
-!src/graphrag/persistence/**/*.py
+!src/graphrag/**/*.py
+!tests/test_audit.py
+!tests/test_governed_ingestion.py
+!scripts/persistence/check_lifecycle.py
 !scripts/persistence/probe.py

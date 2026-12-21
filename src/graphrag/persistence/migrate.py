@@ -6,6 +6,7 @@ from pathlib import Path
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
+from sqlalchemy.exc import DBAPIError
 
 from .database import PersistenceError, Role, _engine
 
@@ -23,7 +24,7 @@ def head() -> str:
     return revision
 
 
-def upgrade(password: str) -> None:
+def upgrade(password: str, *, revision: str = "head") -> None:
     config = _config()
     engine = _engine(Role.MIGRATOR, password)
     try:
@@ -31,7 +32,7 @@ def upgrade(password: str) -> None:
             # Serialize even the first creation of the version table.
             connection.exec_driver_sql("SELECT pg_advisory_xact_lock(71002)")
             config.attributes["connection"] = connection
-            command.upgrade(config, "head")
+            command.upgrade(config, revision)
     finally:
         engine.dispose()
 
@@ -39,5 +40,10 @@ def upgrade(password: str) -> None:
 if __name__ == "__main__":
     try:
         upgrade(os.environ["MIGRATOR_PASSWORD"])
+    except DBAPIError as exc:
+        code = getattr(exc.orig, "sqlstate", None)
+        if isinstance(code, str) and len(code) == 5 and code.isascii() and code.isalnum():
+            raise SystemExit(f"Local database migration failed (SQLSTATE {code}).") from None
+        raise SystemExit("Local database migration failed.") from None
     except Exception:
         raise SystemExit("Local database migration failed.") from None
