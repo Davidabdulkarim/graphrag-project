@@ -2,6 +2,8 @@
 
 This project builds a Neo4j-backed knowledge graph as the foundation for graph-based question answering. The current implementation generates a synthetic enterprise dataset in memory, validates it, and imports it into Neo4j. The graph includes employees, departments, projects, skills, technologies, clients, and offices, with directed relationships between them.
 
+See [Phase 7 integration and verification](docs/phase-7.md) for the local infrastructure work and release boundaries.
+
 ## Local chat and identity
 
 `graphrag chat` runs in local development mode for synthetic data only. It has no user login or information access filtering. Existing live provider and billing opt-ins still apply. Enterprise CLI and live enterprise provider communication are disabled.
