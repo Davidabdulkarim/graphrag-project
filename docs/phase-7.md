@@ -126,3 +126,33 @@ The local controller uses the existing synthetic Target contract. Real graph
 isolation and database privilege verification remain WP7.4. The bounded
 publication journal does not replace the offline conversation recorder.
 General persistent delivery, retention and tamper controls remain WP7.5.
+
+## WP7.4 local isolation evidence
+
+On 2026-12-21 the implementation recorded at
+`3e394634c4a175b88587de0df999539d8830027f` passed the WP7.3 targeted
+command with `tests/test_community_target.py` appended (347 passed).
+`python -B scripts/run_persistence_integration.py --governance` passed
+the [Community scenario and cleanup](neo4j-isolation-acceptance.md) and
+the PostgreSQL checks on the local Linux Docker engine. No Enterprise or
+AuraDB instance was used. See [ADR 0014](adr/0014-neo4j-isolation.md).
+
+| Scope | Local evidence | Outstanding |
+| --- | --- | --- |
+| WP7.4A | Separate stores, failed schema check, exact replay, verification, changed authorized projection and active pin invalidation | Production isolation |
+| WP7.4B | Privilege matrix specified. Community rejected the write probe in database read-only mode | Licensed permits and denials for distinct service accounts, including DDL and complete verifier visibility |
+| WP7.4C | Live pending transaction blocked sealing. Store IDs survived mode changes. Replacing B under its old name blocked old and new readers at revision 2. Withdrawal advanced to 3 | Irreversible fencing, cloned stores, aliases, routed retries, failover and privileged operators |
+| WP7.4D | Individual Desktop development and standalone licensed testing kept separate | Confirm applicable rights before any licensed run |
+
+During development, the first seal probe required the wrong refusal code.
+The pinned server returned WriteOnReadOnlyAccessDatabase. A new empty
+replacement started directly read-only left neo4j offline, so the final
+test initializes only the fresh replacement writable before checking it
+read-only. Cleanup detected a detached B volume on that failed run. It was
+removed after checking project ownership. The runner now tears down both
+volume configurations and checks for leftovers. Neither a connection failure
+nor a writable replacement counts as successful replacement verification.
+
+DR05–07 remain deployment requirements. Conversation and read events still
+use the bounded offline recorder. Publication events use the durable journal.
+This is targeted local evidence, with V5 and V6 outstanding.
