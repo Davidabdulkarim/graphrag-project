@@ -89,12 +89,13 @@ class PostgresSource:
         return pub
 
     def reader_generation(self, publication):
-        if type(publication) is not Publication or self.current() != publication:
+        record = self._read()
+        if type(publication) is not Publication or record is None or record[0] != publication:
             raise PublicationError()
-        return self._bindings[publication.target_id].generation
+        return record[1].generation
 
     def open_reader(self, publication, generation):
-        if self.reader_generation(publication) != generation:
+        if self.reader_generation(publication) != generation or self.current() != publication:
             raise PublicationError()
         if not publication.published_at <= _utc(self._clock()) < publication.valid_until:
             raise PublicationError()
@@ -201,6 +202,11 @@ class PostgresController(_BuildWorkflow, PostgresSource):
 
     def _finish_build(self, build, attempt, event, verification):
         evidence = build.evidence
+        # A failed or unacknowledged final write must not cause either context
+        # manager to independently commit success after rollback.
+        if evidence:
+            verification.finish(Outcome.UNKNOWN, Reason.PUBLICATION)
+            event.finish(Outcome.UNKNOWN, Reason.PUBLICATION)
         data = dict(id=build.publication.publication_id, owner=event.event.event_id,
                     state=build.publication.state.value, retry=build.retryable, writes=build.writes_started,
                     verified=build.publication.verified_at, nodes=evidence.nodes if evidence else None,
@@ -221,8 +227,46 @@ class PostgresController(_BuildWorkflow, PostgresSource):
                 WHERE event_id=:owner AND stage='reserved'
             """), data))
             if evidence:
-                event.finish(Outcome.SUCCESS)
+                verification.finish(Outcome.SUCCESS)
                 verification.complete_in(conn)
+                event.finish(Outcome.SUCCESS)
+                event.complete_in(conn)
+
+    def interrupted(self) -> tuple[UUID, UUID] | None:
+        """Return the outstanding owner for operator investigation, never a lease."""
+        with self._transaction() as conn:
+            self._stream(conn)
+            row = conn.execute(text("""
+                SELECT publication_id, owner_event FROM publication.build
+                WHERE namespace=:ns AND state IN ('building','verifying')
+            """), {"ns": self._source[0]}).one_or_none()
+            return (row.publication_id, row.owner_event) if row else None
+
+    def quarantine(self, publication_id: UUID, *, owner_event: UUID) -> None:
+        """Abandon a drained, irreversibly sealed generation. Never transfer its ownership."""
+        if type(owner_event) is not UUID or type(publication_id) is not UUID:
+            raise PublicationError()
+        with self._audit.record(Kind.RECONCILE, publication_id=publication_id) as event:
+            event.finish(Outcome.UNKNOWN, Reason.PUBLICATION)
+            with self._transaction() as conn:
+                self._stream(conn)
+                row = self._build_row(conn, publication_id)
+            if row["owner_event"] != owner_event or row["state"] not in ("building", "verifying"):
+                event.finish(Outcome.DENIED, Reason.PUBLICATION)
+                raise PublicationError()
+            self._binding(row).check(sealed=True)
+            with self._transaction() as conn:
+                self._stream(conn, lock=True)
+                _require_one(conn.execute(text("""
+                    UPDATE publication.build SET state='failed', retryable=false
+                    WHERE publication_id=:id AND owner_event=:owner AND state IN ('building','verifying')
+                """), {"id": publication_id, "owner": owner_event}))
+                _require_one(conn.execute(text("""
+                    UPDATE ingestion.attempt SET stage='quarantined', commit_outcome='unknown',
+                        nodes_processed=0,nodes_created=0,relationships_processed=0,relationships_created=0
+                    WHERE event_id=:owner AND stage='reserved'
+                """), {"owner": owner_event}))
+                event.finish(Outcome.SUCCESS, Reason.PUBLICATION)
                 event.complete_in(conn)
 
     def activate(self, publication_id: UUID, *, expected_revision: int) -> Publication:
@@ -299,8 +343,11 @@ class PostgresController(_BuildWorkflow, PostgresSource):
             event.complete_in(conn)
         return active
 
-    def reconcile_activation(self, publication_id: UUID, *, expected_revision: int) -> ActivationOutcome:
+    def reconcile_activation(self, publication_id: UUID, *, expected_revision: int,
+                             attempt_id: UUID | None = None) -> ActivationOutcome:
         self._validate_change(publication_id, expected_revision)
+        if attempt_id is not None and (type(attempt_id) is not UUID or not attempt_id.int):
+            raise PublicationError()
         with self._audit.record(Kind.RECONCILE, publication_id=publication_id,
                                 expected_revision=expected_revision) as event:
             with self._transaction() as conn:
@@ -310,7 +357,8 @@ class PostgresController(_BuildWorkflow, PostgresSource):
                     SELECT state FROM publication.build WHERE namespace=:ns AND publication_id=:id
                 """), {"ns": self._source[0], "id": publication_id}).scalar_one_or_none()
             result = ActivationOutcome.CONFLICT
-            if revision == expected_revision + 1 and state == State.PUBLISHED:
+            if (revision == expected_revision + 1 and state == State.PUBLISHED
+                    and (attempt_id is None or stream["last_event"] == attempt_id)):
                 result = ActivationOutcome.CONFIRMED
             elif revision == expected_revision and state == State.VERIFIED:
                 result = ActivationOutcome.UNCHANGED

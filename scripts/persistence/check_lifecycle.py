@@ -67,30 +67,47 @@ def test_aborted_transaction_never_publishes_success(stores):
 
 
 def test_saturation_last(stores):
-    # Destructive fixture boundary. Run this case last in the disposable cluster.
+    # Separate invocation after a PostgreSQL restart and a fresh client process.
+    from test_governed_ingestion import CONFIG, COUNTS, SPEC, Graph, NOW, generate_initial_dataset
+    from graphrag.persistence.publications import PostgresController
+    from graphrag.governed_ingestion import ActivationOutcome
+
     journal, reader, _ = stores
+    target = Graph()
+    service = PostgresController({"a": target}, namespace="staff", schema_version="1.0", seed=92,
+                                 lineage="demo", clock=lambda: NOW, audit=journal)
+    persisted = service.selection()
+    assert persisted.revision == 1
+    key = persisted.publication.publication_id
+    with reader.connect() as conn:
+        assert conn.execute(text("""
+            SELECT revision FROM audit.lifecycle WHERE kind='activate'
+            AND outcome='success' AND publication_id=:id
+        """), {"id": key}).scalar_one() == 1
     with reader.connect() as conn:
         remaining = conn.exec_driver_sql("SELECT slots - claimed FROM audit.capacity").scalar_one()
-    assert remaining > 1
-    for _ in range(remaining - 1):
+    assert remaining > 3
+    for _ in range(remaining - 3):
         with journal.record(Kind.VERIFY) as ticket:
             ticket.finish(Outcome.CANCELLED)
     barrier = Barrier(2)
 
     def compete(_):
-        barrier.wait(timeout=10)
         try:
             with journal.record(Kind.BUILD):
-                return True
+                barrier.wait(timeout=10)
+                with journal.record(Kind.VERIFY):
+                    return True
         except AuditUnavailable:
             return False
 
     with ThreadPoolExecutor(2) as pool:
         assert sorted(pool.map(compete, range(2))) == [False, True]
-    with pytest.raises(AuditUnavailable), journal.record(Kind.VERIFY):
-        pytest.fail("unreserved verification")
-    for kind in (Kind.RECONCILE, Kind.WITHDRAW):
-        with journal.record(kind) as ticket:
-            assert not ticket.pending
+    with pytest.raises(AuditUnavailable):
+        service.build_candidate(generate_initial_dataset(CONFIG), SPEC, expected_counts=COUNTS)
+    assert not target.writes
+    assert service.reconcile_activation(key, expected_revision=0) is ActivationOutcome.CONFIRMED
+    service.withdraw(expected_revision=1)
+    assert service.selection().revision == 2 and service.current() is None
     with reader.connect() as conn:
         assert conn.exec_driver_sql("SELECT claimed, slots, lost FROM audit.capacity").one() == (256, 256, 4)

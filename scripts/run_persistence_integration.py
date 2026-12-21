@@ -49,7 +49,11 @@ def run(identity: bool) -> None:
         compose("run", "--rm", "--no-deps", "migrate")
         compose("run", "--rm", "--no-deps", "probe")
         compose("run", "--rm", "--no-deps", "probe", "python", "-m", "pytest",
-                "-q", "--tb=short", "check_controller.py", "check_lifecycle.py")
+                "-q", "--tb=short", "check_controller.py", "check_lifecycle.py", "-k", "not saturation_last")
+        compose("restart", "postgres")
+        compose("up", "--wait", "postgres")
+        compose("run", "--rm", "--no-deps", "probe", "python", "-m", "pytest",
+                "-q", "--tb=short", "check_lifecycle.py::test_saturation_last")
         if identity:
             compose("up", "--wait", "keycloak")
     finally:

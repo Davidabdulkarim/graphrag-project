@@ -1,6 +1,7 @@
 """Disposable PostgreSQL with the same synthetic targets as the offline controller."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from threading import Barrier
 from uuid import uuid4
@@ -10,13 +11,24 @@ from sqlalchemy import text
 from sqlalchemy.exc import ProgrammingError
 
 from check_lifecycle import stores
+from test_audit import recorder
 from test_governed_ingestion import CONFIG, COUNTS, NOW, SPEC, Graph, generate_initial_dataset
 
 from graphrag.audit import AuditEventType as Kind, AuditUnavailable
+from graphrag.authorization import AccessDenied, PublishedGraph
 from graphrag.governed_ingestion import ActivationOutcome, BuildError
 from graphrag.persistence.lifecycle import Ticket
 from graphrag.persistence.publications import PostgresController, PostgresSource
-from graphrag.publication import PublicationError, PublicationState as State
+from graphrag.publication import PublicationError, PublicationState as State, ReaderResource
+
+
+def test_persist_selection_for_restart(stores):
+    journal, _, _ = stores
+    service = PostgresController({"a": Graph()}, namespace="staff", schema_version="1.0", seed=92,
+                                 lineage="demo", clock=lambda: NOW, audit=journal)
+    key = service.build_candidate(generate_initial_dataset(CONFIG), SPEC,
+                                  expected_counts=COUNTS).publication.publication_id
+    service.activate(key, expected_revision=0)
 
 
 @pytest.fixture
@@ -48,9 +60,13 @@ def test_select_restart_and_revoke(scenario, stores):
     assert source.current() == controller().current() == active
     with audit.connect() as conn:
         result = conn.execute(text("""
-            SELECT outcome,revision FROM audit.lifecycle WHERE kind='activate' AND publication_id=:id
+            SELECT event_id,outcome,revision FROM audit.lifecycle WHERE kind='activate' AND publication_id=:id
         """), {"id": key}).one()
-        assert result == ("success", 1)
+        assert result[1:] == ("success", 1)
+    assert controller().reconcile_activation(
+        key, expected_revision=0, attempt_id=result.event_id) is ActivationOutcome.CONFIRMED
+    assert controller().reconcile_activation(
+        key, expected_revision=0, attempt_id=uuid4()) is ActivationOutcome.CONFLICT
     with pytest.raises(ProgrammingError), retrieval.connect() as conn:
         conn.exec_driver_sql("SELECT * FROM publication.build")
     with pytest.raises(PublicationError):
@@ -78,6 +94,34 @@ def test_race(scenario):
         results = list(pool.map(activate, keys))
     assert results.count(None) == 1
     assert controller().selection().revision == 1 and controller().current() in results
+
+
+def test_pinned_reader_invalidated_by_replacement(scenario):
+    controller, build, targets, params, source = scenario
+    first, second = build("a"), build("b")
+    active = controller().activate(first, expected_revision=0)
+    target = targets[active.target_id]
+
+    @contextmanager
+    def reader(generation):
+        assert generation == target.identity
+        yield ReaderResource(generation, target)
+
+    target.reader = reader
+    graph = PublishedGraph(source, params["namespace"], "1.0", recorder()[1])
+    pin = graph.bind(clock=lambda: NOW)
+    with pin.session():
+        pin.check()
+    with pytest.raises(AccessDenied), pin.session():
+        controller().activate(second, expected_revision=1)
+    with pytest.raises(AccessDenied):
+        pin.check()
+    assert controller().publication(first).state is State.RETIRED
+    assert graph.bind(clock=lambda: NOW).publication.publication_id == second
+    replacement = controller().rebuild_retired(
+        first, params["namespace"] + "c", generate_initial_dataset(CONFIG), expected_counts=COUNTS)
+    assert replacement.publication.publication_id != first
+    assert replacement.publication.valid_until == active.valid_until
 
 
 def test_atomic_completion_and_lost_ack(scenario, monkeypatch):
@@ -141,3 +185,16 @@ def test_abandoned_build_excludes_competitors(scenario, monkeypatch):
     with pytest.raises(BuildError):
         build("b")
     assert not targets[params["namespace"]+"b"].writes and controller().current() is None
+    key, owner = controller().interrupted()
+    with pytest.raises(PublicationError):
+        controller().quarantine(key, owner_event=uuid4())
+    target = targets[params["namespace"] + "a"]
+    target.pending = True
+    with pytest.raises(PublicationError):
+        controller().quarantine(key, owner_event=owner)
+    target.pending = False
+    controller().quarantine(key, owner_event=owner)
+    assert controller().interrupted() is None
+    assert controller().publication(key).state is State.FAILED
+    assert controller().attempts(key)[0].commit_outcome == "unknown"
+    assert build("b") != key
