@@ -5,5 +5,6 @@ COPY pyproject.toml ./
 COPY src/graphrag src/graphrag
 RUN python -m pip install --no-cache-dir '.[persistence,dev]'
 COPY scripts/persistence/probe.py ./
+COPY scripts/persistence/graph_target.py scripts/persistence/check_graphs.py ./
 COPY scripts/persistence/check_lifecycle.py scripts/persistence/check_controller.py tests/test_audit.py tests/test_governed_ingestion.py ./
 CMD ["python", "-m", "graphrag.persistence.migrate"]

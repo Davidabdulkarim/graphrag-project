@@ -1,6 +1,7 @@
 """Exercise disposable local infrastructure without using project credentials."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import secrets
@@ -10,22 +11,58 @@ from run_neo4j_integration import RunnerError, _docker, _local_context
 COMPOSE = Path(__file__).with_name("persistence").resolve() / "compose.yml"
 
 
-def run(identity: bool) -> None:
+def check_graphs(compose, env):
+    """Only these three ordered host actions are possible. Never mount the Docker socket."""
+    compose("up", "--wait", "--wait-timeout", "100", "graph-a", "graph-b", "governance")
+    recreate = ("up", "--wait", "--wait-timeout", "100", "--force-recreate", "--no-deps")
+    execute = ("exec", "-T", "governance", "python", "check_graphs.py")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(compose, *execute)
+        try:
+            for step in ("a", "b", "replace"):
+                compose(*execute, "wait", step)
+                if step == "replace":
+                    # A new empty volume needs a first boot to create neo4j.
+                    # Never start the original sealed B volume writable again.
+                    env["GRAPH_B_VOLUME"] = "replacement-data"
+                    env["GRAPH_B_READ_ONLY"] = "false"
+                    compose(*recreate, "graph-b")
+                    env["GRAPH_B_READ_ONLY"] = "true"
+                else:
+                    env[f"GRAPH_{step.upper()}_READ_ONLY"] = "true"
+                service = "graph-a" if step == "a" else "graph-b"
+                compose(*recreate, service)
+                compose(*execute, "resume", step)
+        except RunnerError:
+            if not worker.done():
+                compose(*execute, "abort")
+            worker.result(timeout=15)
+            raise
+        worker.result()
+
+
+def run(identity: bool, *, governance: bool = False) -> None:
     env = {k: v for k, v in os.environ.items() if not k.startswith("COMPOSE_")}
     env["COMPOSE_DISABLE_ENV_FILE"] = "1"
     context = _local_context(env)
     project = "graphrag-pg-" + secrets.token_hex(16)
     names = ("BOOTSTRAP", "MIGRATOR", "READER", "PUBLISHER", "INGESTION",
              "AUDIT_READER", "AUDIT_WRITER", "IDENTITY_ADMIN", "IDENTITY")
+    if governance:
+        names += ("GRAPH_A", "GRAPH_B")
+        env.update(GRAPH_A_READ_ONLY="false", GRAPH_B_READ_ONLY="false", GRAPH_B_VOLUME="graph-b-data")
     passwords = {f"{name}_PASSWORD": secrets.token_hex(32) for name in names}
     env.update(passwords)
 
     def compose(*args: str, cleanup: bool = False) -> None:
         cmd = ["compose", "--file", str(COMPOSE), "--project-name", project]
+        if governance:
+            cmd.extend(["--file", str(COMPOSE.with_name("graphs.yml"))])
         if identity:
             cmd.extend(["--profile", "identity"])
         try:
-            _docker([*cmd, *args], env, context=context, timeout=60 if cleanup else 300, cleanup=cleanup)
+            timeout = 120 if cleanup else (600 if governance else 300)
+            _docker([*cmd, *args], env.copy(), context=context, timeout=timeout, cleanup=cleanup)
         except RunnerError as exc:
             message = str(exc)
             for value in passwords.values():
@@ -48,6 +85,8 @@ def run(identity: bool) -> None:
         compose("run", "--rm", "--no-deps", "probe")
         compose("run", "--rm", "--no-deps", "migrate")
         compose("run", "--rm", "--no-deps", "probe")
+        if governance:
+            check_graphs(compose, env)
         compose("run", "--rm", "--no-deps", "probe", "python", "-m", "pytest",
                 "-q", "--tb=short", "check_controller.py", "check_lifecycle.py", "-k", "not saturation_last")
         compose("restart", "postgres")
@@ -57,7 +96,13 @@ def run(identity: bool) -> None:
         if identity:
             compose("up", "--wait", "keycloak")
     finally:
-        compose("down", "--volumes", "--rmi", "local", "--remove-orphans", cleanup=True)
+        try:
+            compose("down", "--volumes", "--rmi", "local", "--remove-orphans", cleanup=True)
+        finally:
+            if env.get("GRAPH_B_VOLUME") == "replacement-data" and governance:
+                # Compose prunes unused volume definitions from its effective model.
+                env["GRAPH_B_VOLUME"] = "graph-b-data"
+                compose("down", "--volumes", cleanup=True)
         owner = f"label=com.docker.compose.project={project}"
         for resource in ("container", "network", "volume"):
             listing = ["container", "ls", "--all"] if resource == "container" else [resource, "ls"]
@@ -72,7 +117,9 @@ def run(identity: bool) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--identity", action="store_true", help="Also check isolated Keycloak readiness")
+    parser.add_argument("--governance", action="store_true", help="Exercise two disposable Neo4j Community stores")
     try:
-        run(parser.parse_args().identity)
+        options = parser.parse_args()
+        run(options.identity, governance=options.governance)
     except RunnerError as exc:
         raise SystemExit(str(exc)) from None

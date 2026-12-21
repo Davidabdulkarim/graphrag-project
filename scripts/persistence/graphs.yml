@@ -1,0 +1,53 @@
+# Optional overlay. The host runner alone can recreate services or change mounts.
+x-graph: &graph
+  image: neo4j:5.26.34-community@sha256:0bf0ec1c55ca60ea3841fe33615921909b3dd355cd77c1f37ef121fb7192cc88
+  stop_grace_period: 45s
+  healthcheck:
+    test:
+      - CMD-SHELL
+      - >-
+        export NEO4J_PASSWORD="$${NEO4J_AUTH#*/}" &&
+        cypher-shell -a bolt://127.0.0.1:7687 -d neo4j -u neo4j 'RETURN 1' >/dev/null 2>&1
+    start_period: 90s
+    start_interval: 4s
+    interval: 2m
+    timeout: 12s
+    retries: 2
+
+x-settings: &settings
+  NEO4J_server_memory_heap_initial__size: 256m
+  NEO4J_server_memory_heap_max__size: 512m
+  NEO4J_server_memory_pagecache_size: 128m
+  NEO4J_dbms_usage__report_enabled: "false"
+
+services:
+  graph-a:
+    <<: *graph
+    environment:
+      <<: *settings
+      NEO4J_AUTH: neo4j/${GRAPH_A_PASSWORD:?}
+      NEO4J_server_databases_default__to__read__only: ${GRAPH_A_READ_ONLY:?}
+    volumes:
+      - graph-a-data:/data
+  graph-b:
+    <<: *graph
+    environment:
+      <<: *settings
+      NEO4J_AUTH: neo4j/${GRAPH_B_PASSWORD:?}
+      NEO4J_server_databases_default__to__read__only: ${GRAPH_B_READ_ONLY:?}
+    volumes:
+      - ${GRAPH_B_VOLUME:?}:/data
+  governance:
+    image: ${COMPOSE_PROJECT_NAME}-migrate
+    pull_policy: never
+    command: ["sleep", "infinity"]
+    environment:
+      GRAPH_A_PASSWORD: ${GRAPH_A_PASSWORD:?}
+      GRAPH_B_PASSWORD: ${GRAPH_B_PASSWORD:?}
+      PUBLISHER_PASSWORD: ${PUBLISHER_PASSWORD:?}
+      READER_PASSWORD: ${READER_PASSWORD:?}
+      AUDIT_READER_PASSWORD: ${AUDIT_READER_PASSWORD:?}
+volumes:
+  graph-a-data:
+  graph-b-data:
+  replacement-data:
