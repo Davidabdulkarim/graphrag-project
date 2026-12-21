@@ -1,0 +1,5 @@
+**
+!pyproject.toml
+!src/graphrag/__init__.py
+!src/graphrag/persistence/**/*.py
+!scripts/persistence/probe.py

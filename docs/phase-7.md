@@ -48,3 +48,41 @@ standalone Enterprise Docker and shared CI. Prepare tests before starting a
 [limited evaluation](https://neo4j.com/legal-terms/software-eval-agreement/).
 Enterprise and AuraDB Business Critical require separate DR05–06 evidence.
 No automatic license acceptance or paid services.
+
+## WP7.2 local infrastructure check
+
+Use Python 3.11+, a local Linux Docker engine (API 1.44+), and Compose v2.
+From the repository root in PowerShell:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[dev,persistence]"
+.\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/test_persistence.py
+.\.venv\Scripts\python.exe -B scripts/run_persistence_integration.py
+# Include isolated Keycloak readiness and its own PostgreSQL instance
+.\.venv\Scripts\python.exe -B scripts/run_persistence_integration.py --identity
+```
+
+The script uses a separate Compose file, a random project and disposable
+credentials. Keep Docker access trusted. Container environments can be
+inspected by Docker operators. No host ports are published. Pulling images
+and building the migration image require network access. The running services
+use internal networks. Keycloak runs in development mode without a test realm
+until WP7.6. Its health check proves startup only.
+
+On an empty cluster the bootstrap provisions accounts and the control schema.
+The migration job alone gets the migrator login among application services.
+An isolated probe checks all five runtime accounts for wrong grants. Never
+give a real application this probe's combined credentials. Service pools
+verify login, database and a single matching revision at startup. The first
+revision creates empty namespaces. New tables require explicit reviewed grants.
+For each later revision add an upgrade test from the previous head.
+
+The runner checks pre-migration refusal, upgrade, grants, restart with the
+same volume, repeated upgrade and project cleanup. Its final teardown destroys
+only the generated project's test data. After forced interruption inspect the
+printed project name and Docker project labels before any manual cleanup.
+The ordinary development database and Neo4j harness are independent.
+
+No persistent controller or journal is wired here. The runtime entry points
+and the Phase 6 recorder remain unchanged. Future deployment requires its own
+secret delivery, verified TLS, backup and restore checks and approval.
