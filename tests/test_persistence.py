@@ -16,7 +16,7 @@ from graphrag.persistence.migrate import head
 
 
 def test_single_migration_head():
-    assert head() == "0002_publication_audit"
+    assert head() == "0003_publications"
 
 
 @pytest.mark.parametrize("account,database,revisions", [

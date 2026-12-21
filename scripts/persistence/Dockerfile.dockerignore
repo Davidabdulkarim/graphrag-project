@@ -4,4 +4,5 @@
 !tests/test_audit.py
 !tests/test_governed_ingestion.py
 !scripts/persistence/check_lifecycle.py
+!scripts/persistence/check_controller.py
 !scripts/persistence/probe.py

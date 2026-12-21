@@ -49,7 +49,7 @@ def run(identity: bool) -> None:
         compose("run", "--rm", "--no-deps", "migrate")
         compose("run", "--rm", "--no-deps", "probe")
         compose("run", "--rm", "--no-deps", "probe", "python", "-m", "pytest",
-                "-q", "--tb=short", "check_lifecycle.py")
+                "-q", "--tb=short", "check_controller.py", "check_lifecycle.py")
         if identity:
             compose("up", "--wait", "keycloak")
     finally:
