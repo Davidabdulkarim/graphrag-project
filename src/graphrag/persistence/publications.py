@@ -228,9 +228,9 @@ class PostgresController(_BuildWorkflow, PostgresSource):
             """), data))
             if evidence:
                 verification.finish(Outcome.SUCCESS)
-                verification.complete_in(conn)
                 event.finish(Outcome.SUCCESS)
-                event.complete_in(conn)
+            verification.complete_in(conn)
+            event.complete_in(conn)
 
     def interrupted(self) -> tuple[UUID, UUID] | None:
         """Return the outstanding owner for operator investigation, never a lease."""

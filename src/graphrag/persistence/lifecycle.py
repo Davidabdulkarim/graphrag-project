@@ -70,8 +70,12 @@ class LifecycleJournal:
         except AuditUnavailable:
             ticket.finish(Outcome.DENIED, Reason.CAPACITY)
             raise
-        except Exception:
-            if ticket.event.outcome is Outcome.UNKNOWN and ticket.event.reason is None:
+        except BaseException as exc:
+            if ticket.pending and ticket.event.outcome is Outcome.SUCCESS:
+                # Never independently confirm a success staged for a rolled-back transaction.
+                ticket.finish(Outcome.UNKNOWN, Reason.PUBLICATION, revision=None)
+            elif (isinstance(exc, Exception) and ticket.event.outcome is Outcome.UNKNOWN
+                  and ticket.event.reason is None):
                 ticket.finish(Outcome.FAILED)
             raise
         finally:

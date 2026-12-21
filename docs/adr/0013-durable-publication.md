@@ -1,0 +1,76 @@
+# ADR 0013 – Durable publication and cross-database recovery
+
+**WP7.3 local synthetic integration.** Keep ADRs 0008, 0009 and 0012 in force.
+The CLI is unchanged. The PostgreSQL role and controller run inside the trusted
+integration boundary. Run the operator and reader with separate pools.
+
+## Selection and evidence
+
+Use one publication stream per namespace. Its schema version, synthetic seed
+and approved lineage are fixed on first build. Register a target ID and
+generation exactly once across streams. Preserve the digest, observation and
+expiry window on replay. The synthetic input has a single combined source window.
+Actual per-owner provenance and approval still require DR03.
+
+PostgresController shares the offline build workflow. Before graph access
+commit an ownership record linked to both reserved event IDs. Partial unique
+indexes exclude concurrent builds and concurrent active publications within a
+stream. Do graph work outside SQL transactions. Persist verification only after
+writer drain, seal, full reconciliation and a freshness check. A failed
+verification cannot activate. Successful and failed build finalization writes
+the attempt and both audit outcomes together.
+
+Lock the stream for selection changes, recheck the expected revision and
+candidate, retire the prior publication and advance the revision in one
+transaction with the final event. Withdrawal also advances the revision.
+Only the latest selector event ID is kept on the stream. Retain prior attempts
+in audit. On lost acknowledgement call reconcile_activation with the original
+publication ID and expected revision. Supply the original attempt ID when
+known to distinguish competing requests for the same publication. A changed
+revision or conflicting event requires investigation before any retry.
+
+PostgresSource reads the active view and checks the registered generation
+and seal around a fresh lookup. PublishedGraph still owns the question pin,
+schema, clock, retry and delivery checks. A failed pin stays invalid. A
+selection record alone conveys no read authority. Real generation continuity,
+drain and fencing across routing changes remain WP7.4 and DR06 obligations.
+
+## Interruption and recovery
+
+1. Block use on unknown selection or unavailable storage. Never infer a
+   selection from graph contents. A restored database requires independent
+   revision and physical-resource reconciliation before enabling service.
+2. Inspect interrupted() for the outstanding publication and owner event.
+   It can be a live build. A timeout alone never grants takeover.
+3. Stop the old writer and establish irreversible sealing and transaction
+   drain at the original resource. If identity or exclusion is uncertain,
+   keep the stream blocked. Escalate to the resource owner.
+4. Only after confirmation, quarantine the exact ID and owner event. The
+   conditional update fences stale finalization. Preserve the original events
+   and record unknown commit outcome. Zero confirmed counts here mean no
+   durable confirmation. They say nothing about physical rows committed.
+   Never reuse this generation. Build anew on another isolated target.
+5. For ordinary retryable failures follow ADR 0008 replay rules. For rollback
+   rebuild retired content under a new ID with the original source deadline.
+
+## Audit and limits
+
+The local lifecycle journal reserves 256 permanent slots per disposable
+database across all streams. Configuration and policy versions are pinned
+per journal. Only the audit reader can inspect rows. The publisher invokes
+restricted functions for admission and one-time completion. Reservation is
+independent so an interrupted transaction can leave an unknown attempt.
+Completion handed to a transaction must never be replayed as a standalone
+success after rollback. Both build and verification slots precede any writer.
+
+At capacity, deny ordinary work. Count lost events and preserve reconciliation,
+quarantine and withdrawal when storage is available. If PostgreSQL is down,
+do not acknowledge a change. Do not truncate or recycle the journal to restore
+service. The fixed capacity is for local checks only. WP7.5 owns delivery,
+retention, tamper detection and recovery. The existing offline read recorder
+continues to enforce nonblocking completion and its own capacity.
+
+The publisher is trusted to follow the controller protocol. Direct SQL by
+that principal or privileged operators is outside this proof. No deployment
+claim covers database compromise, backup rollback, real graph substitution,
+cross-system atomicity or production credentials.

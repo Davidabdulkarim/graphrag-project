@@ -97,4 +97,32 @@ secret delivery, verified TLS, backup and restore checks and approval.
 WP7.2 local infrastructure accepted on 2026-12-21. The commands above
 with --identity and pytest including test_audit.py and test_publication_audit.py
 passed (53 targeted cases and one disposable integration). This closes the
-first revision only. WP7.3 must exercise an upgrade from 0001_boundaries.
+first revision only.
+
+## WP7.3 local publication control
+
+[ADR 0013](adr/0013-durable-publication.md) describes the trusted publisher,
+reader, recovery steps and evidence limits. The same persistence runner now
+upgrades from 0001_boundaries through 0002_publication_audit to
+0003_publications. The probe includes controller tests with synthetic graph
+targets, a second real PostgreSQL restart and a fresh client at saturation.
+Only the disposable test probe holds multiple runtime credentials.
+
+On 2026-12-21 the final local run of
+`python -B scripts/run_persistence_integration.py --identity` passed,
+including 12 container test cases, service readiness and project cleanup.
+An earlier migration attempt failed with SQLSTATE 42601. Corrected the
+function delimiter and reran the empty-cluster upgrade. Self-review also
+extended transactional completion to failed builds and added an interruption
+between the two audit completions. No independent release review is implied.
+
+Targeted regression (337 passed):
+
+```powershell
+.\.venv\Scripts\python.exe -B -m pytest -q -rs -p no:cacheprovider tests/test_persistence.py tests/test_governed_ingestion.py tests/test_publication.py tests/test_published_retrieval.py tests/test_audit.py tests/test_publication_audit.py tests/test_conversation_audit.py tests/test_enterprise_conversation.py tests/test_resource_budgets.py
+```
+
+The local controller uses the existing synthetic Target contract. Real graph
+isolation and database privilege verification remain WP7.4. The bounded
+publication journal does not replace the offline conversation recorder.
+General persistent delivery, retention and tamper controls remain WP7.5.

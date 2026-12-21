@@ -173,6 +173,43 @@ def test_replacement_and_replay(scenario):
     assert source.current() is None
 
 
+def test_reconciliation_failure_commits_both_outcomes(scenario, stores):
+    controller, build, targets, params, _ = scenario
+    _, reader, _ = stores
+    target = targets[params["namespace"] + "a"]
+    target.on_seal = lambda: target.edges.pop()
+    with pytest.raises(BuildError) as failure:
+        build("a")
+    key = failure.value.publication_id
+    assert controller().publication(key).state is State.FAILED
+    with reader.connect() as conn:
+        assert conn.execute(text("""
+            SELECT kind, outcome, completed FROM audit.lifecycle
+            WHERE publication_id=:id ORDER BY kind
+        """), {"id": key}).all() == [("build", "failed", True), ("verify", "failed", True)]
+
+
+def test_incomplete_audit_rolls_back_both_build_outcomes(scenario, stores, monkeypatch):
+    controller, build, _, _, _ = scenario
+    _, reader, _ = stores
+    complete = Ticket.complete_in
+
+    def interrupt(ticket, conn):
+        if ticket.event.kind is Kind.BUILD:
+            raise TimeoutError()
+        complete(ticket, conn)
+
+    monkeypatch.setattr(Ticket, "complete_in", interrupt)
+    with pytest.raises(TimeoutError):
+        build("a")
+    key, owner = controller().interrupted()
+    assert controller().publication(key).state is State.VERIFYING
+    with reader.connect() as conn:
+        assert conn.execute(text("""
+            SELECT outcome FROM audit.lifecycle WHERE event_id=:id
+        """), {"id": owner}).scalar_one() == "unknown"
+
+
 def test_abandoned_build_excludes_competitors(scenario, monkeypatch):
     controller, build, targets, params, _ = scenario
     def crash(*args):

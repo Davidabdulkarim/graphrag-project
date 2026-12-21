@@ -227,6 +227,7 @@ class _BuildWorkflow:
         reserved = False
         failure = None
         writer_error = None
+        interrupted = True
         retryable = False
         result = None
         try:
@@ -299,6 +300,7 @@ class _BuildWorkflow:
             verification.finish(Outcome.SUCCESS)
             return result
         except Exception as exc:
+            interrupted = False
             if writer_error is not None and exc is not writer_error:
                 stage = "cleanup"
             batch_failure = stage == "ingestion" and failure is not None and failure.failure_category == "database"
@@ -319,6 +321,11 @@ class _BuildWorkflow:
                 attempt = Attempt(stage, summary, build.evidence, failure.commit_outcome if failure else None,
                                   failure.batch_number if failure else None,
                                   failure.record_type if failure else None)
+                if result is None and not interrupted:
+                    reason = Reason.SCHEMA if stage == "schema" else Reason.PUBLICATION
+                    event.finish(Outcome.FAILED, Reason.DATABASE if failure else reason)
+                    if verification.event.outcome is Outcome.UNKNOWN:
+                        verification.finish(Outcome.FAILED)
                 self._finish_build(build, attempt, event, verification)
         raise BuildError(stage, key if reserved else None, summary, retryable=retryable, ingestion=failure)
 
