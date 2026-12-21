@@ -77,7 +77,9 @@ def run(identity: bool, *, governance: bool = False) -> None:
         compose("run", "--rm", "--no-deps", "probe", "python", "probe.py", "unmigrated")
         compose("run", "--rm", "--no-deps", "migrate", "python", "-c",
                 "import os; from graphrag.persistence.migrate import upgrade; "
-                "upgrade(os.environ['MIGRATOR_PASSWORD'], revision='0001_boundaries')")
+                "upgrade(os.environ['MIGRATOR_PASSWORD'], revision='0001_boundaries'); "
+                "upgrade(os.environ['MIGRATOR_PASSWORD'], revision='0003_publications')")
+        compose("run", "--rm", "--no-deps", "probe", "python", "check_controller.py")
         compose("run", "--rm", "--no-deps", "migrate")
         compose("run", "--rm", "--no-deps", "probe")
         compose("restart", "postgres")

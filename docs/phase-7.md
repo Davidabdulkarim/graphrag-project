@@ -104,7 +104,8 @@ first revision only.
 [ADR 0013](adr/0013-durable-publication.md) describes the trusted publisher,
 reader, recovery steps and evidence limits. The same persistence runner now
 upgrades from 0001_boundaries through 0002_publication_audit to
-0003_publications. The probe includes controller tests with synthetic graph
+0003_publications, seeds a verified attempt and upgrades to
+0004_attempt_evidence. The probe includes controller tests with synthetic graph
 targets, a second real PostgreSQL restart and a fresh client at saturation.
 Only the disposable test probe holds multiple runtime credentials.
 
@@ -126,6 +127,31 @@ The local controller uses the existing synthetic Target contract. Real graph
 isolation and database privilege verification remain WP7.4. The bounded
 publication journal does not replace the offline conversation recorder.
 General persistent delivery, retention and tamper controls remain WP7.5.
+
+### WP7.3 review follow-up (SV09–11, DR05–07)
+
+Starting from clean `f19ebc6c493b6ada4e1e27a563acb129fe9418f5` on Windows,
+the new checks in `python -B scripts/run_persistence_integration.py` reproduced
+seven failures against the original controller (10 passed, one deselected
+for the later restart). The failed run stopped before saturation.
+
+| Finding | Reproducer and correction |
+| --- | --- |
+| P1, independent journal completion | Fail either final update after a schema or reconciliation failure. Both tickets previously closed on context exit. Disable standalone completion before committing ownership. Check both admissions, attempt, evidence and quarantine, including lost reservation acknowledgement. |
+| P2, historical evidence | Replay a failed build, change generation and deny activation. The mutable build timestamp disappeared. Persist the full snapshot by attempt and compare history across denial. Check upgrade and denied publisher changes to snapshots. |
+| P2, refusal classification | Expire a verified replacement or request a missing ID. Both used the default unknown outcome. Record validation denials within the database error boundary and verify unchanged selection. Inject a storage error separately and require unknown. |
+
+Local results on 2026-12-21 (Python 3.11.9, working tree based on the SHA
+above). The WP7.3 command with `tests/test_community_target.py` appended
+passed 347 tests. The corrected PostgreSQL runner passed. After tightening
+rollback assertions and keeping the clock check immediately before publishing,
+`python -B scripts/run_persistence_integration.py --governance` passed including
+Community isolation, restart, saturation and cleanup.
+`python -B -m pytest -q -rs -p no:cacheprovider -m "not neo4j_live" --tb=short`
+passed 2944 tests, skipped six (two isolated Neo4j opt-ins and four POSIX
+signal cases) and deselected 101. See ADR 0013 for the recovery limit on
+timestamps lost before migration. Acceptance remains PARTIAL pending a
+pinned candidate, both V4 modes, independent V5 review and V6 evidence.
 
 ## WP7.4 local isolation evidence
 

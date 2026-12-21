@@ -3,23 +3,78 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
+import os
 from threading import Barrier
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import text
-from sqlalchemy.exc import ProgrammingError
+from sqlalchemy import event, text
+from sqlalchemy.exc import ProgrammingError, SQLAlchemyError
 
 from check_lifecycle import stores
 from test_audit import recorder
 from test_governed_ingestion import CONFIG, COUNTS, NOW, SPEC, Graph, generate_initial_dataset
 
-from graphrag.audit import AuditEventType as Kind, AuditUnavailable
+from graphrag.audit import AuditEventType as Kind, AuditOutcome, AuditUnavailable, ConfigurationReference
 from graphrag.authorization import AccessDenied, PublishedGraph
-from graphrag.governed_ingestion import ActivationOutcome, BuildError
-from graphrag.persistence.lifecycle import Ticket
+from graphrag.governed_ingestion import ActivationOutcome, BuildError, Verification
+from graphrag.persistence.database import Role, _engine
+from graphrag.persistence.lifecycle import LifecycleJournal, Ticket
 from graphrag.persistence.publications import PostgresController, PostgresSource
 from graphrag.publication import PublicationError, PublicationState as State, ReaderResource
+
+
+def seed_previous_revision():
+    """Create a verified attempt using only the 0003 schema in the disposable probe."""
+    engine = _engine(Role.PUBLISHER, os.environ["PUBLISHER_PASSWORD"])
+    journal = LifecycleJournal(engine, ConfigurationReference(3, 5))
+    key = uuid4()
+    try:
+        with journal.record(Kind.BUILD, publication_id=key) as build, journal.record(Kind.VERIFY) as verify:
+            with engine.begin() as conn:
+                assert conn.exec_driver_sql("SELECT version_num FROM control.alembic_version").scalar_one() == (
+                    "0003_publications"
+                )
+                conn.exec_driver_sql("INSERT INTO publication.stream(namespace,schema_version,seed,lineage) "
+                                     "VALUES ('legacy','1.0',92,'demo')")
+                data = dict(id=key, owner=build.event.event_id, verify=verify.event.event_id,
+                            generation=uuid4(), now=NOW, expiry=SPEC.valid_until)
+                conn.execute(text("""
+                    INSERT INTO publication.build(publication_id,namespace,target_id,generation,schema_version,
+                        input_sha256,reference_date,observed_at,valid_until,state,verified_at,nodes,
+                        relationships,owner_event)
+                    VALUES (:id,'legacy','legacy',:generation,'1.0',repeat('a',64),:now,:now,:expiry,
+                            'verified',:now,7,3,:owner)
+                """), data)
+                conn.execute(text("""
+                    INSERT INTO ingestion.attempt(event_id,verify_event,publication_id,stage,
+                        nodes_processed,nodes_created,relationships_processed,relationships_created)
+                    VALUES (:owner,:verify,:id,'verified',7,7,3,3)
+                """), data)
+                for ticket in (build, verify):
+                    ticket.finish(AuditOutcome.SUCCESS, publication_id=key)
+                    ticket.complete_in(conn)
+    finally:
+        engine.dispose()
+
+
+if __name__ == "__main__":
+    seed_previous_revision()
+
+
+def test_previous_revision_evidence(stores):
+    journal, _, _ = stores
+    with journal.engine.connect() as conn:
+        key, generation = conn.exec_driver_sql(
+            "SELECT publication_id,generation FROM publication.build WHERE namespace='legacy'"
+        ).one()
+    service = PostgresController({}, namespace="legacy", schema_version="1.0", seed=92,
+                                 lineage="demo", clock=lambda: NOW, audit=journal)
+    assert service.attempts(key)[0].evidence == Verification(key, generation, "a" * 64, 7, 3, NOW)
+    for sql in ("UPDATE ingestion.verification SET nodes=0", "DELETE FROM ingestion.verification"):
+        with pytest.raises(ProgrammingError) as error, journal.engine.begin() as conn:
+            conn.exec_driver_sql(sql)
+        assert error.value.orig.sqlstate == "42501"
 
 
 def test_persist_selection_for_restart(stores):
@@ -151,6 +206,24 @@ def test_atomic_completion_and_lost_ack(scenario, monkeypatch):
     assert controller().reconcile_activation(key, expected_revision=0) is ActivationOutcome.CONFIRMED
 
 
+def test_activation_storage_error_is_not_a_denial(scenario, stores, monkeypatch):
+    controller, build, *_ = scenario
+    key = build("a")
+    service = controller()
+
+    def unavailable(*args, **kwargs):
+        raise SQLAlchemyError()
+
+    monkeypatch.setattr(service, "_stream", unavailable)
+    with pytest.raises(PublicationError):
+        service.activate(key, expected_revision=0)
+    with stores[1].connect() as conn:
+        assert conn.execute(text("""
+            SELECT outcome FROM audit.lifecycle WHERE kind='activate' AND publication_id=:id
+        """), {"id": key}).scalar_one() == "unknown"
+    assert controller().reconcile_activation(key, expected_revision=0) is ActivationOutcome.UNCHANGED
+
+
 def test_replacement_and_replay(scenario):
     controller, build, targets, params, source = scenario
     ns = params["namespace"]
@@ -163,14 +236,81 @@ def test_replacement_and_replay(scenario):
     target.schema = True
     controller().replay_candidate(key, generate_initial_dataset(CONFIG),
                                   replace(SPEC, namespace=ns, target_id=ns+"a"), expected_counts=COUNTS)
-    assert len(controller().attempts(key)) == 2
+    history = controller().attempts(key)
+    assert len(history) == 2 and history[0].evidence is None and history[1].evidence
     original = target.identity
     target.identity = uuid4()
     with pytest.raises(PublicationError):
         controller().activate(key, expected_revision=0)
     target.identity = original
     assert controller().publication(key).state is State.FAILED
+    assert controller().attempts(key) == history
     assert source.current() is None
+
+
+@pytest.mark.parametrize("expired", [True, False])
+def test_validation_denial_preserves_selection(scenario, stores, expired):
+    controller, build, _, params, _ = scenario
+    first, second = build("a"), build("b")
+    controller().activate(first, expected_revision=0)
+    before = controller().selection()
+    if expired:
+        params["clock"] = lambda: SPEC.valid_until
+    else:
+        second = uuid4()
+    with pytest.raises(PublicationError):
+        controller().activate(second, expected_revision=1)
+    assert controller().selection() == before
+    with stores[1].connect() as conn:
+        assert conn.execute(text("""
+            SELECT outcome, reason, completed, revision FROM audit.lifecycle
+            WHERE kind='activate' AND publication_id=:id
+        """), {"id": second}).one() == ("denied", "publication", True, None)
+
+
+def assert_open_admissions(stores, owner, stage="reserved"):
+    journal, reader, _ = stores
+    with journal.engine.connect() as conn:
+        verify, evidence = conn.execute(text("""
+            SELECT a.verify_event, v.event_id FROM ingestion.attempt a
+            LEFT JOIN ingestion.verification v USING (event_id)
+            WHERE a.event_id=:id AND a.stage=:stage
+        """), {"id": owner, "stage": stage}).one()
+        assert evidence is None
+    with reader.connect() as conn:
+        assert conn.execute(text("""
+            SELECT outcome, completed FROM audit.lifecycle WHERE event_id IN (:owner,:verify)
+        """), dict(owner=owner, verify=verify)).all() == [("unknown", False)] * 2
+
+
+@pytest.mark.parametrize("statement", ["UPDATE publication.build SET state=", "UPDATE ingestion.attempt SET"])
+@pytest.mark.parametrize("schema_failure", [True, False])
+def test_failed_finalization_preserves_reservations(scenario, stores, statement, schema_failure):
+    controller, build, targets, params, _ = scenario
+    journal, _, _ = stores
+    target = targets[params["namespace"] + "a"]
+    if schema_failure:
+        target.schema = False
+    else:
+        target.on_seal = lambda: target.edges.pop()
+
+    def interrupt(conn, cursor, sql, parameters, context, many):
+        if sql.strip().startswith(statement) and "SET state='verifying'" not in sql:
+            raise SQLAlchemyError()
+
+    event.listen(journal.engine, "before_cursor_execute", interrupt)
+    try:
+        with pytest.raises(PublicationError):
+            build("a")
+    finally:
+        event.remove(journal.engine, "before_cursor_execute", interrupt)
+    key, owner = controller().interrupted()
+    assert controller().attempts(key) == ()
+    assert_open_admissions(stores, owner)
+    if schema_failure:
+        target.seal(target.identity)
+    controller().quarantine(key, owner_event=owner)
+    assert controller().attempts(key)[0].stage == "quarantined"
 
 
 def test_reconciliation_failure_commits_both_outcomes(scenario, stores):
@@ -191,7 +331,6 @@ def test_reconciliation_failure_commits_both_outcomes(scenario, stores):
 
 def test_incomplete_audit_rolls_back_both_build_outcomes(scenario, stores, monkeypatch):
     controller, build, _, _, _ = scenario
-    _, reader, _ = stores
     complete = Ticket.complete_in
 
     def interrupt(ticket, conn):
@@ -204,19 +343,21 @@ def test_incomplete_audit_rolls_back_both_build_outcomes(scenario, stores, monke
         build("a")
     key, owner = controller().interrupted()
     assert controller().publication(key).state is State.VERIFYING
-    with reader.connect() as conn:
-        assert conn.execute(text("""
-            SELECT outcome FROM audit.lifecycle WHERE event_id=:id
-        """), {"id": owner}).scalar_one() == "unknown"
+    assert_open_admissions(stores, owner)
 
 
-def test_abandoned_build_excludes_competitors(scenario, monkeypatch):
+@pytest.mark.parametrize("lost_reservation_ack", [True, False])
+def test_abandoned_build_excludes_competitors(scenario, stores, monkeypatch, lost_reservation_ack):
     controller, build, targets, params, _ = scenario
+    reserve = PostgresController._reserve
+
     def crash(*args):
+        if lost_reservation_ack:
+            reserve(*args)
         raise SystemExit()
 
     with monkeypatch.context() as patch:
-        patch.setattr(PostgresController, "_finish_build", crash)
+        patch.setattr(PostgresController, "_reserve" if lost_reservation_ack else "_finish_build", crash)
         with pytest.raises(SystemExit):
             build("a")
     with pytest.raises(BuildError):
@@ -226,6 +367,9 @@ def test_abandoned_build_excludes_competitors(scenario, monkeypatch):
     with pytest.raises(PublicationError):
         controller().quarantine(key, owner_event=uuid4())
     target = targets[params["namespace"] + "a"]
+    if lost_reservation_ack:
+        assert not target.writes
+        target.seal(target.identity)
     target.pending = True
     with pytest.raises(PublicationError):
         controller().quarantine(key, owner_event=owner)
@@ -234,4 +378,5 @@ def test_abandoned_build_excludes_competitors(scenario, monkeypatch):
     assert controller().interrupted() is None
     assert controller().publication(key).state is State.FAILED
     assert controller().attempts(key)[0].commit_outcome == "unknown"
+    assert_open_admissions(stores, owner, "quarantined")
     assert build("b") != key

@@ -31,6 +31,16 @@ def _require_one(result):
         raise PublicationError()
 
 
+@contextmanager
+def _validation(event):
+    """Classify domain refusals inside the SQL boundary, before driver error translation."""
+    try:
+        yield
+    except PublicationError:
+        event.finish(Outcome.DENIED, Reason.PUBLICATION)
+        raise
+
+
 class PostgresSource:
     """Reader capability. No SQL snapshot or connection remains open during graph work."""
 
@@ -146,16 +156,17 @@ class PostgresController(_BuildWorkflow, PostgresSource):
     def attempts(self, publication_id):
         with self._transaction() as conn:
             self._stream(conn)
-            row = self._build_row(conn, publication_id)
+            self._build_row(conn, publication_id)
             attempts = conn.execute(text("""
-                SELECT * FROM ingestion.attempt WHERE publication_id=:id AND stage <> 'reserved'
-                ORDER BY sequence
+                SELECT a.*, v.generation, v.input_sha256, v.nodes, v.relationships, v.verified_at, v.version
+                FROM ingestion.attempt a LEFT JOIN ingestion.verification v USING (event_id)
+                WHERE a.publication_id=:id AND a.stage <> 'reserved' ORDER BY a.sequence
             """), {"id": publication_id}).mappings()
             return tuple(Attempt(
                 a["stage"], IngestionSummary(**{k: a[k] for k in IngestionSummary.__dataclass_fields__}),
-                Verification(publication_id, row["generation"], row["input_sha256"], row["nodes"],
-                             row["relationships"], row["verified_at"])
-                if a["stage"] == "verified" and row["verified_at"] else None,
+                Verification(publication_id, a["generation"], a["input_sha256"], a["nodes"],
+                             a["relationships"], a["verified_at"], a["version"])
+                if a["verified_at"] is not None else None,
                 a["commit_outcome"], a["batch_number"], a["record_type"],
             ) for a in attempts)
 
@@ -191,6 +202,10 @@ class PostgresController(_BuildWorkflow, PostgresSource):
                 INSERT INTO ingestion.attempt(publication_id,event_id,verify_event)
                 VALUES (:publication_id,:owner,:verify)
             """), data)
+            # From here even a lost reservation acknowledgement can leave an
+            # owned attempt. Neither admission may close outside finalization.
+            event.require_transaction()
+            verification.require_transaction()
         return writes
 
     def _verifying(self, pub, event):
@@ -202,11 +217,6 @@ class PostgresController(_BuildWorkflow, PostgresSource):
 
     def _finish_build(self, build, attempt, event, verification):
         evidence = build.evidence
-        # A failed or unacknowledged final write must not cause either context
-        # manager to independently commit success after rollback.
-        if evidence:
-            verification.finish(Outcome.UNKNOWN, Reason.PUBLICATION)
-            event.finish(Outcome.UNKNOWN, Reason.PUBLICATION)
         data = dict(id=build.publication.publication_id, owner=event.event.event_id,
                     state=build.publication.state.value, retry=build.retryable, writes=build.writes_started,
                     verified=build.publication.verified_at, nodes=evidence.nodes if evidence else None,
@@ -227,6 +237,11 @@ class PostgresController(_BuildWorkflow, PostgresSource):
                 WHERE event_id=:owner AND stage='reserved'
             """), data))
             if evidence:
+                conn.execute(text("""
+                    INSERT INTO ingestion.verification
+                        (event_id,generation,input_sha256,nodes,relationships,verified_at,version)
+                    VALUES (:owner,:generation,:input_sha256,:nodes,:relationships,:verified_at,:version)
+                """), dict(owner=event.event.event_id, **asdict(evidence)))
                 verification.finish(Outcome.SUCCESS)
                 event.finish(Outcome.SUCCESS)
             verification.complete_in(conn)
@@ -248,13 +263,14 @@ class PostgresController(_BuildWorkflow, PostgresSource):
             raise PublicationError()
         with self._audit.record(Kind.RECONCILE, publication_id=publication_id) as event:
             event.finish(Outcome.UNKNOWN, Reason.PUBLICATION)
-            with self._transaction() as conn:
+            with self._transaction() as conn, _validation(event):
                 self._stream(conn)
                 row = self._build_row(conn, publication_id)
             if row["owner_event"] != owner_event or row["state"] not in ("building", "verifying"):
                 event.finish(Outcome.DENIED, Reason.PUBLICATION)
                 raise PublicationError()
-            self._binding(row).check(sealed=True)
+            with _validation(event):
+                self._binding(row).check(sealed=True)
             with self._transaction() as conn:
                 self._stream(conn, lock=True)
                 _require_one(conn.execute(text("""
@@ -274,13 +290,12 @@ class PostgresController(_BuildWorkflow, PostgresSource):
         with self._audit.record(Kind.ACTIVATE, publication_id=publication_id,
                                 expected_revision=expected_revision) as event:
             event.finish(Outcome.UNKNOWN, Reason.PUBLICATION)
-            with self._transaction() as conn:
+            with self._transaction() as conn, _validation(event):
                 stream = self._stream(conn)
                 row = self._build_row(conn, publication_id)
-            if stream["revision"] != expected_revision or row["state"] != State.VERIFIED:
-                event.finish(Outcome.DENIED, Reason.PUBLICATION)
-                raise PublicationError()
-            pub = _publication(row)
+                if stream is None or stream["revision"] != expected_revision or row["state"] != State.VERIFIED:
+                    raise PublicationError()
+                pub = _publication(row)
             try:
                 self._binding(row).check(sealed=True)
             except PublicationError:
@@ -306,16 +321,15 @@ class PostgresController(_BuildWorkflow, PostgresSource):
         # No graph I/O under the stream lock. An exception on commit must leave
         # the admission unknown or the entire new revision and final event.
         with self._transaction() as conn:
-            stream = self._stream(conn, lock=True)
-            if stream is None or stream["revision"] != revision:
-                event.finish(Outcome.DENIED, Reason.PUBLICATION)
-                raise PublicationError()
-            if pub is not None:
-                row = self._build_row(conn, pub.publication_id, lock=True)
-                self._binding(row)
-                if _publication(row) != pub:
-                    event.finish(Outcome.DENIED, Reason.PUBLICATION)
+            with _validation(event):
+                stream = self._stream(conn, lock=True)
+                if stream is None or stream["revision"] != revision:
                     raise PublicationError()
+                if pub is not None:
+                    row = self._build_row(conn, pub.publication_id, lock=True)
+                    self._binding(row)
+                    if _publication(row) != pub:
+                        raise PublicationError()
             data = dict(ns=self._source[0], expected=revision,
                         event=event.event.event_id if event.pending else None)
             old = conn.execute(text("""
@@ -330,7 +344,8 @@ class PostgresController(_BuildWorkflow, PostgresSource):
                 key = old
             else:
                 key = pub.publication_id
-                active = replace(pub, state=State.PUBLISHED, published_at=self._fresh(pub))
+                with _validation(event):
+                    active = replace(pub, state=State.PUBLISHED, published_at=self._fresh(pub))
                 _require_one(conn.execute(text("""
                     UPDATE publication.build SET state='published', published_at=:now
                     WHERE publication_id=:id AND state='verified'

@@ -21,6 +21,11 @@ class Ticket(_Reservation):
     def __init__(self, event: AuditEvent, reserved: bool):
         super().__init__(event)
         self.pending = reserved
+        self.standalone = True
+
+    def require_transaction(self) -> None:
+        """Only explicit completion may close this admission, even on interruption."""
+        self.standalone = False
 
     def complete_in(self, connection: Connection) -> None:
         """Transfer completion to the caller's transaction, including uncertain commit."""
@@ -79,7 +84,7 @@ class LifecycleJournal:
                 ticket.finish(Outcome.FAILED)
             raise
         finally:
-            if ticket.pending:
+            if ticket.pending and ticket.standalone:
                 try:
                     with self.engine.begin() as conn:
                         ticket.complete_in(conn)

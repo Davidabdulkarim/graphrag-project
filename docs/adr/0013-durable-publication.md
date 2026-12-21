@@ -20,6 +20,19 @@ writer drain, seal, full reconciliation and a freshness check. A failed
 verification cannot activate. Successful and failed build finalization writes
 the attempt and both audit outcomes together.
 
+Before committing the attempt reservation, disable standalone completion of
+both admissions. If acknowledgement is lost or finalization rolls back,
+inspect the attempt and both original event IDs. Quarantine records its own
+outcome and leaves pending admissions incomplete with unknown outcomes.
+
+From 0004_attempt_evidence, store the verification snapshot under the build
+attempt's event ID in ingestion.verification in the same transaction. The
+publisher can insert and read snapshots but cannot update or delete them.
+Revoking eligibility clears the build timestamp while preserving this history.
+Upgrade copies only evidence still present for the matching verified owner.
+A timestamp already cleared under 0003 cannot be recovered from admission
+times. Such attempts retain their verified stage with unavailable evidence.
+
 Lock the stream for selection changes, recheck the expected revision and
 candidate, retire the prior publication and advance the revision in one
 transaction with the final event. Withdrawal also advances the revision.
@@ -28,6 +41,8 @@ in audit. On lost acknowledgement call reconcile_activation with the original
 publication ID and expected revision. Supply the original attempt ID when
 known to distinguish competing requests for the same publication. A changed
 revision or conflicting event requires investigation before any retry.
+Record deterministic validation refusals, including expiry, as denied.
+Keep database failures and uncertain commits distinct from these refusals.
 
 PostgresSource reads the active view and checks the registered generation
 and seal around a fresh lookup. PublishedGraph still owns the question pin,

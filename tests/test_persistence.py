@@ -16,7 +16,7 @@ from graphrag.persistence.migrate import head
 
 
 def test_single_migration_head():
-    assert head() == "0003_publications"
+    assert head() == "0004_attempt_evidence"
 
 
 @pytest.mark.parametrize("account,database,revisions", [
@@ -165,5 +165,6 @@ def test_repeated_upgrade_requires_successful_probe(monkeypatch, capsys):
     monkeypatch.setattr(runner, "_docker", docker)
     with pytest.raises(runner.RunnerError, match="final probe failed"):
         runner.run(False)
-    assert steps == ["unmigrated", "baseline", "migrate", "probe", "probe", "migrate", "probe", "down"]
+    assert steps == ["unmigrated", "baseline", "check_controller.py", "migrate",
+                     "probe", "probe", "migrate", "probe", "down"]
     assert "integration passed" not in capsys.readouterr().out
