@@ -6,7 +6,7 @@ from typing import Iterator
 
 from sqlalchemy import URL, create_engine
 from sqlalchemy.engine import Connection, Engine
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
 
 class Role(StrEnum):
@@ -20,6 +20,10 @@ class Role(StrEnum):
 
 class PersistenceError(RuntimeError):
     """Public startup refusal. Never include a connection string or driver error."""
+
+
+class RevisionUnavailable(PersistenceError):
+    """The verified runtime account cannot find or read the revision table."""
 
 
 def _engine(role: Role, password: str) -> Engine:
@@ -41,8 +45,16 @@ def _check(connection: Connection, role: Role) -> None:
     from .migrate import head
 
     identity = connection.exec_driver_sql("SELECT current_user, current_database()").one()
-    versions = connection.exec_driver_sql("SELECT version_num FROM control.alembic_version").scalars().all()
-    if tuple(identity) != (role.value, "graphrag") or versions != [head()]:
+    if tuple(identity) != (role.value, "graphrag"):
+        raise PersistenceError("Incompatible local database.")
+    try:
+        versions = connection.exec_driver_sql("SELECT version_num FROM control.alembic_version").scalars().all()
+    except DBAPIError as exc:
+        # Undefined schema, undefined table or insufficient privilege on this read only.
+        if getattr(exc.orig, "sqlstate", None) in {"3F000", "42P01", "42501"}:
+            raise RevisionUnavailable("Local database revision unavailable.") from None
+        raise
+    if versions != [head()]:
         raise PersistenceError("Incompatible local database.")
 
 

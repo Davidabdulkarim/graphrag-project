@@ -77,8 +77,15 @@ verify login, database and a single matching revision at startup. The first
 revision creates empty namespaces. New tables require explicit reviewed grants.
 For each later revision add an upgrade test from the previous head.
 
-The runner checks pre-migration refusal, upgrade, grants, restart with the
-same volume, repeated upgrade and project cleanup. Its final teardown destroys
+Before migration each account must connect and confirm its identity and
+database. Only a missing schema or table or a permission denial while reading
+`control.alembic_version` counts as the expected refusal. An unavailable
+database or a readable but incompatible revision fails this check.
+
+The runner checks the revision and runtime grants after the first upgrade,
+after restart with the same volume and again after the repeated upgrade.
+The revision table must be read-only for every runtime account, including
+column grants. The runner verifies project cleanup. Its final teardown destroys
 only the generated project's test data. After forced interruption inspect the
 printed project name and Docker project labels before any manual cleanup.
 The ordinary development database and Neo4j harness are independent.
@@ -86,3 +93,8 @@ The ordinary development database and Neo4j harness are independent.
 No persistent controller or journal is wired here. The runtime entry points
 and the Phase 6 recorder remain unchanged. Future deployment requires its own
 secret delivery, verified TLS, backup and restore checks and approval.
+
+WP7.2 local infrastructure accepted on 2026-12-21. The commands above
+with --identity and pytest including test_audit.py and test_publication_audit.py
+passed (53 targeted cases and one disposable integration). This closes the
+first revision only. WP7.3 must exercise an upgrade from 0001_boundaries.

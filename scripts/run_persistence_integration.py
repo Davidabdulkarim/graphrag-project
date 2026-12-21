@@ -44,6 +44,7 @@ def run(identity: bool) -> None:
         compose("up", "--wait", "postgres")
         compose("run", "--rm", "--no-deps", "probe")
         compose("run", "--rm", "--no-deps", "migrate")
+        compose("run", "--rm", "--no-deps", "probe")
         if identity:
             compose("up", "--wait", "keycloak")
     finally:

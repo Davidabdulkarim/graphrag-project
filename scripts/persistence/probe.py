@@ -5,7 +5,15 @@ import sys
 
 from sqlalchemy.exc import ProgrammingError
 
-from graphrag.persistence.database import PersistenceError, Role, local_pool
+from graphrag.persistence.database import RevisionUnavailable, Role, local_pool
+
+
+def verify_unmigrated(role: Role, password: str) -> None:
+    try:
+        with local_pool(role, password):
+            raise AssertionError("admitted an unmigrated database")
+    except RevisionUnavailable:
+        return
 
 
 def verify() -> None:
@@ -14,11 +22,8 @@ def verify() -> None:
             continue
         password = os.environ[f"{role.name}_PASSWORD"]
         if sys.argv[1:] == ["unmigrated"]:
-            try:
-                with local_pool(role, password):
-                    raise AssertionError("admitted an unmigrated database")
-            except PersistenceError:
-                continue
+            verify_unmigrated(role, password)
+            continue
         with local_pool(role, password) as pool:
             with pool.connect() as conn:
                 for statement in (
@@ -41,6 +46,14 @@ def verify() -> None:
                         conn.rollback()
                     else:
                         raise AssertionError(f"unexpected privilege for {role}")
+                # PostgreSQL returns true if any listed privilege is effective.
+                if conn.exec_driver_sql(
+                    "SELECT has_table_privilege('control.alembic_version', "
+                    "'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN') "
+                    "OR has_any_column_privilege('control.alembic_version', "
+                    "'INSERT,UPDATE,REFERENCES')"
+                ).scalar_one():
+                    raise AssertionError(f"unexpected revision table privilege for {role}")
                 allowed = conn.exec_driver_sql(
                     "SELECT nspname FROM pg_namespace WHERE nspname IN "
                     "('publication','ingestion','audit','governance','control') "
