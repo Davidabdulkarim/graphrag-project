@@ -5,6 +5,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
+import json
 from secrets import compare_digest, token_urlsafe
 from time import monotonic
 from urllib.parse import parse_qsl, urlencode
@@ -20,6 +21,8 @@ ISSUER = "http://keycloak:8080/realms/synthetic"
 ENDPOINT = ISSUER + "/protocol/openid-connect"
 CLIENT = "graphrag-login"
 CALLBACK = "http://127.0.0.1:8765/callback"
+_MAX_RESPONSE_BYTES = 65536
+_REQUEST_SECONDS = 3
 
 
 def _b64(value: bytes) -> str:
@@ -42,10 +45,22 @@ def _code(url: str, state: str) -> str:
     return fields["code"]
 
 
-def _json(response):
-    _require(response.status_code == 200 and len(response.content) <= 65536)
-    body = response.json()
-    _require(type(body) is dict)
+def _json(http, method, url, **options):
+    """Bound the wire body before JSON parsing, including chunked responses."""
+    deadline = monotonic() + _REQUEST_SECONDS
+    data = bytearray()
+    with http.stream(method, url, headers={"Accept-Encoding": "identity"}, **options) as response:
+        _require(response.status_code == 200 and monotonic() < deadline)
+        _require(response.headers.get("content-encoding", "identity").lower() == "identity")
+        length = response.headers.get("content-length")
+        if length is not None:
+            _require(length.isdecimal() and int(length) <= _MAX_RESPONSE_BYTES)
+        for chunk in response.iter_raw():
+            _require(monotonic() < deadline and len(data) + len(chunk) <= _MAX_RESPONSE_BYTES)
+            data.extend(chunk)
+        _require(length is None or len(data) == int(length))
+    body = json.loads(data.decode("utf-8"))
+    _require(type(body) is dict and monotonic() < deadline)
     return body
 
 
@@ -87,8 +102,8 @@ class LoginSession:
     def current_principal(self) -> AuthenticatedPrincipal:
         try:
             _require(self._access and datetime.now(UTC) < self._end)
-            active = _json(self._http.post(ENDPOINT + "/token/introspect",
-                                          auth=(CLIENT, self._secret), data={"token": self._access}))
+            active = _json(self._http, "POST", ENDPOINT + "/token/introspect",
+                           auth=(CLIENT, self._secret), data={"token": self._access})
             _require(active["active"] is True)
             _require(active["iss"] == ISSUER and active["client_id"] == CLIENT)
             _require(active["sub"] == self._owner.subject and active["sid"] == self._sid)
@@ -116,7 +131,7 @@ class LoginSession:
 def login(browser: Callable[[str], str], secret: str, authority: SyntheticAuthority,
           audit: AuditRecorder) -> LoginSession:
     """The trusted browser driver returns exactly one intercepted loopback navigation."""
-    http = httpx.Client(timeout=3, trust_env=False, follow_redirects=False)
+    http = httpx.Client(timeout=_REQUEST_SECONDS, trust_env=False, follow_redirects=False)
     session = None
     try:
         with audit.record(AuditEventType.IDENTITY) as event:
@@ -129,10 +144,10 @@ def login(browser: Callable[[str], str], secret: str, authority: SyntheticAuthor
                 start = monotonic()
                 code = _code(browser(ENDPOINT + "/auth?" + query), state)
                 _require(monotonic() - start < 90)
-                tokens = _json(http.post(ENDPOINT + "/token", auth=(CLIENT, secret),
-                                         data=dict(grant_type="authorization_code", code=code,
-                                                   redirect_uri=CALLBACK, code_verifier=verifier)))
-                keys = _json(http.get(ENDPOINT + "/certs"))["keys"]
+                tokens = _json(http, "POST", ENDPOINT + "/token", auth=(CLIENT, secret),
+                               data=dict(grant_type="authorization_code", code=code,
+                                         redirect_uri=CALLBACK, code_verifier=verifier))
+                keys = _json(http, "GET", ENDPOINT + "/certs")["keys"]
                 claims = _assertion(tokens["id_token"], keys, nonce, tokens["access_token"])
                 session = LoginSession(http, secret, authority, claims, tokens["access_token"])
                 session.current_principal()

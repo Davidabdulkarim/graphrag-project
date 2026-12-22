@@ -1,8 +1,10 @@
 """Signed synthetic assertions and failure paths without network access."""
 
 from base64 import urlsafe_b64encode
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+import json
 from time import time
 from urllib.parse import parse_qs, urlencode, urlsplit
 from unittest.mock import Mock
@@ -39,15 +41,21 @@ class Flow:
                            sub="alice", sid="session", exp=int(time()) + 240)
         self.override = {}
         self.http = Mock()
+        self.http.stream.side_effect = self.stream
         self.http.post.side_effect = self.post
         jwk = jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key(), as_dict=True)
         self.http.get.return_value = self.response({"keys": [dict(jwk, kid="id", alg="RS256", use="sig")]})
 
     @staticmethod
     def response(data):
-        result = Mock(status_code=200, content=b"json")
-        result.json.return_value = data
+        result = Mock(status_code=200, headers={})
+        result.iter_raw.return_value = [json.dumps(data).encode()]
         return result
+
+    def stream(self, method, url, *, headers, **options):
+        assert headers == {"Accept-Encoding": "identity"}
+        request = {"GET": self.http.get, "POST": self.http.post}[method]
+        return nullcontext(request(url, **options))
 
     def browser(self, url):
         self.params = parse_qs(urlsplit(url).query)
