@@ -8,7 +8,7 @@ deployment review. A passing Community run cannot change those statuses.
 
 Run `python -B scripts/run_persistence_integration.py --governance` from
 the repository root with the WP7.2 prerequisites. This also runs the
-PostgreSQL checks. Supply --identity only when checking Keycloak startup.
+PostgreSQL checks. Supply --identity to add the isolated Keycloak browser scenario.
 Use a trusted local Linux Docker engine. Reserve memory for two JVMs, their
 page caches, PostgreSQL and the probe. No Desktop or paid product is required.
 The runner creates disposable credentials and volumes under a random project.

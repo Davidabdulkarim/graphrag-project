@@ -58,7 +58,7 @@ From the repository root in PowerShell:
 .\.venv\Scripts\python.exe -m pip install -e ".[dev,persistence]"
 .\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/test_persistence.py
 .\.venv\Scripts\python.exe -B scripts/run_persistence_integration.py
-# Include isolated Keycloak readiness and its own PostgreSQL instance
+# Include the WP7.6 browser scenario and separate Keycloak database
 .\.venv\Scripts\python.exe -B scripts/run_persistence_integration.py --identity
 ```
 
@@ -66,8 +66,8 @@ The script uses a separate Compose file, a random project and disposable
 credentials. Keep Docker access trusted. Container environments can be
 inspected by Docker operators. No host ports are published. Pulling images
 and building the migration image require network access. The running services
-use internal networks. Keycloak runs in development mode without a test realm
-until WP7.6. Its health check proves startup only.
+use internal networks. The original WP7.2 Keycloak check proved startup
+only. WP7.6 adds a disposable realm and browser login checks.
 
 On an empty cluster the bootstrap provisions accounts and the control schema.
 The migration job alone gets the migrator login among application services.
@@ -208,3 +208,41 @@ Acceptance remains PARTIAL. Both V4 modes, independent V5 and V6 deployment
 evidence remain outstanding. Local counters and alarm rules require external
 monitoring. No production sink, tamper protection, automated deletion or
 backup restore exercise is claimed.
+
+## WP7.6 local identity evidence
+
+On 2026-12-22, starting at f526be2, the synthetic test client added
+browser login and current account and authority checks. See
+[ADR 0016](adr/0016-local-browser-identity.md) and the
+[test commands and acceptance oracles](identity-acceptance.md).
+
+* The targeted suite passed 329 tests. Signed offline cases exercise
+  invalid assertions, callback replay, failed audit completion, session
+  mismatch, clock jumps and dependency failures. Authority tests cover
+  revocation, conflicts, late results, mandate expiry and UTC rollover.
+* `python -B -m pytest -q -rs -p no:cacheprovider -m "not neo4j_live" --tb=short`
+  passed 3006 tests, skipped six (two isolated Neo4j opt-ins and four POSIX
+  signal cases) and deselected 101.
+* `python -B scripts/run_persistence_integration.py --identity` passed
+  Chromium login for two synthetic owners, Keycloak account disablement,
+  denial on the existing session and continued eligibility of the unrelated
+  account. The separate PostgreSQL probe verified successful owner resets,
+  identity denials for question, reset and close, and zero graph or provider
+  events for this scenario. Journal restart, delivery and cleanup passed.
+* At implementation revision `3623e57`,
+  `python -B scripts/run_persistence_integration.py --identity --governance`
+  passed with both Neo4j Community stores, Keycloak, Chromium and the two
+  PostgreSQL services in one disposable project. The scenarios ran in
+  sequence against a shared journal with separate configuration references.
+  Graph reads still used the WP7.4 synthetic principal.
+
+The initial browser test timed out following a redirect without a listener.
+The driver now consumes the authorization response at the login form
+submission. The first introspection then refused the token. Adding the
+login client to the access token audience allowed verification with the
+server's checks intact. No production redirect endpoint was exercised.
+
+Authority exports remain trusted synthetic inputs. Business decisions,
+real owner provenance, clock policy and identity operations need DR01–04
+evidence. The combined answer path belongs to WP7.7. Acceptance remains
+PARTIAL pending ADR 0011 verification and deployment review.
