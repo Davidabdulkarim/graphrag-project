@@ -2,11 +2,10 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-import os
 from pathlib import Path
 import secrets
 
-from run_neo4j_integration import RunnerError, _docker, _local_context
+from run_neo4j_integration import RunnerError, _docker, _integration_environment, _isolated_builder, _local_context
 
 COMPOSE = Path(__file__).with_name("persistence").resolve() / "compose.yml"
 
@@ -64,9 +63,14 @@ def check_login(compose):
 
 
 def run(identity: bool, *, governance: bool = False) -> None:
-    env = {k: v for k, v in os.environ.items() if not k.startswith("COMPOSE_")}
+    env = _integration_environment()
     env["COMPOSE_DISABLE_ENV_FILE"] = "1"
     context = _local_context(env)
+    with _isolated_builder(env, context):
+        _run_project(env, context, identity, governance)
+
+
+def _run_project(env, context, identity, governance):
     project = "graphrag-pg-" + secrets.token_hex(16)
     names = ("BOOTSTRAP", "MIGRATOR", "READER", "PUBLISHER", "INGESTION",
              "AUDIT_READER", "AUDIT_WRITER", "DELIVERY", "IDENTITY_ADMIN", "IDENTITY",
@@ -95,9 +99,9 @@ def run(identity: bool, *, governance: bool = False) -> None:
     compose("config", "--quiet")
     print(f"Starting isolated project {project}", flush=True)
     try:
-        compose("build", "migrate")
+        compose("build", "--builder", context, "migrate")
         if identity:
-            compose("build", "login-test")
+            compose("build", "--builder", context, "login-test")
             compose("up", "--detach", "keycloak")
         compose("up", "--wait", "postgres")
         compose("run", "--rm", "--no-deps", "probe", "python", "probe.py", "unmigrated")
