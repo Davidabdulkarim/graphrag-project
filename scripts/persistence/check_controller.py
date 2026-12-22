@@ -305,6 +305,63 @@ def test_atomic_completion_and_lost_ack(scenario, monkeypatch):
     assert controller().reconcile_activation(key, expected_revision=0, attempt_id=failed) is ActivationOutcome.CONFLICT
 
 
+@pytest.mark.parametrize("committed", [True, False])
+def test_selector_commit_boundary(scenario, stores, monkeypatch, committed):
+    """Same exception on either side of COMMIT. Only the durable state can decide."""
+    controller, build, *_ = scenario
+    journal, reader, _ = stores
+    key, attempt = build("a"), uuid4()
+    dialect = journal.engine.dialect
+    commit = dialect.do_commit
+    armed = False
+
+    def arm(conn, cursor, statement, params, context, many):
+        nonlocal armed
+        if statement.strip().startswith("UPDATE publication.stream SET revision"):
+            armed = True
+
+    def uncertain(connection):
+        nonlocal armed
+        if not armed:
+            return commit(connection)
+        armed = False
+        if committed:
+            commit(connection)
+        else:
+            dialect.do_rollback(connection)
+        raise SQLAlchemyError("private selector diagnostic")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dialect, "do_commit", uncertain)
+        event.listen(journal.engine, "after_cursor_execute", arm)
+        try:
+            with pytest.raises(PublicationError) as failure:
+                controller().activate(key, expected_revision=0, attempt_id=attempt)
+        finally:
+            event.remove(journal.engine, "after_cursor_execute", arm)
+    assert "private" not in str(failure.value)
+    assert journal.engine.pool.checkedout() == 0
+    journal.engine.dispose()
+    recovered = controller()
+    expected = ActivationOutcome.CONFIRMED if committed else ActivationOutcome.UNCHANGED
+    assert recovered.reconcile_activation(key, expected_revision=0, attempt_id=attempt) is expected
+    assert recovered.selection().revision == int(committed)
+    with reader.connect() as conn:
+        record = conn.execute(text("""
+            SELECT completed, outcome, revision FROM audit.lifecycle
+            WHERE kind='activate' AND event_id=:attempt AND publication_id=:key
+        """), dict(attempt=attempt, key=key)).one()
+    assert record == ((True, "success", 1) if committed else (False, "unknown", None))
+    if committed:
+        recovered.withdraw(expected_revision=1)
+        assert recovered.reconcile_activation(
+            key, expected_revision=0, attempt_id=attempt) is ActivationOutcome.CONFLICT
+    else:
+        recovered.activate(key, expected_revision=0, attempt_id=uuid4())
+        assert recovered.reconcile_activation(
+            key, expected_revision=0, attempt_id=attempt) is ActivationOutcome.CONFLICT
+
+
 def test_activation_storage_error_is_not_a_denial(scenario, stores, monkeypatch):
     controller, build, *_ = scenario
     key = build("a")

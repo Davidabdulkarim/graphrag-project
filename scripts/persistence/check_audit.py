@@ -65,7 +65,7 @@ def check_enterprise_events():
     assert sum(r.kind == "close" and r.outcome == "success" for r in rows) == 1
     questions = [r for r in rows if r.kind == "question"]
     # One additional attempt failed at admission during the writer outage.
-    assert len(questions) == len({q.request_id for q in questions}) == 6
+    assert len(questions) == len({q.request_id for q in questions}) == 7
     prepared = []
     denials = []
     for q in questions:
@@ -86,10 +86,43 @@ def check_enterprise_events():
         for kind in ("disclosure", "offline_step"):
             assert sum(r.kind == kind and r.outcome == "success" for r in events) == 2
         blocked = [r for r in events if r.kind == "release_blocked"]
-        assert len(blocked) <= 1 and all(r.outcome == "denied" and r.reason == "publication" for r in blocked)
-        prepared.append((q.publication_id, bool(blocked)))
-    assert len(prepared) == 3 and set(prepared) == {(first, False), (first, True), (second, False)}
+        assert len(blocked) <= 1 and all(r.outcome == "denied" and r.reason for r in blocked)
+        prepared.append((q.publication_id, blocked[0].reason if blocked else None))
+    assert len(prepared) == 4 and set(prepared) == {
+        (first, None), (first, "resource_limit"), (first, "publication"), (second, None),
+    }
     assert sorted(denials) == ["bind", "disclosure", "retrieval"]
+
+
+@pytest.mark.parametrize("limit", ["pool", "lock"])
+def test_admission_pressure_and_recovery(accounts, limit):
+    audit, writer, reader, _ = accounts
+    before = metrics(reader)
+    assert writer.pool.size() == 2 and writer.pool.timeout() == 3
+    with ExitStack() as held:
+        blocker = held.enter_context(writer.connect())
+        if limit == "pool":
+            held.enter_context(writer.connect())
+            assert writer.pool.checkedout() == 2
+        else:
+            assert blocker.exec_driver_sql("SHOW lock_timeout").scalar_one() == "2s"
+            # An uncommitted admission holds the shared capacity row until
+            # the blocker closes. Use the same restricted writer capability.
+            assert blocker.exec_driver_sql("""
+                SELECT audit.admit(gen_random_uuid(),clock_timestamp(),7,8,
+                                   'open',NULL,NULL,NULL,NULL,NULL)
+            """).scalar_one()
+        with pytest.raises(AuditUnavailable), audit.record(Kind.QUESTION):
+            pytest.fail("work started while admission was unavailable")
+        assert audit._journal.unconfirmed == 1
+        assert "storage_unconfirmed" in metrics(reader).alarms(before, unconfirmed=1)
+    assert writer.pool.checkedout() == 0
+    assert metrics(reader) == before
+    with audit.record(Kind.OPEN) as ticket:
+        ticket.finish(Outcome.SUCCESS)
+    after = metrics(reader)
+    assert after.claimed == before.claimed + 1 and after.backlog == before.backlog + 1
+    assert after.unfinished == before.unfinished and after.lost == before.lost
 
 
 def test_closed_activity(accounts):
@@ -180,6 +213,7 @@ def test_delivery_after_restart(accounts, tmp_path):
         with audit.record(kind) as ticket:
             ticket.finish(Outcome.SUCCESS)
     assert metrics(reader).lost == before.lost + 4
+    assert {"saturated", "admission_loss"} <= metrics(reader).alarms(before, unconfirmed=0)
 
     receiver = Receiver(tmp_path)
 
@@ -205,6 +239,7 @@ def test_delivery_after_restart(accounts, tmp_path):
     while not metrics(reader).expired_claims and monotonic() < deadline:
         sleep(0.25)
     assert metrics(reader).expired_claims == 1
+    assert {"delivery_failure", "lease_expired"} <= metrics(reader).alarms(before, unconfirmed=0)
     with delivery.begin() as conn:
         claim = conn.exec_driver_sql("SELECT * FROM audit.claim()").one()
         assert not conn.execute(text("SELECT audit.settle(:id,:token,true)"),

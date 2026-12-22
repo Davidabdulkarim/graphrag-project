@@ -12,6 +12,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from check_login import FAILED, READY, RESUME, wait
 from enterprise_client import ask_skills, conversation, databases, fixture_authority
+from graphrag import chatbot
 from graphrag.audit import AuditEventType as Kind, AuditOutcome
 from graphrag.conversation import ConversationError
 from graphrag.governance import ProviderDestination
@@ -74,6 +75,24 @@ def verify_answer(answer, *, changed):
     ))
 
 
+@contextmanager
+def after_preparation(reader, writer, action):
+    """Inject only after the actual question commit and before final release."""
+    commit = PostgresAuditJournal._commit
+    prepared = []
+
+    def completed(journal, record):
+        commit(journal, record)
+        if record.kind is Kind.QUESTION and record.outcome in (AuditOutcome.SUCCESS, AuditOutcome.PARTIAL):
+            assert reader.pool.checkedout() == writer.pool.checkedout() == 0
+            action()
+            prepared.append(record.event_id)
+
+    with patch.object(PostgresAuditJournal, "_commit", completed):
+        yield
+    assert len(prepared) == 1
+
+
 def check():
     if not __debug__:
         raise RuntimeError("Assertions required.")
@@ -92,18 +111,25 @@ def check():
             denied(chat)
             assert lookup.called
 
-        # The real completion has committed. Pause outside the transaction,
-        # before EnterpriseConversation performs its final release check.
-        commit = PostgresAuditJournal._commit
+        # Advance only the question clock. Never extend the real UTC validity
+        # of an account, mandate, publication or Keycloak session.
+        elapsed = chatbot.monotonic
+        offset = 0
 
-        def switch(journal, record):
-            commit(journal, record)
-            if record.kind is Kind.QUESTION and record.outcome in (AuditOutcome.SUCCESS, AuditOutcome.PARTIAL):
-                assert reader.pool.checkedout() == writer.pool.checkedout() == 0
-                READY.touch()
-                wait(RESUME)
+        def expire():
+            nonlocal offset
+            offset = chatbot.ACTIVE_SECONDS
 
-        with patch.object(PostgresAuditJournal, "_commit", switch):
+        remaining = chat.remaining_requests
+        with patch.object(chatbot, "monotonic", lambda: elapsed() + offset), after_preparation(reader, writer, expire):
+            denied(chat)
+        assert chat._state.focus is None and chat.remaining_requests == remaining - 2
+
+        def switch():
+            READY.touch()
+            wait(RESUME)
+
+        with after_preparation(reader, writer, switch):
             denied(chat)
         assert READY.exists() and RESUME.exists()
         assert chat._state.focus is None
