@@ -85,6 +85,30 @@ def test_withdrawal_during_question_completion_prevents_release(monkeypatch):
     assert journal.snapshot()[-1].kind == Kind.RELEASE_BLOCKED
 
 
+def test_failed_final_completion_withholds_answer_and_discards_focus(monkeypatch):
+    journal, audit = recorder()
+    chat, *_ = environment(audit=audit)
+    commit = journal._commit
+    observed = []
+
+    def fail_question(event):
+        assert not chat._lock.locked()
+        if event.kind == Kind.QUESTION:
+            assert chat._state.focus is not None
+            with pytest.raises(ConversationError, match="busy"):
+                chat.reset()
+            observed.append(event.outcome)
+            raise AuditUnavailable()
+        commit(event)
+
+    monkeypatch.setattr(journal, "_commit", fail_question)
+    with pytest.raises(ConversationError, match="unavailable"):
+        chat.ask(f"Skills of {EMP}?", unexpected, script=script(Op.SKILLS, EMP))
+    assert observed == [Outcome.SUCCESS]
+    assert chat._state.focus is None and chat.remaining_requests == 18
+    chat.close()
+
+
 def test_capacity_before_disclosure_blocks_submission_but_allows_cleanup():
     journal, audit = recorder(6)
     approval = Mock(return_value=APPROVAL)
