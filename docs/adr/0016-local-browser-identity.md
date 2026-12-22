@@ -42,7 +42,9 @@ secret management, browser session protection and logout lifecycle.
 
 The synthetic source reads immutable owner exports independently of graph
 contents. Require exactly one enabled issuer and subject assignment with
-employee binding and explicit roles. Pin that assignment for the login.
+employee binding and at least one explicit business role from the owner.
+Reject an empty assignment on login, recheck and mandate lookup even if
+the identity provider asserts roles. Pin that assignment for the login.
 Replacing even its validity window requires a new login. A mandate must
 reference the current assignment and match the purpose and namespace.
 Require active employment in this fixture. Intersect validity windows and

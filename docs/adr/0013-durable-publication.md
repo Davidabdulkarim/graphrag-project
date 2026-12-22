@@ -54,8 +54,11 @@ separately approved retry with a new UUID. CONFLICT cannot establish
 whether an older selection briefly succeeded. The offline API is unchanged.
 
 Record deterministic validation refusals, including expiry, as denied.
-A failed read of the retired source or reconciliation state records
-FAILED/DATABASE. The storage exception retains the public PublicationError
+A failed read of the retired source, activation candidate, quarantine
+owner or reconciliation state records FAILED/DATABASE. Translate SQL
+errors before validation exits, including locked reads before the first
+write. Keep writes and their commit outside that classification.
+The storage exception retains the public PublicationError
 diagnostic. It carries a distinct internal type until classification.
 Classify a failed build once before finalization. Never infer rollback from
 an exception after transferring journal ownership to the SQL transaction.

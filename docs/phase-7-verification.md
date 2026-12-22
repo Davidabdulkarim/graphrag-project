@@ -90,10 +90,34 @@ No release decision follows from a passing local run.
 
 ## Candidate and implementer evidence
 
-Implementation candidate `6493a22519743dd4706e478cf64c31f735ac4074`.
-The automated checks ran in the development tree before committing the
-tested changes. Only documentation was outstanding after the implementation
-commit. Verify clean status again at the pinned revision for acceptance.
+Implementation candidate `133c844ec1226b1857160708fa457a71892fb975`.
+The targeted suite and joined integration started on the clean candidate.
+This replaces `6493a22519743dd4706e478cf64c31f735ac4074`, which passed
+969 targeted cases and the joined scenario before review exposed two gaps.
+Verify clean status again at the pinned revision for acceptance.
+
+### Review corrections
+
+* P2, SV11–13, commit 133c844. Four PostgreSQL cases reproduced completed
+  UNKNOWN/PUBLICATION entries for SQL errors reading the stream or build
+  during activation and quarantine. The previous activation test expected
+  UNKNOWN. Validation exited before transaction error translation. Enclose
+  each read transaction in validation and translate locked lookup errors
+  locally before any writes. The restricted reader now checks FAILED/DATABASE,
+  unchanged selection and recoverability. Deterministic refusals remain
+  DENIED/PUBLICATION. The commit ambiguity drill remains separate. These
+  changes classify new events only. Preserve historical journal entries.
+* P2, SV01–03, commit 96c48c8. Three offline cases reproduced acceptance
+  of an empty role set in the account check, matching mandate snapshot and
+  signed login. The general principal validates each role without requiring
+  one. Enforce the stricter owner contract in SyntheticAuthority.account.
+  Login must deny even with signed IdP roles. Revocation invalidates the
+  session and restoring the assignment cannot reopen it. The original
+  successful login stays recorded. Purpose and resource checks still apply.
+
+The PostgreSQL-only command
+`python -B scripts/run_persistence_integration.py` passed after correction.
+The combined regression commands for the candidate follow.
 
 Windows, Python 3.11.9, pytest 8.4.2, HTTPX 0.28.1, PyJWT 2.15.1,
 SQLAlchemy 2.0.59, psycopg 3.3.10 and Neo4j driver 6.4.1 on the host.
@@ -106,7 +130,7 @@ The Docker checks used the repository's isolated integration environment.
 
 * V1 self-review identified the buffered OIDC response path described above.
   The shared reader covers token exchange, signing keys and introspection.
-* V2 targeted regression passed 969 cases. Four POSIX signal cases in
+* V2 targeted regression passed 973 cases. Four POSIX signal cases in
   test_neo4j_integration_runner.py were skipped on Windows.
 * V3 integration passed, including migrations, browser login, graph switch,
   both blocked releases, selector recovery, admission pressure, restart,

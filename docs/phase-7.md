@@ -283,7 +283,8 @@ checks passed with project cleanup. In the same-candidate race only the
 winning attempt returned CONFIRMED. The other returned CONFLICT. The
 database rejected reuse of the winning ID. Storage faults during rebuild
 lookup, verification and reconciliation now produce FAILED/DATABASE for
-the affected operation. The activation outage case retained UNKNOWN.
+the affected operation. The activation outage case retained UNKNOWN
+at this revision. The WP7.8 review correction below supersedes that expectation.
 This local evidence leaves formal verification and deployment gates open.
 
 ## WP7.7 integrated synthetic client
@@ -330,3 +331,13 @@ transaction, audit and answer release failure drills.
 Phase 7 remains PARTIAL. The owners retain manual full regression, both
 isolated V4 runs and independent V5 review. Deployment remains blocked
 pending V6 evidence and explicit approval.
+
+### WP7.8 review corrections
+
+Two P2 findings were reproduced and corrected after the first handoff.
+Read failures during activation and quarantine now record FAILED/DATABASE.
+This supersedes the earlier requirement to expect UNKNOWN on an initial
+activation lookup. Preserve uncertainty across the mutation boundary.
+Synthetic account eligibility now requires a nonempty owner role assignment.
+Use the revised [candidate and evidence](phase-7-verification.md#candidate-and-implementer-evidence)
+for the remaining acceptance checks.
