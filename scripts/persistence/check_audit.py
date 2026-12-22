@@ -33,6 +33,23 @@ def accounts():
         yield audit, writer, pool(Role.AUDIT_READER), pool(Role.DELIVERY)
 
 
+def check_login_events():
+    """Run only after the isolated browser scenario, outside the login client."""
+    with local_pool(Role.AUDIT_READER, os.environ["AUDIT_READER_PASSWORD"]) as reader, reader.connect() as conn:
+        rows = conn.exec_driver_sql("""
+            SELECT kind, outcome, reason, completed, conversation_id
+            FROM audit.activity WHERE configuration_version=7 AND policy_version=6
+        """).all()
+    assert all(r.completed for r in rows)
+    assert len({r.conversation_id for r in rows if r.conversation_id}) == 1
+    assert sum(r.kind == "identity" and r.outcome == "success" and not r.conversation_id for r in rows) == 2
+    assert sorted(r.kind for r in rows if r.outcome == "denied" and r.reason == "identity") == [
+        "close", "question", "reset", "reset",
+    ]
+    assert sum(r.kind == "reset" and r.outcome == "success" for r in rows) == 2
+    assert not any(r.kind in ("bind", "retrieval", "disclosure", "offline_step") for r in rows)
+
+
 def test_closed_activity(accounts):
     audit, writer, reader, delivery = accounts
     for engine, sql in (

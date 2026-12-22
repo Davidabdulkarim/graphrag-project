@@ -15,6 +15,7 @@ x-health: &health
 
 services:
   postgres:
+    networks: [default, login-audit]
     image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
     environment:
       <<: *accounts
@@ -61,8 +62,15 @@ services:
   keycloak:
     profiles: [identity]
     image: quay.io/keycloak/keycloak@sha256:787cf57bff6f1b363a17e15bb87e08b9807159c67c22dc643cf794b740157504
-    command: ["start-dev"]
+    command: ["start-dev", "--import-realm"]
+    volumes:
+      - ./realm.json:/opt/keycloak/data/import/synthetic-realm.json:ro
     environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: fixture-admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${REALM_ADMIN_PASSWORD:?}
+      ALICE_PASSWORD: ${ALICE_PASSWORD:?}
+      BOB_PASSWORD: ${BOB_PASSWORD:?}
+      CLIENT_PASSWORD: ${CLIENT_PASSWORD:?}
       KC_DB: postgres
       KC_DB_URL: jdbc:postgresql://identity-db:5432/keycloak
       KC_DB_USERNAME: keycloak
@@ -71,14 +79,34 @@ services:
     depends_on:
       identity-db:
         condition: service_healthy
-    networks: [identity]
+    networks: [identity, login]
     healthcheck:
       test: ["CMD", "bash", "-ec", "exec 3<>/dev/tcp/127.0.0.1/9000; printf 'HEAD /health/ready HTTP/1.0\\r\\n\\r\\n' >&3; read -r status <&3; [[ $$status == *' 200 '* ]]"]
       interval: 5s
       timeout: 4s
       retries: 36
 
+  login-test:
+    profiles: [identity]
+    build:
+      context: ../..
+      dockerfile: scripts/persistence/login.Dockerfile
+      args:
+        BASE: ${COMPOSE_PROJECT_NAME}-migrate
+    command: ["sleep", "infinity"]
+    environment:
+      HOME: /tmp
+      CLIENT_PASSWORD: ${CLIENT_PASSWORD:?}
+      ALICE_PASSWORD: ${ALICE_PASSWORD:?}
+      BOB_PASSWORD: ${BOB_PASSWORD:?}
+      AUDIT_WRITER_PASSWORD: ${AUDIT_WRITER_PASSWORD:?}
+    networks: [login, login-audit]
+
 networks:
+  login-audit:
+    internal: true
+  login:
+    internal: true
   default:
     internal: true
   identity:

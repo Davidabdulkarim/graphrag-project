@@ -41,13 +41,36 @@ def check_graphs(compose, env):
         worker.result()
 
 
+def check_login(compose):
+    compose("up", "--wait", "keycloak", "login-test")
+    execute = ("exec", "-T", "login-test", "python", "check_login.py")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(compose, *execute)
+        try:
+            compose(*execute, "wait")
+        except RunnerError:
+            worker.result(timeout=100)
+            raise
+        try:
+            compose("exec", "-T", "keycloak", "bash", "-ec",
+                    '/opt/keycloak/bin/kcadm.sh update users/00000000-0000-4000-8000-000000000001 '
+                    '-r synthetic -s enabled=false --no-config --server http://localhost:8080 '
+                    '--realm master --user fixture-admin --password "$KC_BOOTSTRAP_ADMIN_PASSWORD"')
+            compose(*execute, "resume")
+        except RunnerError:
+            compose(*execute, "abort")
+            raise
+        worker.result()
+
+
 def run(identity: bool, *, governance: bool = False) -> None:
     env = {k: v for k, v in os.environ.items() if not k.startswith("COMPOSE_")}
     env["COMPOSE_DISABLE_ENV_FILE"] = "1"
     context = _local_context(env)
     project = "graphrag-pg-" + secrets.token_hex(16)
     names = ("BOOTSTRAP", "MIGRATOR", "READER", "PUBLISHER", "INGESTION",
-             "AUDIT_READER", "AUDIT_WRITER", "DELIVERY", "IDENTITY_ADMIN", "IDENTITY")
+             "AUDIT_READER", "AUDIT_WRITER", "DELIVERY", "IDENTITY_ADMIN", "IDENTITY",
+             "REALM_ADMIN", "ALICE", "BOB", "CLIENT")
     if governance:
         names += ("GRAPH_A", "GRAPH_B")
         env.update(GRAPH_A_READ_ONLY="false", GRAPH_B_READ_ONLY="false", GRAPH_B_VOLUME="graph-b-data")
@@ -61,7 +84,7 @@ def run(identity: bool, *, governance: bool = False) -> None:
         if identity:
             cmd.extend(["--profile", "identity"])
         try:
-            timeout = 120 if cleanup else (600 if governance else 300)
+            timeout = 120 if cleanup else (600 if governance or identity else 300)
             _docker([*cmd, *args], env.copy(), context=context, timeout=timeout, cleanup=cleanup)
         except RunnerError as exc:
             message = str(exc)
@@ -73,6 +96,9 @@ def run(identity: bool, *, governance: bool = False) -> None:
     print(f"Starting isolated project {project}", flush=True)
     try:
         compose("build", "migrate")
+        if identity:
+            compose("build", "login-test")
+            compose("up", "--detach", "keycloak")
         compose("up", "--wait", "postgres")
         compose("run", "--rm", "--no-deps", "probe", "python", "probe.py", "unmigrated")
         compose("run", "--rm", "--no-deps", "migrate", "python", "-c",
@@ -92,6 +118,10 @@ def run(identity: bool, *, governance: bool = False) -> None:
         compose("run", "--rm", "--no-deps", "probe")
         if governance:
             check_graphs(compose, env)
+        if identity:
+            check_login(compose)
+            compose("run", "--rm", "--no-deps", "probe", "python", "-c",
+                    "from check_audit import check_login_events; check_login_events()")
         compose("run", "--rm", "--no-deps", "probe", "python", "-m", "pytest",
                 "-q", "--tb=short", "check_controller.py", "check_lifecycle.py", "check_audit.py",
                 "-k", "not saturation_last and not delivery_after_restart")
@@ -100,8 +130,6 @@ def run(identity: bool, *, governance: bool = False) -> None:
         compose("run", "--rm", "--no-deps", "probe", "python", "-m", "pytest",
                 "-q", "--tb=short", "check_lifecycle.py::test_saturation_last",
                 "check_audit.py::test_delivery_after_restart")
-        if identity:
-            compose("up", "--wait", "keycloak")
     finally:
         try:
             compose("down", "--volumes", "--rmi", "local", "--remove-orphans", cleanup=True)
@@ -115,15 +143,15 @@ def run(identity: bool, *, governance: bool = False) -> None:
             listing = ["container", "ls", "--all"] if resource == "container" else [resource, "ls"]
             if _docker([*listing, "--quiet", "--filter", owner], env, context=context).stdout.strip():
                 raise RunnerError(f"Check remaining {resource} resources for {project}.")
-        images = ["image", "ls", "--quiet", "--filter", f"reference={project}-migrate:latest"]
+        images = ["image", "ls", "--quiet", "--filter", f"reference={project}-*:latest"]
         if _docker(images, env, context=context).stdout.strip():
-            raise RunnerError(f"Check remaining migration image for {project}.")
+            raise RunnerError(f"Check remaining test images for {project}.")
     print("Persistence integration passed.")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--identity", action="store_true", help="Also check isolated Keycloak readiness")
+    parser.add_argument("--identity", action="store_true", help="Exercise isolated Keycloak browser login")
     parser.add_argument("--governance", action="store_true", help="Exercise two disposable Neo4j Community stores")
     try:
         options = parser.parse_args()
