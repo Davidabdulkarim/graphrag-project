@@ -16,6 +16,7 @@ class Role(StrEnum):
     READER = "graphrag_reader"
     AUDIT_WRITER = "graphrag_audit_writer"
     AUDIT_READER = "graphrag_audit_reader"
+    DELIVERY = "graphrag_delivery"
 
 
 class PersistenceError(RuntimeError):

@@ -47,7 +47,7 @@ def run(identity: bool, *, governance: bool = False) -> None:
     context = _local_context(env)
     project = "graphrag-pg-" + secrets.token_hex(16)
     names = ("BOOTSTRAP", "MIGRATOR", "READER", "PUBLISHER", "INGESTION",
-             "AUDIT_READER", "AUDIT_WRITER", "IDENTITY_ADMIN", "IDENTITY")
+             "AUDIT_READER", "AUDIT_WRITER", "DELIVERY", "IDENTITY_ADMIN", "IDENTITY")
     if governance:
         names += ("GRAPH_A", "GRAPH_B")
         env.update(GRAPH_A_READ_ONLY="false", GRAPH_B_READ_ONLY="false", GRAPH_B_VOLUME="graph-b-data")
@@ -80,6 +80,9 @@ def run(identity: bool, *, governance: bool = False) -> None:
                 "upgrade(os.environ['MIGRATOR_PASSWORD'], revision='0001_boundaries'); "
                 "upgrade(os.environ['MIGRATOR_PASSWORD'], revision='0003_publications')")
         compose("run", "--rm", "--no-deps", "probe", "python", "check_controller.py")
+        compose("run", "--rm", "--no-deps", "migrate", "python", "-c",
+                "import os; from graphrag.persistence.migrate import upgrade; "
+                "upgrade(os.environ['MIGRATOR_PASSWORD'], revision='0004_attempt_evidence')")
         compose("run", "--rm", "--no-deps", "migrate")
         compose("run", "--rm", "--no-deps", "probe")
         compose("restart", "postgres")
@@ -90,11 +93,13 @@ def run(identity: bool, *, governance: bool = False) -> None:
         if governance:
             check_graphs(compose, env)
         compose("run", "--rm", "--no-deps", "probe", "python", "-m", "pytest",
-                "-q", "--tb=short", "check_controller.py", "check_lifecycle.py", "-k", "not saturation_last")
+                "-q", "--tb=short", "check_controller.py", "check_lifecycle.py", "check_audit.py",
+                "-k", "not saturation_last and not delivery_after_restart")
         compose("restart", "postgres")
         compose("up", "--wait", "postgres")
         compose("run", "--rm", "--no-deps", "probe", "python", "-m", "pytest",
-                "-q", "--tb=short", "check_lifecycle.py::test_saturation_last")
+                "-q", "--tb=short", "check_lifecycle.py::test_saturation_last",
+                "check_audit.py::test_delivery_after_restart")
         if identity:
             compose("up", "--wait", "keycloak")
     finally:

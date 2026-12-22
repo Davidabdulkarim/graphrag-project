@@ -65,6 +65,7 @@ def verify() -> None:
                     Role.READER: {"publication"},
                     Role.AUDIT_WRITER: {"audit"},
                     Role.AUDIT_READER: {"audit"},
+                    Role.DELIVERY: {"audit"},
                 }
                 if set(allowed) != expected[role] | {"control"}:
                     raise AssertionError(f"wrong namespace access for {role}")

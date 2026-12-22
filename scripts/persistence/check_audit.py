@@ -1,0 +1,164 @@
+"""Disposable PostgreSQL checks. Receiver files contain synthetic C3 fixtures only."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from dataclasses import asdict
+import json
+import os
+from time import monotonic, sleep
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.exc import ProgrammingError
+
+from test_authorization import Op
+from test_enterprise_conversation import APPROVAL, DEST, PROJECT, environment, script, unexpected
+from graphrag.audit import (
+    AuditEventType as Kind, AuditOutcome as Outcome, AuditRecorder, AuditUnavailable,
+    ConfigurationReference,
+)
+from graphrag.persistence.activity import PostgresAuditJournal
+from graphrag.persistence.database import Role, local_pool
+from graphrag.persistence.delivery import DeliveryError, deliver_one, metrics
+
+
+@pytest.fixture
+def accounts():
+    with ExitStack() as stack:
+        def pool(role):
+            return stack.enter_context(local_pool(role, os.environ[role.name + "_PASSWORD"]))
+        writer = pool(Role.AUDIT_WRITER)
+        audit = AuditRecorder(PostgresAuditJournal(writer), ConfigurationReference(7, 5))
+        yield audit, writer, pool(Role.AUDIT_READER), pool(Role.DELIVERY)
+
+
+def test_closed_activity(accounts):
+    audit, writer, reader, delivery = accounts
+    for engine, sql in (
+        (writer, "SELECT * FROM audit.activity"),
+        (writer, "SELECT * FROM audit.claim()"),
+        (reader, "UPDATE audit.activity SET completed=true"),
+        (reader, "SELECT * FROM audit.claim()"),
+        (delivery, "SELECT * FROM audit.activity"),
+        (delivery, "DELETE FROM audit.outbox"),
+    ):
+        with pytest.raises(ProgrammingError) as error, engine.begin() as conn:
+            conn.exec_driver_sql(sql)
+        assert error.value.orig.sqlstate == "42501"
+    before = metrics(reader)
+    with audit.record(Kind.OPEN) as ticket:
+        pending = metrics(reader)
+        assert pending.unfinished == before.unfinished + 1 and pending.backlog == before.backlog
+        ticket.finish(Outcome.SUCCESS)
+    assert metrics(reader).backlog == before.backlog + 1
+    with pytest.raises(AuditUnavailable):
+        audit._journal._commit(ticket.event)
+    assert metrics(reader).backlog == before.backlog + 1
+
+
+def test_conversation(accounts):
+    audit, _, reader, _ = accounts
+    chat, *_ = environment(audit=audit, approval=lambda *_: APPROVAL)
+    result = chat.ask(f"Context of {PROJECT}?", unexpected, script=script(Op.CONTEXT, PROJECT, DEST))
+    assert "Delivery" in result
+    chat.reset()
+    chat.close()
+    with reader.connect() as conn:
+        rows = conn.execute(text("SELECT * FROM audit.activity WHERE conversation_id=:id"),
+                            {"id": chat.conversation_id}).mappings().all()
+    assert all(r["completed"] and r["policy_version"] == 5 for r in rows)
+    question, = [r for r in rows if r["kind"] == Kind.QUESTION]
+    assert question["outcome"] == Outcome.PARTIAL
+    reads = [r for r in rows if r["kind"] == Kind.RETRIEVAL]
+    assert {r["operation"] for r in reads} == {Op.RESOLVE, Op.CONTEXT}
+    assert all(r["request_id"] == question["request_id"] and r["classification"] for r in reads)
+    assert {Kind.RESET, Kind.CLOSE, Kind.DISCLOSURE, Kind.PROVIDER_STEP} <= {r["kind"] for r in rows}
+    assert all(marker not in repr(rows) for marker in (PROJECT, "Delivery", "issuer", "example", "Context of"))
+
+
+def test_abandon_claim_before_restart(accounts):
+    # Simulate the worker exiting before acknowledgement. No transaction remains open.
+    _, _, reader, delivery = accounts
+    assert metrics(reader).backlog >= 2
+    with delivery.begin() as conn:
+        conn.exec_driver_sql("SELECT * FROM audit.claim()").one()
+
+
+class Receiver:
+    """Separate idempotent file receiver. Never overwrite an earlier receipt."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def accept(self, event):
+        payload = json.dumps(asdict(event), default=str, sort_keys=True).encode()
+        receipt = self.path / str(event.event_id)
+        try:
+            with receipt.open("xb") as file:
+                file.write(payload)
+                file.flush()
+                os.fsync(file.fileno())
+        except FileExistsError:
+            if receipt.read_bytes() != payload:
+                raise ValueError("Conflicting duplicate.")
+        return event.event_id
+
+
+def test_delivery_after_restart(accounts, tmp_path):
+    audit, _, reader, delivery = accounts
+    before = metrics(reader)
+    assert before.unfinished > 0 and before.failures == 0
+    with reader.connect() as conn:
+        completed = set(conn.exec_driver_sql("""
+            SELECT event_id FROM audit.activity WHERE completed
+            UNION ALL SELECT event_id FROM audit.lifecycle WHERE completed
+        """).scalars())
+    assert before.backlog == len(completed)
+    with pytest.raises(AuditUnavailable), audit.record(Kind.QUESTION):
+        pytest.fail("admitted a question after saturation")
+    for kind in (Kind.RESET, Kind.CLOSE, Kind.RELEASE_BLOCKED):
+        with audit.record(kind) as ticket:
+            ticket.finish(Outcome.SUCCESS)
+    assert metrics(reader).lost == before.lost + 4
+
+    receiver = Receiver(tmp_path)
+
+    class LostAck:
+        def accept(self, event):
+            self.checkedout = delivery.pool.checkedout()
+            receiver.accept(event)
+            raise TimeoutError("private receiver diagnostic")
+
+    class WrongAck:
+        def accept(self, event):
+            return uuid4()
+
+    lost_ack = LostAck()
+    for failed in (lost_ack, WrongAck()):
+        with pytest.raises(DeliveryError, match="unconfirmed"):
+            deliver_one(delivery, failed)
+    assert lost_ack.checkedout == 0
+    assert len(list(tmp_path.iterdir())) == 1
+    assert metrics(reader).failures == 2
+
+    deadline = monotonic() + 35
+    while not metrics(reader).expired_claims and monotonic() < deadline:
+        sleep(0.25)
+    assert metrics(reader).expired_claims == 1
+    with delivery.begin() as conn:
+        claim = conn.exec_driver_sql("SELECT * FROM audit.claim()").one()
+        assert not conn.execute(text("SELECT audit.settle(:id,:token,true)"),
+                                dict(id=claim.payload["event_id"], token=uuid4())).scalar_one()
+        assert conn.execute(text("SELECT audit.settle(:id,:token,false)"),
+                            dict(id=claim.payload["event_id"], token=claim.claim_id)).scalar_one()
+    sleep(1.1)  # The failed sends have a separate one-second retry delay.
+    with ThreadPoolExecutor(2) as workers:
+        assert all(workers.map(lambda _: deliver_one(delivery, receiver), range(2)))
+    for _ in range(len(completed) - 2):
+        assert deliver_one(delivery, receiver)
+    assert not deliver_one(delivery, receiver)
+    assert {p.name for p in tmp_path.iterdir()} == {str(key) for key in completed}
+    after = metrics(reader)
+    assert after.backlog == 0 and after.unfinished == before.unfinished
+    assert after.claimed == before.claimed and after.failures == 3

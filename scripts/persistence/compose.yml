@@ -5,6 +5,7 @@ x-accounts: &accounts
   READER_PASSWORD: ${READER_PASSWORD:?}
   AUDIT_WRITER_PASSWORD: ${AUDIT_WRITER_PASSWORD:?}
   AUDIT_READER_PASSWORD: ${AUDIT_READER_PASSWORD:?}
+  DELIVERY_PASSWORD: ${DELIVERY_PASSWORD:?}
 
 x-health: &health
   test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d $$POSTGRES_DB"]

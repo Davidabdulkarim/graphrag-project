@@ -7,4 +7,9 @@
 !scripts/persistence/check_controller.py
 !scripts/persistence/probe.py
 !scripts/persistence/graph_target.py
+!tests/test_authorization.py
+!tests/test_enterprise_conversation.py
+!tests/test_graph_retriever.py
+!tests/integration/publication_fixture.py
+!scripts/persistence/check_audit.py
 !scripts/persistence/check_graphs.py
