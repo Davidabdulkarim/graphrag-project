@@ -28,15 +28,15 @@ def check():
     from sqlalchemy import text
 
     from graph_target import CommunityTarget
-    from test_audit import recorder
     from test_governed_ingestion import CONFIG, COUNTS, NOW, SPEC, generate_initial_dataset
-    from graphrag.audit import ConfigurationReference
+    from graphrag.audit import AuditRecorder, ConfigurationReference
     from graphrag.database import _database_logging
     from graphrag.authorization import (
         AccessDenied, AccessPurpose, AuthorizationFacts, AuthorizedGraphRetriever, PublishedGraph,
     )
     from graphrag.governed_ingestion import BuildError
     from graphrag.identity import AuthenticatedPrincipal, BusinessRole, ExecutionMode, PrincipalId, RequestContext
+    from graphrag.persistence.activity import PostgresAuditJournal
     from graphrag.persistence.database import Role, local_pool
     from graphrag.persistence.lifecycle import LifecycleJournal
     from graphrag.persistence.publications import PostgresController, PostgresSource
@@ -66,7 +66,8 @@ def check():
         reader = pool(Role.READER)
         controller = PostgresController(targets, audit=journal, **settings)
         source = PostgresSource(targets, engine=reader, **settings)
-        graph = PublishedGraph(source, "wp74", SPEC.schema_version, recorder(1000)[1])
+        activity = AuditRecorder(PostgresAuditJournal(pool(Role.AUDIT_WRITER)), journal.reference)
+        graph = PublishedGraph(source, "wp74", SPEC.schema_version, activity)
         spec = replace(SPEC, namespace="wp74", target_id="graph-a")
         dataset = generate_initial_dataset(CONFIG)
         skill_ids = frozenset(x.skill_id for x in dataset.entities if isinstance(x, Skill))
@@ -139,6 +140,13 @@ def check():
         assert fresh.generation == second_generation and after and after != before
         assert all(item.name.startswith("Changed ") for item in after)
         with audit.connect() as conn:
+            assert set(conn.execute(text("""
+                SELECT DISTINCT publication_id FROM audit.activity
+                WHERE kind='retrieval' AND completed AND outcome='success'
+                  AND publication_id IN (:first,:second)
+            """), dict(first=first.publication_id, second=second.publication_id)).scalars()) == {
+                first.publication_id, second.publication_id,
+            }
             assert conn.execute(text("""
                 SELECT revision FROM audit.lifecycle WHERE kind='activate' AND outcome='success'
                 AND publication_id IN (:first,:second) ORDER BY revision

@@ -179,6 +179,32 @@ removed after checking project ownership. The runner now tears down both
 volume configurations and checks for leftovers. Neither a connection failure
 nor a writable replacement counts as successful replacement verification.
 
-DR05–07 remain deployment requirements. Conversation and read events still
-use the bounded offline recorder. Publication events use the durable journal.
+DR05–07 remain deployment requirements. At WP7.4 conversation and read events
+used the bounded offline recorder. Publication events used the durable journal.
 This is targeted local evidence, with V5 and V6 outstanding.
+
+## WP7.5 local audit evidence
+
+On 2026-12-22, starting from d37ec30, the local PostgreSQL integration
+added durable activity recording and transactional delivery for both
+journals. The offline recorder remains available for synthetic work.
+See [ADR 0015](adr/0015-durable-audit.md) and the
+[operations procedure](audit-and-configuration.md#durable-integration).
+
+* The WP7.3 targeted command plus test_community_target.py,
+  test_durable_audit.py, test_security_failures.py and test_security_isolation.py
+  passed 369 tests, including alarm thresholds and failed finalization.
+* `python -B scripts/run_persistence_integration.py --governance` passed
+  upgrade through 0005, restricted grants, activity correlation, successful
+  reads tied to both publication IDs across Community graph replacement,
+  rollback, saturation, abandoned claims across PostgreSQL restart, invalid
+  and lost receipts, concurrent delivery and cleanup. The synthetic file
+  receiver's final IDs matched the completed events across both journals.
+* `python -B -m pytest -q -rs -p no:cacheprovider -m "not neo4j_live" --tb=short`
+  passed 2953 tests, skipped six (two Neo4j opt-ins and four POSIX signal
+  cases) and deselected 101.
+
+Acceptance remains PARTIAL. Both V4 modes, independent V5 and V6 deployment
+evidence remain outstanding. Local counters and alarm rules require external
+monitoring. No production sink, tamper protection, automated deletion or
+backup restore exercise is claimed.
