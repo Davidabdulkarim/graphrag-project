@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Iterator
+from uuid import UUID
 
 from sqlalchemy import text
 from sqlalchemy.engine import Connection, Engine
@@ -51,11 +52,15 @@ class LifecycleJournal:
     reference: ConfigurationReference
 
     @contextmanager
-    def record(self, kind: Kind, **fields) -> Iterator[Ticket]:
+    def record(self, kind: Kind, *, attempt_id: UUID | None = None, **fields) -> Iterator[Ticket]:
         if type(kind) is not Kind or kind not in _LIFECYCLE or fields.keys() - {
             "publication_id", "previous_id", "expected_revision",
         }:
             raise ValueError("Invalid publication event.")
+        if attempt_id is not None:
+            if kind is not Kind.ACTIVATE:
+                raise ValueError("Invalid publication event.")
+            fields["event_id"] = attempt_id
         event = AuditEvent(kind, self.reference, Outcome.UNKNOWN, **fields)
         try:
             with self.engine.begin() as conn:

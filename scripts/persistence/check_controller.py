@@ -5,13 +5,13 @@ from contextlib import contextmanager
 from dataclasses import replace
 import os
 from threading import Barrier
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import event, text
 from sqlalchemy.exc import ProgrammingError, SQLAlchemyError
 
-from check_lifecycle import stores
+from check_lifecycle import RESTART_ATTEMPT, stores
 from test_audit import recorder
 from test_governed_ingestion import CONFIG, COUNTS, NOW, SPEC, Graph, generate_initial_dataset
 
@@ -83,7 +83,7 @@ def test_persist_selection_for_restart(stores):
                                  lineage="demo", clock=lambda: NOW, audit=journal)
     key = service.build_candidate(generate_initial_dataset(CONFIG), SPEC,
                                   expected_counts=COUNTS).publication.publication_id
-    service.activate(key, expected_revision=0)
+    service.activate(key, expected_revision=0, attempt_id=RESTART_ATTEMPT)
 
 
 @pytest.fixture
@@ -110,16 +110,17 @@ def test_select_restart_and_revoke(scenario, stores):
     key = build("a")
     assert controller().selection().revision == 0 and source.current() is None
     assert controller().attempts(key)[0].evidence.generation == targets[params["namespace"]+"a"].identity
-    active = controller().activate(key, expected_revision=0)
+    attempt = uuid4()
+    active = controller().activate(key, expected_revision=0, attempt_id=attempt)
     journal.engine.dispose()
     assert source.current() == controller().current() == active
     with audit.connect() as conn:
         result = conn.execute(text("""
             SELECT event_id,outcome,revision FROM audit.lifecycle WHERE kind='activate' AND publication_id=:id
         """), {"id": key}).one()
-        assert result[1:] == ("success", 1)
+        assert result == (attempt, "success", 1)
     assert controller().reconcile_activation(
-        key, expected_revision=0, attempt_id=result.event_id) is ActivationOutcome.CONFIRMED
+        key, expected_revision=0, attempt_id=attempt) is ActivationOutcome.CONFIRMED
     assert controller().reconcile_activation(
         key, expected_revision=0, attempt_id=uuid4()) is ActivationOutcome.CONFLICT
     with pytest.raises(ProgrammingError), retrieval.connect() as conn:
@@ -130,7 +131,7 @@ def test_select_restart_and_revoke(scenario, stores):
     assert source.current() is None and controller().selection().revision == 2
     assert controller().publication(key).state is State.RETIRED
     with pytest.raises(PublicationError):
-        controller().activate(key, expected_revision=2)
+        controller().activate(key, expected_revision=2, attempt_id=uuid4())
 
 
 def test_race(scenario):
@@ -141,7 +142,7 @@ def test_race(scenario):
     def activate(key):
         start.wait(timeout=10)
         try:
-            return controller().activate(key, expected_revision=0)
+            return controller().activate(key, expected_revision=0, attempt_id=uuid4())
         except PublicationError:
             return None
 
@@ -151,10 +152,105 @@ def test_race(scenario):
     assert controller().selection().revision == 1 and controller().current() in results
 
 
+def test_activation_ids_required_before_admission(scenario, stores):
+    controller, *_ = scenario
+    with stores[1].connect() as conn:
+        before = conn.exec_driver_sql("SELECT claimed FROM audit.capacity").scalar_one()
+        for operation in (controller().activate, controller().reconcile_activation):
+            for invalid in (None, UUID(int=0), str(uuid4())):
+                with pytest.raises(PublicationError):
+                    operation(uuid4(), expected_revision=0, attempt_id=invalid)
+        with pytest.raises(ValueError), stores[0].record(Kind.BUILD, attempt_id=uuid4()):
+            pytest.fail("accepted caller-supplied build ownership")
+        assert conn.exec_driver_sql("SELECT claimed FROM audit.capacity").scalar_one() == before
+
+
+def test_same_candidate_uncertain_commits(scenario, stores, monkeypatch):
+    controller, build, *_ = scenario
+    key = build("a")
+    attempts = (uuid4(), uuid4())
+    start = Barrier(2)
+    select = PostgresController._select
+
+    def uncertain(service, *args):
+        start.wait(timeout=10)
+        try:
+            select(service, *args)
+        except PublicationError:
+            pass
+        raise TimeoutError()
+
+    def activate(attempt):
+        with pytest.raises(TimeoutError):
+            controller().activate(key, expected_revision=0, attempt_id=attempt)
+
+    monkeypatch.setattr(PostgresController, "_select", uncertain)
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(activate, attempts))
+    outcomes = {attempt: controller().reconcile_activation(
+        key, expected_revision=0, attempt_id=attempt) for attempt in attempts}
+    assert set(outcomes.values()) == {ActivationOutcome.CONFIRMED, ActivationOutcome.CONFLICT}
+    winner, = (attempt for attempt in attempts if outcomes[attempt] is ActivationOutcome.CONFIRMED)
+    with stores[1].connect() as conn:
+        assert conn.execute(text("""
+            SELECT event_id FROM audit.lifecycle WHERE kind='activate'
+            AND publication_id=:id AND completed AND outcome='success'
+        """), {"id": key}).scalar_one() == winner
+    with pytest.raises(AuditUnavailable):
+        controller().activate(key, expected_revision=1, attempt_id=winner)
+    assert controller().selection().revision == 1
+
+
+@pytest.mark.parametrize("outage", [True, False])
+def test_rebuild_lookup_outcome(scenario, stores, monkeypatch, outage):
+    controller, _, targets, params, _ = scenario
+    key = uuid4()
+    service = controller()
+    if outage:
+        def unavailable(*args):
+            raise SQLAlchemyError("private diagnostic")
+
+        monkeypatch.setattr(service, "_build_row", unavailable)
+    with pytest.raises(PublicationError) as failure:
+        service.rebuild_retired(key, params["namespace"] + "b", generate_initial_dataset(CONFIG),
+                                expected_counts=COUNTS)
+    assert "private" not in str(failure.value)
+    assert not any(target.writes for target in targets.values())
+    with stores[1].connect() as conn:
+        result = conn.execute(text("""
+            SELECT outcome, reason FROM audit.lifecycle
+            WHERE kind='rebuild' AND previous_id=:id AND completed
+        """), {"id": key}).one()
+    assert result == (("failed", "database") if outage else ("denied", "publication"))
+
+
+def test_storage_failure_during_verification(scenario, stores):
+    controller, build, *_ = scenario
+    journal, reader, _ = stores
+
+    def interrupt(conn, cursor, sql, parameters, context, many):
+        if "UPDATE publication.build SET state='verifying'" in sql:
+            raise SQLAlchemyError()
+
+    event.listen(journal.engine, "before_cursor_execute", interrupt)
+    try:
+        with pytest.raises(BuildError) as failure:
+            build("a")
+    finally:
+        event.remove(journal.engine, "before_cursor_execute", interrupt)
+    key = failure.value.publication_id
+    assert controller().publication(key).state is State.FAILED
+    with reader.connect() as conn:
+        assert conn.execute(text("""
+            SELECT kind, outcome, reason FROM audit.lifecycle
+            WHERE publication_id=:id AND completed ORDER BY kind
+        """), {"id": key}).all() == [("build", "failed", "database"), ("verify", "failed", None)]
+
+
 def test_pinned_reader_invalidated_by_replacement(scenario):
     controller, build, targets, params, source = scenario
     first, second = build("a"), build("b")
-    active = controller().activate(first, expected_revision=0)
+    active = controller().activate(first, expected_revision=0, attempt_id=uuid4())
     target = targets[active.target_id]
 
     @contextmanager
@@ -168,7 +264,7 @@ def test_pinned_reader_invalidated_by_replacement(scenario):
     with pin.session():
         pin.check()
     with pytest.raises(AccessDenied), pin.session():
-        controller().activate(second, expected_revision=1)
+        controller().activate(second, expected_revision=1, attempt_id=uuid4())
     with pytest.raises(AccessDenied):
         pin.check()
     assert controller().publication(first).state is State.RETIRED
@@ -189,10 +285,11 @@ def test_atomic_completion_and_lost_ack(scenario, monkeypatch):
 
     with monkeypatch.context() as patch:
         patch.setattr(Ticket, "complete_in", fail)
+        failed = uuid4()
         with pytest.raises(AuditUnavailable):
-            controller().activate(key, expected_revision=0)
+            controller().activate(key, expected_revision=0, attempt_id=failed)
     assert controller().selection().revision == 0
-    assert controller().reconcile_activation(key, expected_revision=0) is ActivationOutcome.UNCHANGED
+    assert controller().reconcile_activation(key, expected_revision=0, attempt_id=failed) is ActivationOutcome.UNCHANGED
     service = controller()
     select = service._select
 
@@ -201,9 +298,11 @@ def test_atomic_completion_and_lost_ack(scenario, monkeypatch):
         raise TimeoutError()
 
     monkeypatch.setattr(service, "_select", lost)
+    attempt = uuid4()
     with pytest.raises(TimeoutError):
-        service.activate(key, expected_revision=0)
-    assert controller().reconcile_activation(key, expected_revision=0) is ActivationOutcome.CONFIRMED
+        service.activate(key, expected_revision=0, attempt_id=attempt)
+    assert controller().reconcile_activation(key, expected_revision=0, attempt_id=attempt) is ActivationOutcome.CONFIRMED
+    assert controller().reconcile_activation(key, expected_revision=0, attempt_id=failed) is ActivationOutcome.CONFLICT
 
 
 def test_activation_storage_error_is_not_a_denial(scenario, stores, monkeypatch):
@@ -215,13 +314,19 @@ def test_activation_storage_error_is_not_a_denial(scenario, stores, monkeypatch)
         raise SQLAlchemyError()
 
     monkeypatch.setattr(service, "_stream", unavailable)
+    attempt = uuid4()
     with pytest.raises(PublicationError):
-        service.activate(key, expected_revision=0)
+        service.activate(key, expected_revision=0, attempt_id=attempt)
+    with pytest.raises(PublicationError):
+        service.reconcile_activation(key, expected_revision=0, attempt_id=attempt)
     with stores[1].connect() as conn:
+        assert conn.execute(text("""
+            SELECT outcome, reason FROM audit.lifecycle WHERE kind='reconcile' AND publication_id=:id
+        """), {"id": key}).one() == ("failed", "database")
         assert conn.execute(text("""
             SELECT outcome FROM audit.lifecycle WHERE kind='activate' AND publication_id=:id
         """), {"id": key}).scalar_one() == "unknown"
-    assert controller().reconcile_activation(key, expected_revision=0) is ActivationOutcome.UNCHANGED
+    assert controller().reconcile_activation(key, expected_revision=0, attempt_id=attempt) is ActivationOutcome.UNCHANGED
 
 
 def test_replacement_and_replay(scenario):
@@ -241,7 +346,7 @@ def test_replacement_and_replay(scenario):
     original = target.identity
     target.identity = uuid4()
     with pytest.raises(PublicationError):
-        controller().activate(key, expected_revision=0)
+        controller().activate(key, expected_revision=0, attempt_id=uuid4())
     target.identity = original
     assert controller().publication(key).state is State.FAILED
     assert controller().attempts(key) == history
@@ -252,14 +357,14 @@ def test_replacement_and_replay(scenario):
 def test_validation_denial_preserves_selection(scenario, stores, expired):
     controller, build, _, params, _ = scenario
     first, second = build("a"), build("b")
-    controller().activate(first, expected_revision=0)
+    controller().activate(first, expected_revision=0, attempt_id=uuid4())
     before = controller().selection()
     if expired:
         params["clock"] = lambda: SPEC.valid_until
     else:
         second = uuid4()
     with pytest.raises(PublicationError):
-        controller().activate(second, expected_revision=1)
+        controller().activate(second, expected_revision=1, attempt_id=uuid4())
     assert controller().selection() == before
     with stores[1].connect() as conn:
         assert conn.execute(text("""

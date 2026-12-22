@@ -1,7 +1,7 @@
 """Shared build workflow and process-local controller for trusted synthetic integrations."""
 
 from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from enum import Enum
@@ -162,6 +162,23 @@ def _safe_failure(exc: DatasetIngestionError) -> DatasetIngestionError:
     )
 
 
+class _PublicationStorageError(PublicationError):
+    """Keep the public diagnostic while distinguishing unavailable storage internally."""
+
+
+@contextmanager
+def _validation(event):
+    """Use only for validation and read-only lookups, never an uncertain mutation."""
+    try:
+        yield
+    except _PublicationStorageError:
+        event.finish(Outcome.FAILED, Reason.DATABASE)
+        raise
+    except PublicationError:
+        event.finish(Outcome.DENIED, Reason.PUBLICATION)
+        raise
+
+
 class _BuildWorkflow:
     """Shared preflight, ingestion, seal and exact reconciliation for both stores."""
 
@@ -187,13 +204,10 @@ class _BuildWorkflow:
         if type(publication_id) is not UUID or not publication_id.int:
             raise PublicationError()
         with self._audit.record(Kind.REBUILD, previous_id=publication_id) as event:
-            try:
+            with _validation(event):
                 old = self.publication(publication_id)
                 if old.state is not State.RETIRED:
                     raise PublicationError()
-            except PublicationError:
-                event.finish(Outcome.DENIED, Reason.PUBLICATION)
-                raise
             spec = BuildSpec(target_id=target_id, namespace=old.namespace, schema_version=old.schema_version,
                              seed=self._source[2], lineage=self._source[3], reference_date=old.reference_date,
                              observed_at=old.observed_at, valid_until=old.valid_until)
@@ -209,15 +223,8 @@ class _BuildWorkflow:
         # Reserve both outcomes before opening a writer. Early failures skip verification.
         with self._audit.record(Kind.VERIFY) as verification:
             verification.finish(Outcome.CANCELLED)
-            try:
-                candidate = self._build(dataset, spec, counts, batch_size, replay_id, original_digest,
-                                        event, verification)
-            except BuildError as error:
-                reason = Reason.SCHEMA if error.stage == "schema" else Reason.PUBLICATION
-                if error.ingestion:
-                    reason = Reason.DATABASE
-                event.finish(Outcome.FAILED, reason)
-                raise
+            candidate = self._build(dataset, spec, counts, batch_size, replay_id, original_digest,
+                                    event, verification)
             event.finish(Outcome.SUCCESS)
             return candidate
 
@@ -227,7 +234,6 @@ class _BuildWorkflow:
         reserved = False
         failure = None
         writer_error = None
-        interrupted = True
         retryable = False
         result = None
         try:
@@ -300,9 +306,15 @@ class _BuildWorkflow:
             verification.finish(Outcome.SUCCESS)
             return result
         except Exception as exc:
-            interrupted = False
             if writer_error is not None and exc is not writer_error:
                 stage = "cleanup"
+            # Classify once, before transactional finalization obscures the cause.
+            reason = Reason.SCHEMA if stage == "schema" else Reason.PUBLICATION
+            if failure is not None or isinstance(exc, _PublicationStorageError):
+                reason = Reason.DATABASE
+            event.finish(Outcome.FAILED, reason)
+            if verification.event.outcome is Outcome.UNKNOWN:
+                verification.finish(Outcome.FAILED)
             batch_failure = stage == "ingestion" and failure is not None and failure.failure_category == "database"
             if reserved and (stage == "schema" or batch_failure):
                 try:
@@ -321,11 +333,6 @@ class _BuildWorkflow:
                 attempt = Attempt(stage, summary, build.evidence, failure.commit_outcome if failure else None,
                                   failure.batch_number if failure else None,
                                   failure.record_type if failure else None)
-                if result is None and not interrupted:
-                    reason = Reason.SCHEMA if stage == "schema" else Reason.PUBLICATION
-                    event.finish(Outcome.FAILED, Reason.DATABASE if failure else reason)
-                    if verification.event.outcome is Outcome.UNKNOWN:
-                        verification.finish(Outcome.FAILED)
                 self._finish_build(build, attempt, event, verification)
         raise BuildError(stage, key if reserved else None, summary, retryable=retryable, ingestion=failure)
 

@@ -13,6 +13,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from graphrag.audit import AuditEventType as Kind, AuditOutcome as Outcome, AuditReason as Reason
 from graphrag.governed_ingestion import (
     ActivationOutcome, Attempt, Selection, Target, Verification, _Binding, _BuildWorkflow, _generation,
+    _PublicationStorageError, _validation,
 )
 from graphrag.ingestion import IngestionSummary
 from graphrag.publication import Publication, PublicationError, PublicationState as State, _token, _utc
@@ -29,16 +30,6 @@ def _publication(row) -> Publication:
 def _require_one(result):
     if result.rowcount != 1:
         raise PublicationError()
-
-
-@contextmanager
-def _validation(event):
-    """Classify domain refusals inside the SQL boundary, before driver error translation."""
-    try:
-        yield
-    except PublicationError:
-        event.finish(Outcome.DENIED, Reason.PUBLICATION)
-        raise
 
 
 class PostgresSource:
@@ -69,7 +60,7 @@ class PostgresSource:
             with self._engine.begin() as conn:
                 yield conn
         except SQLAlchemyError:
-            raise PublicationError() from None
+            raise _PublicationStorageError() from None
 
     def _binding(self, row) -> _Binding:
         binding = self._bindings.get(row["target_id"])
@@ -285,10 +276,13 @@ class PostgresController(_BuildWorkflow, PostgresSource):
                 event.finish(Outcome.SUCCESS, Reason.PUBLICATION)
                 event.complete_in(conn)
 
-    def activate(self, publication_id: UUID, *, expected_revision: int) -> Publication:
+    def activate(self, publication_id: UUID, *, expected_revision: int, attempt_id: UUID) -> Publication:
+        """The caller must retain a fresh attempt ID before issuing this change."""
         self._validate_change(publication_id, expected_revision)
+        if type(attempt_id) is not UUID or not attempt_id.int:
+            raise PublicationError()
         with self._audit.record(Kind.ACTIVATE, publication_id=publication_id,
-                                expected_revision=expected_revision) as event:
+                                expected_revision=expected_revision, attempt_id=attempt_id) as event:
             event.finish(Outcome.UNKNOWN, Reason.PUBLICATION)
             with self._transaction() as conn, _validation(event):
                 stream = self._stream(conn)
@@ -359,13 +353,13 @@ class PostgresController(_BuildWorkflow, PostgresSource):
         return active
 
     def reconcile_activation(self, publication_id: UUID, *, expected_revision: int,
-                             attempt_id: UUID | None = None) -> ActivationOutcome:
+                             attempt_id: UUID) -> ActivationOutcome:
         self._validate_change(publication_id, expected_revision)
-        if attempt_id is not None and (type(attempt_id) is not UUID or not attempt_id.int):
+        if type(attempt_id) is not UUID or not attempt_id.int:
             raise PublicationError()
         with self._audit.record(Kind.RECONCILE, publication_id=publication_id,
                                 expected_revision=expected_revision) as event:
-            with self._transaction() as conn:
+            with _validation(event), self._transaction() as conn:
                 stream = self._stream(conn)
                 revision = stream["revision"] if stream else 0
                 state = conn.execute(text("""
@@ -373,9 +367,9 @@ class PostgresController(_BuildWorkflow, PostgresSource):
                 """), {"ns": self._source[0], "id": publication_id}).scalar_one_or_none()
             result = ActivationOutcome.CONFLICT
             if (revision == expected_revision + 1 and state == State.PUBLISHED
-                    and (attempt_id is None or stream["last_event"] == attempt_id)):
+                    and stream["last_event"] == attempt_id):
                 result = ActivationOutcome.CONFIRMED
-            elif revision == expected_revision and state == State.VERIFIED:
+            elif stream is not None and revision == expected_revision and state == State.VERIFIED:
                 result = ActivationOutcome.UNCHANGED
             event.finish(Outcome.SUCCESS, Reason(result.value), revision=revision)
             return result

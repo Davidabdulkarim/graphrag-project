@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import sys
 import time
+from uuid import uuid4
 
 
 def wait_for(name):
@@ -104,7 +105,7 @@ def check():
         assert first_generation == a.generation() and a.sealed(first_generation)
         with pytest.raises(PublicationError), a.writer(first_generation):
             pytest.fail("Published writer reopened")
-        controller.activate(first.publication_id, expected_revision=0)
+        controller.activate(first.publication_id, expected_revision=0, attempt_id=uuid4())
         pin = graph.bind(clock=lambda: NOW)
         before = read(pin)
         assert before
@@ -131,7 +132,7 @@ def check():
         assert second_generation == b.generation() and b.sealed(second_generation)
         assert read(pin) == before
         with pytest.raises(AccessDenied), pin.session():
-            controller.activate(second.publication_id, expected_revision=1)
+            controller.activate(second.publication_id, expected_revision=1, attempt_id=uuid4())
         with pytest.raises(AccessDenied):
             pin.check()
         assert controller.publication(first.publication_id).state is PublicationState.RETIRED

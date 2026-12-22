@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import os
 from threading import Barrier
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import text
@@ -15,6 +15,10 @@ from graphrag.audit import (
 )
 from graphrag.persistence.database import Role, local_pool
 from graphrag.persistence.lifecycle import LifecycleJournal
+
+
+# Known to both test processes in this single-use, disposable database.
+RESTART_ATTEMPT = UUID("302535f6-8972-4702-aba2-18a053b59d93")
 
 
 @pytest.fixture
@@ -106,7 +110,8 @@ def test_saturation_last(stores):
     with pytest.raises(AuditUnavailable):
         service.build_candidate(generate_initial_dataset(CONFIG), SPEC, expected_counts=COUNTS)
     assert not target.writes
-    assert service.reconcile_activation(key, expected_revision=0) is ActivationOutcome.CONFIRMED
+    assert service.reconcile_activation(
+        key, expected_revision=0, attempt_id=RESTART_ATTEMPT) is ActivationOutcome.CONFIRMED
     service.withdraw(expected_revision=1)
     assert service.selection().revision == 2 and service.current() is None
     with reader.connect() as conn:
