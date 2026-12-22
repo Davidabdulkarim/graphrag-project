@@ -50,6 +50,48 @@ def check_login_events():
     assert not any(r.kind in ("bind", "retrieval", "disclosure", "offline_step") for r in rows)
 
 
+def check_enterprise_events():
+    """Observe the client from a different process and restricted SQL account."""
+    with local_pool(Role.AUDIT_READER, os.environ["AUDIT_READER_PASSWORD"]) as reader, reader.connect() as conn:
+        rows = conn.exec_driver_sql("""
+            SELECT * FROM audit.activity WHERE configuration_version=7 AND policy_version=7
+            AND conversation_id IS NOT NULL
+        """).all()
+        first, second = conn.exec_driver_sql("""
+            SELECT publication_id FROM audit.lifecycle WHERE configuration_version=7 AND policy_version=7
+            AND kind='activate' AND completed AND outcome='success' ORDER BY revision
+        """).scalars()
+    assert len({r.conversation_id for r in rows}) == 1 and all(r.completed for r in rows)
+    assert sum(r.kind == "close" and r.outcome == "success" for r in rows) == 1
+    questions = [r for r in rows if r.kind == "question"]
+    # One additional attempt failed at admission during the writer outage.
+    assert len(questions) == len({q.request_id for q in questions}) == 6
+    prepared = []
+    denials = []
+    for q in questions:
+        events = [r for r in rows if r.request_id == q.request_id]
+        assert q.request_id and any(r.kind == "identity" and r.outcome == "success" for r in events)
+        assert all(r.publication_id in (None, q.publication_id) for r in events)
+        if q.outcome == "denied":
+            assert not any(r.kind == "retrieval" and r.outcome == "success" for r in events)
+            failure, = [r for r in events if r.kind in ("bind", "retrieval", "disclosure") and r.outcome == "denied"]
+            denials.append(failure.kind)
+            if failure.kind == "disclosure":
+                assert failure.reason == "no_approval"
+                assert not any(r.kind == "offline_step" and r.outcome == "success" for r in events)
+            continue
+        assert q.outcome in ("success", "partial")
+        reads = {r.operation for r in events if r.kind == "retrieval" and r.outcome == "success"}
+        assert reads == {"resolve_entity", "get_employee_skills"}
+        for kind in ("disclosure", "offline_step"):
+            assert sum(r.kind == kind and r.outcome == "success" for r in events) == 2
+        blocked = [r for r in events if r.kind == "release_blocked"]
+        assert len(blocked) <= 1 and all(r.outcome == "denied" and r.reason == "publication" for r in blocked)
+        prepared.append((q.publication_id, bool(blocked)))
+    assert len(prepared) == 3 and set(prepared) == {(first, False), (first, True), (second, False)}
+    assert sorted(denials) == ["bind", "disclosure", "retrieval"]
+
+
 def test_closed_activity(accounts):
     audit, writer, reader, delivery = accounts
     for engine, sql in (

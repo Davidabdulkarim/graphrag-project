@@ -20,7 +20,6 @@ from graphrag.local_login import CALLBACK, ISSUER, login
 from graphrag.persistence.activity import PostgresAuditJournal
 from graphrag.persistence.database import Role, local_pool
 from graphrag.synthetic_authority import Account, Mandate, SyntheticAuthority
-from test_enterprise_conversation import environment, script, unexpected
 
 READY = Path("/tmp/ready")
 RESUME = Path("/tmp/resume")
@@ -74,6 +73,8 @@ def navigate(browser, user, url):
 
 
 def check():
+    from test_enterprise_conversation import environment, script, unexpected
+
     start = clock()
     end = start + timedelta(minutes=5)
     accounts = tuple(Account(AuthenticatedPrincipal(

@@ -1,2 +1,4 @@
 **
 !scripts/persistence/check_login.py
+!scripts/persistence/enterprise_client.py
+!scripts/persistence/check_enterprise.py

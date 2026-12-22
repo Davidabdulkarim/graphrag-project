@@ -103,7 +103,8 @@ def test_replacement_failure_cleans_both_volume_configurations(monkeypatch, caps
             cleanup.append(env["GRAPH_B_VOLUME"])
         return Mock(stdout="")
 
-    def fail(compose, env):
+    def fail(compose, env, *, enterprise):
+        assert not enterprise
         env["GRAPH_B_VOLUME"] = "replacement-data"
         raise runner.RunnerError("replacement unavailable")
 

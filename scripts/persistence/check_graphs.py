@@ -23,6 +23,7 @@ def transition(step):
 def check():
     from contextlib import ExitStack
     from dataclasses import replace
+    from datetime import UTC, datetime, timedelta
     from unittest.mock import Mock
 
     import pytest
@@ -46,6 +47,11 @@ def check():
 
     if not __debug__:
         raise RuntimeError("Graph checks require assertions")
+    joined = os.environ.get("JOINED_TEST") == "1"
+    # Keep the deterministic dataset's business reference date. The new
+    # observation and publication must share the live login's UTC clock.
+    clock = (lambda: datetime.now(UTC)) if joined else (lambda: NOW)
+    start = clock()
     with ExitStack() as stack:
         stack.enter_context(_database_logging())
         def pool(role):
@@ -61,26 +67,27 @@ def check():
         first_generation, second_generation = a.generation(), b.generation()
         assert first_generation != second_generation
         settings = dict(namespace="wp74", schema_version=SPEC.schema_version, seed=SPEC.seed,
-                        lineage=SPEC.lineage, clock=lambda: NOW)
-        journal = LifecycleJournal(pool(Role.PUBLISHER), ConfigurationReference(7, 4))
+                        lineage=SPEC.lineage, clock=clock)
+        journal = LifecycleJournal(pool(Role.PUBLISHER), ConfigurationReference(7, 7 if joined else 4))
         audit = pool(Role.AUDIT_READER)
         reader = pool(Role.READER)
         controller = PostgresController(targets, audit=journal, **settings)
         source = PostgresSource(targets, engine=reader, **settings)
         activity = AuditRecorder(PostgresAuditJournal(pool(Role.AUDIT_WRITER)), journal.reference)
         graph = PublishedGraph(source, "wp74", SPEC.schema_version, activity)
-        spec = replace(SPEC, namespace="wp74", target_id="graph-a")
+        spec = replace(SPEC, namespace="wp74", target_id="graph-a",
+                       observed_at=start, valid_until=start + timedelta(hours=1))
         dataset = generate_initial_dataset(CONFIG)
         skill_ids = frozenset(x.skill_id for x in dataset.entities if isinstance(x, Skill))
         employee = "EMP-000001"
         subject = PrincipalId("synthetic", "worker")
         purpose = AccessPurpose.COLLABORATION
         principal = AuthenticatedPrincipal(subject, frozenset({BusinessRole.EMPLOYEE}),
-                                           NOW, spec.valid_until, employee)
-        context = RequestContext(ExecutionMode.ENTERPRISE, NOW, principal)
+                                           start, spec.valid_until, employee)
+        context = RequestContext(ExecutionMode.ENTERPRISE, start, principal)
         authority = Mock()
         authority.snapshot.return_value = AuthorizationFacts(
-            subject, purpose, NOW, spec.valid_until, NOW.date(), EmploymentStatus.ACTIVE,
+            subject, purpose, start, spec.valid_until, start.date(), EmploymentStatus.ACTIVE,
             namespace="wp74", directory=frozenset({employee}), skills=skill_ids,
         )
 
@@ -106,7 +113,7 @@ def check():
         with pytest.raises(PublicationError), a.writer(first_generation):
             pytest.fail("Published writer reopened")
         controller.activate(first.publication_id, expected_revision=0, attempt_id=uuid4())
-        pin = graph.bind(clock=lambda: NOW)
+        pin = graph.bind(clock=clock)
         before = read(pin)
         assert before
 
@@ -131,12 +138,14 @@ def check():
         ).publication
         assert second_generation == b.generation() and b.sealed(second_generation)
         assert read(pin) == before
+        if joined:
+            transition("publish")
         with pytest.raises(AccessDenied), pin.session():
             controller.activate(second.publication_id, expected_revision=1, attempt_id=uuid4())
         with pytest.raises(AccessDenied):
             pin.check()
         assert controller.publication(first.publication_id).state is PublicationState.RETIRED
-        fresh = graph.bind(clock=lambda: NOW)
+        fresh = graph.bind(clock=clock)
         after = read(fresh)
         assert fresh.generation == second_generation and after and after != before
         assert all(item.name.startswith("Changed ") for item in after)

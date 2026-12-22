@@ -10,8 +10,34 @@ from run_neo4j_integration import RunnerError, _docker, _integration_environment
 COMPOSE = Path(__file__).with_name("persistence").resolve() / "compose.yml"
 
 
-def check_graphs(compose, env):
-    """Only these three ordered host actions are possible. Never mount the Docker socket."""
+def check_enterprise(compose, publisher):
+    """Block release after a real answer is prepared, then switch the graph."""
+    compose(*publisher, "wait", "publish")
+    compose("up", "--wait", "enterprise")
+    client = ("exec", "-T", "enterprise", "python")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(compose, *client, "check_enterprise.py")
+        try:
+            compose(*client, "check_login.py", "wait")
+        except RunnerError:
+            worker.result(timeout=100)
+            raise
+        try:
+            compose(*publisher, "resume", "publish")
+            # B has been activated and read. Keep its original volume until
+            # the authenticated reader has finished its next question.
+            compose(*publisher, "wait", "replace")
+            compose(*client, "check_login.py", "resume")
+        except RunnerError:
+            compose(*client, "check_login.py", "abort")
+            raise
+        worker.result()
+    compose("run", "--rm", "--no-deps", "probe", "python", "-c",
+            "from check_audit import check_enterprise_events; check_enterprise_events()")
+
+
+def check_graphs(compose, env, *, enterprise=False):
+    """Only the host can change graph mode or volumes. Never mount the Docker socket."""
     compose("up", "--wait", "--wait-timeout", "100", "graph-a", "graph-b", "governance")
     recreate = ("up", "--wait", "--wait-timeout", "100", "--force-recreate", "--no-deps")
     execute = ("exec", "-T", "governance", "python", "check_graphs.py")
@@ -19,7 +45,10 @@ def check_graphs(compose, env):
         worker = pool.submit(compose, *execute)
         try:
             for step in ("a", "b", "replace"):
-                compose(*execute, "wait", step)
+                if step == "replace" and enterprise:
+                    check_enterprise(compose, execute)
+                else:
+                    compose(*execute, "wait", step)
                 if step == "replace":
                     # A new empty volume needs a first boot to create neo4j.
                     # Never start the original sealed B volume writable again.
@@ -35,7 +64,8 @@ def check_graphs(compose, env):
         except RunnerError:
             if not worker.done():
                 compose(*execute, "abort")
-            worker.result(timeout=15)
+            if not enterprise or worker.done():
+                worker.result(timeout=15)
             raise
         worker.result()
 
@@ -62,15 +92,15 @@ def check_login(compose):
         worker.result()
 
 
-def run(identity: bool, *, governance: bool = False) -> None:
+def run(identity: bool, *, governance: bool = False, enterprise: bool = False) -> None:
     env = _integration_environment()
     env["COMPOSE_DISABLE_ENV_FILE"] = "1"
     context = _local_context(env)
     with _isolated_builder(env, context):
-        _run_project(env, context, identity, governance)
+        _run_project(env, context, identity or enterprise, governance or enterprise, enterprise)
 
 
-def _run_project(env, context, identity, governance):
+def _run_project(env, context, identity, governance, enterprise):
     project = "graphrag-pg-" + secrets.token_hex(16)
     names = ("BOOTSTRAP", "MIGRATOR", "READER", "PUBLISHER", "INGESTION",
              "AUDIT_READER", "AUDIT_WRITER", "DELIVERY", "IDENTITY_ADMIN", "IDENTITY",
@@ -85,6 +115,8 @@ def _run_project(env, context, identity, governance):
         cmd = ["compose", "--file", str(COMPOSE), "--project-name", project]
         if governance:
             cmd.extend(["--file", str(COMPOSE.with_name("graphs.yml"))])
+        if enterprise:
+            cmd.extend(["--file", str(COMPOSE.with_name("enterprise.yml"))])
         if identity:
             cmd.extend(["--profile", "identity"])
         try:
@@ -121,7 +153,7 @@ def _run_project(env, context, identity, governance):
         compose("run", "--rm", "--no-deps", "migrate")
         compose("run", "--rm", "--no-deps", "probe")
         if governance:
-            check_graphs(compose, env)
+            check_graphs(compose, env, enterprise=enterprise)
         if identity:
             check_login(compose)
             compose("run", "--rm", "--no-deps", "probe", "python", "-c",
@@ -157,8 +189,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--identity", action="store_true", help="Exercise isolated Keycloak browser login")
     parser.add_argument("--governance", action="store_true", help="Exercise two disposable Neo4j Community stores")
+    parser.add_argument("--enterprise", action="store_true", help="Join synthetic browser, graph and audit scenarios")
     try:
         options = parser.parse_args()
-        run(options.identity, governance=options.governance)
+        run(options.identity, governance=options.governance, enterprise=options.enterprise)
     except RunnerError as exc:
         raise SystemExit(str(exc)) from None

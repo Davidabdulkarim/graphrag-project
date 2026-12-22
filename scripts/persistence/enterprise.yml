@@ -1,0 +1,26 @@
+# Only the disposable authenticated reader joins these three internal networks.
+services:
+  graph-a:
+    networks: [default, sealed]
+  graph-b:
+    networks: [default, sealed]
+  governance:
+    environment:
+      JOINED_TEST: "1"
+  enterprise:
+    image: ${COMPOSE_PROJECT_NAME}-login-test
+    pull_policy: never
+    command: ["sleep", "infinity"]
+    environment:
+      HOME: /tmp
+      CLIENT_PASSWORD: ${CLIENT_PASSWORD:?}
+      ALICE_PASSWORD: ${ALICE_PASSWORD:?}
+      GRAPH_A_PASSWORD: ${GRAPH_A_PASSWORD:?}
+      GRAPH_B_PASSWORD: ${GRAPH_B_PASSWORD:?}
+      READER_PASSWORD: ${READER_PASSWORD:?}
+      AUDIT_WRITER_PASSWORD: ${AUDIT_WRITER_PASSWORD:?}
+    networks: [login, login-audit, sealed]
+
+networks:
+  sealed:
+    internal: true

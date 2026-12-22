@@ -8,5 +8,5 @@ RUN apt-get update && apt-get install -y --no-install-recommends chromium \
     && python -m pip install --no-cache-dir playwright==1.56.0
 COPY --from=fixture /workspace/ ./
 RUN python -m pip install --no-cache-dir '.[identity,persistence,dev]'
-COPY scripts/persistence/check_login.py ./
+COPY scripts/persistence/check_login.py scripts/persistence/enterprise_client.py scripts/persistence/check_enterprise.py ./
 USER nobody
