@@ -21,6 +21,14 @@ from graphrag.publication import Publication, PublicationError, PublicationState
 from .lifecycle import LifecycleJournal
 
 
+@contextmanager
+def _storage_errors():
+    try:
+        yield
+    except SQLAlchemyError:
+        raise _PublicationStorageError() from None
+
+
 def _publication(row) -> Publication:
     fields = {name: row[name] for name in Publication.__dataclass_fields__}
     fields["state"] = State(fields["state"])
@@ -56,11 +64,8 @@ class PostgresSource:
 
     @contextmanager
     def _transaction(self):
-        try:
-            with self._engine.begin() as conn:
-                yield conn
-        except SQLAlchemyError:
-            raise _PublicationStorageError() from None
+        with _storage_errors(), self._engine.begin() as conn:
+            yield conn
 
     def _binding(self, row) -> _Binding:
         binding = self._bindings.get(row["target_id"])
@@ -254,7 +259,7 @@ class PostgresController(_BuildWorkflow, PostgresSource):
             raise PublicationError()
         with self._audit.record(Kind.RECONCILE, publication_id=publication_id) as event:
             event.finish(Outcome.UNKNOWN, Reason.PUBLICATION)
-            with self._transaction() as conn, _validation(event):
+            with _validation(event), self._transaction() as conn:
                 self._stream(conn)
                 row = self._build_row(conn, publication_id)
             if row["owner_event"] != owner_event or row["state"] not in ("building", "verifying"):
@@ -263,7 +268,8 @@ class PostgresController(_BuildWorkflow, PostgresSource):
             with _validation(event):
                 self._binding(row).check(sealed=True)
             with self._transaction() as conn:
-                self._stream(conn, lock=True)
+                with _validation(event), _storage_errors():
+                    self._stream(conn, lock=True)
                 _require_one(conn.execute(text("""
                     UPDATE publication.build SET state='failed', retryable=false
                     WHERE publication_id=:id AND owner_event=:owner AND state IN ('building','verifying')
@@ -284,7 +290,7 @@ class PostgresController(_BuildWorkflow, PostgresSource):
         with self._audit.record(Kind.ACTIVATE, publication_id=publication_id,
                                 expected_revision=expected_revision, attempt_id=attempt_id) as event:
             event.finish(Outcome.UNKNOWN, Reason.PUBLICATION)
-            with self._transaction() as conn, _validation(event):
+            with _validation(event), self._transaction() as conn:
                 stream = self._stream(conn)
                 row = self._build_row(conn, publication_id)
                 if stream is None or stream["revision"] != expected_revision or row["state"] != State.VERIFIED:
@@ -315,7 +321,9 @@ class PostgresController(_BuildWorkflow, PostgresSource):
         # No graph I/O under the stream lock. An exception on commit must leave
         # the admission unknown or the entire new revision and final event.
         with self._transaction() as conn:
-            with _validation(event):
+            # Translate locked reads before validation exits. Never include
+            # the following writes or their commit in this classification.
+            with _validation(event), _storage_errors():
                 stream = self._stream(conn, lock=True)
                 if stream is None or stream["revision"] != revision:
                     raise PublicationError()

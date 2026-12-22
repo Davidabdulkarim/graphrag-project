@@ -362,27 +362,39 @@ def test_selector_commit_boundary(scenario, stores, monkeypatch, committed):
             key, expected_revision=0, attempt_id=attempt) is ActivationOutcome.CONFLICT
 
 
-def test_activation_storage_error_is_not_a_denial(scenario, stores, monkeypatch):
+@pytest.mark.parametrize("operation,lookup,locked", [
+    ("activate", "_stream", False), ("activate", "_build_row", False),
+    ("activate", "_stream", True), ("activate", "_build_row", True),
+    ("quarantine", "_stream", False), ("quarantine", "_build_row", False),
+    ("reconcile", "_stream", False),
+])
+def test_read_only_storage_error_is_failed(scenario, stores, monkeypatch, operation, lookup, locked):
     controller, build, *_ = scenario
     key = build("a")
     service = controller()
+    original = getattr(service, lookup)
 
     def unavailable(*args, **kwargs):
-        raise SQLAlchemyError()
+        if kwargs.get("lock", False) != locked:
+            return original(*args, **kwargs)
+        raise SQLAlchemyError("private diagnostic")
 
-    monkeypatch.setattr(service, "_stream", unavailable)
+    monkeypatch.setattr(service, lookup, unavailable)
     attempt = uuid4()
-    with pytest.raises(PublicationError):
-        service.activate(key, expected_revision=0, attempt_id=attempt)
-    with pytest.raises(PublicationError):
-        service.reconcile_activation(key, expected_revision=0, attempt_id=attempt)
+    with pytest.raises(PublicationError) as failure:
+        if operation == "activate":
+            service.activate(key, expected_revision=0, attempt_id=attempt)
+        elif operation == "quarantine":
+            service.quarantine(key, owner_event=attempt)
+        else:
+            service.reconcile_activation(key, expected_revision=0, attempt_id=attempt)
+    assert "private" not in str(failure.value)
     with stores[1].connect() as conn:
-        assert conn.execute(text("""
-            SELECT outcome, reason FROM audit.lifecycle WHERE kind='reconcile' AND publication_id=:id
-        """), {"id": key}).one() == ("failed", "database")
-        assert conn.execute(text("""
-            SELECT outcome FROM audit.lifecycle WHERE kind='activate' AND publication_id=:id
-        """), {"id": key}).scalar_one() == "unknown"
+        result = conn.execute(text("""
+            SELECT outcome, reason FROM audit.lifecycle
+            WHERE kind=:kind AND publication_id=:id AND completed
+        """), {"id": key, "kind": "activate" if operation == "activate" else "reconcile"}).one()
+        assert result == ("failed", "database")
     assert controller().reconcile_activation(key, expected_revision=0, attempt_id=attempt) is ActivationOutcome.UNCHANGED
 
 
@@ -536,6 +548,25 @@ def test_abandoned_build_excludes_competitors(scenario, stores, monkeypatch, los
     with pytest.raises(PublicationError):
         controller().quarantine(key, owner_event=owner)
     target.pending = False
+    service = controller()
+    stream = service._stream
+
+    def lock_failure(conn, *, lock=False):
+        if lock:
+            raise SQLAlchemyError()
+        return stream(conn)
+
+    monkeypatch.setattr(service, "_stream", lock_failure)
+    with pytest.raises(PublicationError):
+        service.quarantine(key, owner_event=owner)
+    assert controller().interrupted() == (key, owner)
+    with stores[1].connect() as conn:
+        assert conn.execute(text("""
+            SELECT outcome, reason FROM audit.lifecycle
+            WHERE kind='reconcile' AND publication_id=:id AND completed ORDER BY outcome
+        """), {"id": key}).all() == [
+            ("denied", "publication"), ("denied", "publication"), ("failed", "database"),
+        ]
     controller().quarantine(key, owner_event=owner)
     assert controller().interrupted() is None
     assert controller().publication(key).state is State.FAILED
