@@ -11,7 +11,8 @@ closed and preserve ADR 0005, ADR 0006, ADR 0012 and ADR 0015.
 | Authority | Independent effective snapshot for this owner, purpose and namespace on the synthetic UTC day | Missing, conflicting, stale, revoked, late or expired evidence and rollover deny further use |
 | Conversation | Original owner may use the established control path with durable C3 events | Another authenticated owner may neither ask, reset nor close. No identity data in audit payloads or public failures |
 
-WP7.7 joins the synthetic answer path to the live graph. DR01–04 owner
+The [WP7.7 integration](enterprise-integration-acceptance.md) joins the
+synthetic answer path to the live graph. DR01–04 owner
 approval and V6 remain open.
 
 ## Reproduce

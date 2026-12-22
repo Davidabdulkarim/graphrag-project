@@ -285,3 +285,37 @@ database rejected reuse of the winning ID. Storage faults during rebuild
 lookup, verification and reconciliation now produce FAILED/DATABASE for
 the affected operation. The activation outage case retained UNKNOWN.
 This local evidence leaves formal verification and deployment gates open.
+
+## WP7.7 integrated synthetic client
+
+Starting from f18554e on 2026-12-22, the new `--enterprise` scenario
+connects the authenticated browser session to the actual published graph
+through EnterpriseConversation. See [ADR 0017](adr/0017-integrated-synthetic-conversation.md)
+and the [oracles and reproduction commands](enterprise-integration-acceptance.md).
+
+The existing final check prevented withdrawal from releasing evidence,
+but a new assertion reproduced an AUTHORITY reason for an invalidated
+publication. The release checks now share the publication binding's
+failure classification. The completed question and its separate denial
+retain their original correlation. The old expiry test now distinguishes
+publication expiry from principal and mandate expiry.
+
+The targeted suite passed 265 tests. The full
+`python -B -m pytest -q -rs -p no:cacheprovider -m "not neo4j_live" --tb=short`
+run passed 3013 tests, skipped six (two isolated Neo4j opt-ins and four
+POSIX signal cases) and deselected 101.
+
+The implementation recorded in 12dd91f passed
+`python -B scripts/run_persistence_integration.py --enterprise`.
+The authenticated conversation returned the permitted subset on A and
+the changed subset on B. The intervening prepared answer was blocked
+with reason PUBLICATION. A separate inspection probe confirmed the
+correlated journal events and denials for selector failure, authority
+timeout and unapproved disclosure. The writer outage prevented admission.
+The socket guard observed Keycloak and Bolt traffic and no unexpected
+Python connections. No provider SDK was loaded. The original account,
+graph replacement, PostgreSQL restart, delivery and cleanup checks passed.
+
+Keep acceptance PARTIAL. WP7.8, both V4 modes, independent V5 and
+deployment evidence including V6 remain open. No enterprise transport
+or production account was enabled.
