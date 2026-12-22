@@ -39,7 +39,16 @@ When the controller reports a retryable failure and all prerequisites hold, call
 
 ## Resolve an uncertain activation
 
-Call `controller.reconcile_activation(id, expected_revision=prior.revision)` on the same authoritative controller. Do not retry activation merely because a response was lost.
+For the offline controller call `controller.reconcile_activation(id, expected_revision=prior.revision)` on the same authoritative controller. Do not retry activation merely because a response was lost.
+
+For the [durable controller](adr/0013-durable-publication.md), generate a fresh
+`attempt_id = uuid4()` and persist it with the original selector revision,
+namespace and candidate ID in the trusted operator record **before** calling
+`controller.activate(id, expected_revision=prior.revision, attempt_id=attempt_id)`.
+On uncertainty call `controller.reconcile_activation(id, expected_revision=prior.revision, attempt_id=attempt_id)`
+with that exact record. Stop if it is missing. A different attempt can
+select the same publication. Wait for in-flight work to finish before
+considering a retry. Each approved new activation requires a new UUID.
 
 | Outcome | Interpretation and next step |
 | --- | --- |

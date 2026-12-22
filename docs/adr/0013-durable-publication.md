@@ -37,12 +37,29 @@ Lock the stream for selection changes, recheck the expected revision and
 candidate, retire the prior publication and advance the revision in one
 transaction with the final event. Withdrawal also advances the revision.
 Only the latest selector event ID is kept on the stream. Retain prior attempts
-in audit. On lost acknowledgement call reconcile_activation with the original
-publication ID and expected revision. Supply the original attempt ID when
-known to distinguish competing requests for the same publication. A changed
-revision or conflicting event requires investigation before any retry.
+in audit. The durable caller must generate a fresh UUID and retain it with
+the namespace, publication ID and expected revision before calling activate.
+Pass it as attempt_id to both activate and reconcile_activation. It becomes
+the activation event ID at admission. A duplicate cannot reserve another
+lifecycle event. Other event kinds retain internally generated IDs.
+Do not grant journal reads to recover an ID. If the caller has lost its own
+record, stop and escalate for authorized investigation.
+
+Only the matching attempt at the next revision with that publication still
+selected can be CONFIRMED. Without the attempt comparison two callers
+competing for the same candidate could both claim success. UNCHANGED is
+a point-in-time observation of the original revision and verified candidate.
+An in-flight attempt can still commit. Quiesce it before considering a
+separately approved retry with a new UUID. CONFLICT cannot establish
+whether an older selection briefly succeeded. The offline API is unchanged.
+
 Record deterministic validation refusals, including expiry, as denied.
-Keep database failures and uncertain commits distinct from these refusals.
+A failed read of the retired source or reconciliation state records
+FAILED/DATABASE. The storage exception retains the public PublicationError
+diagnostic. It carries a distinct internal type until classification.
+Classify a failed build once before finalization. Never infer rollback from
+an exception after transferring journal ownership to the SQL transaction.
+Preserve uncertain activation outcomes and reconcile by the original ID.
 
 PostgresSource reads the active view and checks the registered generation
 and seal around a fresh lookup. PublishedGraph still owns the question pin,

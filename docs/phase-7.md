@@ -63,7 +63,10 @@ From the repository root in PowerShell:
 ```
 
 The script uses a separate Compose file, a random project and disposable
-credentials. Keep Docker access trusted. Container environments can be
+credentials. Both image builds explicitly select the verified local context
+as builder in a new temporary Buildx directory. The runner ignores inherited
+Buildx and BuildKit settings and disables Compose Bake. Use a Compose version
+supporting `build --builder`. Keep Docker access trusted. Container environments can be
 inspected by Docker operators. No host ports are published. Pulling images
 and building the migration image require network access. The running services
 use internal networks. The original WP7.2 Keycloak check proved startup
@@ -246,3 +249,39 @@ Authority exports remain trusted synthetic inputs. Business decisions,
 real owner provenance, clock policy and identity operations need DR01–04
 evidence. The combined answer path belongs to WP7.7. Acceptance remains
 PARTIAL pending ADR 0011 verification and deployment review.
+
+## Post-WP7.6 review
+
+Starting from b018c2d on 2026-12-22, both offline builder tests failed
+before the fix with inherited remote builder configuration. They use a
+simulated Docker CLI. No repository context was sent to a remote builder.
+Both local runners now share environment filtering and an isolated Buildx
+store. The persistence runner explicitly selects the verified builder for
+the migration and browser images. A trusted local daemon and CLI remain
+prerequisites. Local builds still download dependencies.
+
+The PostgreSQL regression first demonstrated that the durable API could
+not accept a caller's ID. With the old API, concurrent activations of one
+candidate at revision zero both reconciled as CONFIRMED after simulated
+lost responses. The same run reproduced DENIED/PUBLICATION on an injected
+SQL failure during a rebuild lookup. See [ADR 0013](adr/0013-durable-publication.md)
+for the required durable API change and outcome distinctions. No schema
+change or additional inspection grant was needed.
+
+The WP7.3 targeted command plus test_persistence_runner.py,
+test_neo4j_integration_runner.py, test_durable_audit.py and
+test_community_target.py passed 411 cases with four POSIX skips.
+`python -B -m pytest -q -rs -p no:cacheprovider -m "not neo4j_live" --tb=short`
+passed 3008 tests, skipped six and deselected 101. The first combined run
+found an indentation error in the updated graph test outside offline
+collection. All scripts compiled after correcting that call.
+
+The corrected code recorded in 156615d passed
+`python -B scripts/run_persistence_integration.py --identity --governance`.
+Both local builds, graph replacement, browser login, restart and delivery
+checks passed with project cleanup. In the same-candidate race only the
+winning attempt returned CONFIRMED. The other returned CONFLICT. The
+database rejected reuse of the winning ID. Storage faults during rebuild
+lookup, verification and reconciliation now produce FAILED/DATABASE for
+the affected operation. The activation outage case retained UNKNOWN.
+This local evidence leaves formal verification and deployment gates open.
