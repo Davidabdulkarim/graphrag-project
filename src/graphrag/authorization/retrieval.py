@@ -257,10 +257,9 @@ class AuthorizedGraphRetriever:
                 request_id=self._context.request_id, publication_id=self._publication.publication_id,
                 purpose=self._purpose,
             ) as blocked:
+                blocked.finish(Outcome.DENIED, binding.release_denial(error))
                 if isinstance(error, _ResourceLimit):
-                    blocked.finish(Outcome.DENIED, Reason.RESOURCE_LIMIT)
                     raise
-                blocked.finish(Outcome.DENIED, Reason.PUBLICATION if binding._invalid.is_set() else Reason.AUTHORITY)
             raise AccessDenied() from None
         return result
 

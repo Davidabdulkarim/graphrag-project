@@ -83,6 +83,10 @@ def test_withdrawal_during_question_completion_prevents_release(monkeypatch):
         chat.ask(f"Skills of {EMP}?", unexpected, script=script(Op.SKILLS, EMP))
     assert chat._state.focus is None and chat.remaining_requests == 18
     assert journal.snapshot()[-1].kind == Kind.RELEASE_BLOCKED
+    assert journal.snapshot()[-1].reason == Reason.PUBLICATION
+    question, blocked = journal.snapshot()[-2:]
+    assert question.outcome is Outcome.SUCCESS and blocked.outcome is Outcome.DENIED
+    assert question.publication_id == blocked.publication_id and question.request_id == blocked.request_id
 
 
 def test_failed_final_completion_withholds_answer_and_discards_focus(monkeypatch):

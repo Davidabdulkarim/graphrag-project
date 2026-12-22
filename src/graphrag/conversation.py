@@ -231,6 +231,7 @@ class _Turn(chatbot.Chat):
         self.context = context
         self._audit = binding.graph.audit
         self._conversation_id = state.conversation_id
+        self.binding = binding
         self._publication_id = binding.publication.publication_id
         self._prior_focus = state.focus
         self.purpose = state.purpose
@@ -478,8 +479,7 @@ class EnterpriseConversation:
         except Exception as error:
             self._state = replace(self._state, focus=None)
             with turn._record(Kind.RELEASE_BLOCKED) as event:
-                event.finish(Outcome.DENIED, Reason.RESOURCE_LIMIT if isinstance(error, _ResourceLimit)
-                             else Reason.AUTHORITY)
+                event.finish(Outcome.DENIED, turn.binding.release_denial(error))
             raise
 
     def ask(self, text: str, reply: Callable[[str], str], *, script: OfflineScript) -> str:
