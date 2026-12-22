@@ -44,8 +44,8 @@ class SyntheticAuthority:
             row, = (r for r in rows if r.assignment.identity == identity)
             assignment = row.assignment
             now = self._clock()
-            if (row.enabled is not True or not assignment.employee_id or now.tzinfo is not UTC
-                    or not assignment.valid_from <= now < assignment.valid_until):
+            if (row.enabled is not True or not assignment.employee_id or not assignment.roles
+                    or now.tzinfo is not UTC or not assignment.valid_from <= now < assignment.valid_until):
                 raise ValueError()
             return assignment
         except Exception:

@@ -31,6 +31,7 @@ def source(accounts=(ACCOUNT,), mandates=(MANDATE,), clock=lambda: NOW):
 @pytest.mark.parametrize("accounts", [
     (), (ACCOUNT, ACCOUNT), (Account(EMPLOYEE, False),), (Account(EMPLOYEE, 1),),
     (Account(replace(EMPLOYEE, employee_id=None), True),),
+    (Account(replace(EMPLOYEE, roles=frozenset()), True),),
     (Account(replace(EMPLOYEE, identity=PrincipalId("other", "alice")), True),),
     (Account(replace(EMPLOYEE, valid_from=NOW + timedelta(seconds=1)), True),),
 ])
@@ -39,6 +40,13 @@ def test_account_eligibility(accounts):
         source(accounts).account(OWNER)
     with pytest.raises(AccessDenied):
         source(accounts).snapshot(CONTEXT, REQUEST)
+
+
+def test_matching_roleless_mandate_cannot_authorize():
+    empty = replace(EMPLOYEE, roles=frozenset())
+    authority = source((Account(empty, True),), (Mandate(empty, FACTS),))
+    with pytest.raises(AccessDenied):
+        authority.snapshot(replace(CONTEXT, principal=empty), REQUEST)
 
 
 @pytest.mark.parametrize("changes", [

@@ -2,6 +2,7 @@
 
 from base64 import urlsafe_b64encode
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 import json
@@ -20,6 +21,7 @@ from graphrag.audit import (
     AuditOutcome, AuditRecorder, AuditUnavailable, ConfigurationReference, InMemoryAuditJournal,
 )
 from graphrag.identity import AuthenticatedPrincipal, BusinessRole, IdentityError, PrincipalId
+from graphrag.synthetic_authority import Account, SyntheticAuthority
 
 
 @pytest.fixture(scope="module")
@@ -116,6 +118,28 @@ def test_bad_claims_never_open_session(flow, change):
         flow.login()
     assert "private" not in str(failure.value)
     assert flow.journal.snapshot()[0].outcome is AuditOutcome.DENIED
+    flow.http.close.assert_called_once()
+
+
+@pytest.mark.parametrize("revoked", [False, True])
+def test_signed_idp_role_cannot_replace_owner_roles(flow, revoked):
+    assigned = flow.authority.account.return_value
+    empty = replace(assigned, roles=frozenset())
+    accounts = Mock(return_value=(Account(assigned if revoked else empty, True),))
+    flow.authority = SyntheticAuthority(accounts, lambda: (), "synthetic", lambda: flow.now)
+    if revoked:
+        session = flow.login()
+        accounts.return_value = (Account(empty, True),)
+        with pytest.raises(IdentityError):
+            session.current_principal()
+        accounts.return_value = (Account(assigned, True),)
+        with pytest.raises(IdentityError):
+            session.current_principal()
+        assert flow.journal.snapshot()[0].outcome is AuditOutcome.SUCCESS
+    else:
+        with pytest.raises(IdentityError):
+            flow.login()
+        assert flow.journal.snapshot()[0].outcome is AuditOutcome.DENIED
     flow.http.close.assert_called_once()
 
 
