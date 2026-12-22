@@ -319,3 +319,14 @@ graph replacement, PostgreSQL restart, delivery and cleanup checks passed.
 Keep acceptance PARTIAL. WP7.8, both V4 modes, independent V5 and
 deployment evidence including V6 remain open. No enterprise transport
 or production account was enabled.
+
+## WP7.8 verification handoff
+
+The [verification record](phase-7-verification.md) pins the implementation,
+maps SV01–16 to DR01–13 and records the targeted V1–V3 evidence. It covers
+the OIDC response limit correction, previous review findings and additional
+transaction, audit and answer release failure drills.
+
+Phase 7 remains PARTIAL. The owners retain manual full regression, both
+isolated V4 runs and independent V5 review. Deployment remains blocked
+pending V6 evidence and explicit approval.

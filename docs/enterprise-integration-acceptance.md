@@ -37,7 +37,7 @@ are internal. See [ADR 0017](adr/0017-integrated-synthetic-conversation.md).
 
 The application checks the answer in memory. The inspection probe reads
 only the matching synthetic configuration and conversation events. The
-sequence below covers seven attempts in one authenticated conversation.
+sequence below covers eight attempts in one authenticated conversation.
 
 | Attempt | Expected effect |
 | --- | --- |
@@ -46,14 +46,15 @@ sequence below covers seven attempts in one authenticated conversation.
 | Selector SQL fault | Binding denial before a successful read or charge |
 | Simulated external destination | No approval. Deny disclosure before a successful offline step or charge |
 | Authority timeout | Deny retrieval without reusing the prior successful decision |
+| Active deadline after preparation | Advance only the elapsed question clock by 60 seconds. Keep both charged steps and deny release for resource exhaustion. Clear focus |
 | Switch after preparing another answer on A | Preserve the prepared question and record a correlated release denial for publication change. Discard focus |
 | Fresh skills on B | Only the two approved changed skills, with fresh evidence and no original names |
 
 The SQL and authority faults are injected in the client process. They do
 not require stopping shared services. The graph switch uses a real selector
-transaction in the independent publisher. Require six distinct admitted
-request IDs, two successful publication revisions, the three prepared
-questions and one blocked release. The later WP7.6 browser scenario also
+transaction in the independent publisher. Require seven distinct admitted
+request IDs, two successful publication revisions, four prepared
+questions and two distinct blocked releases. The later WP7.6 browser scenario also
 checks account disablement and cross-owner denial. Restart and outbox
 checks compare all completed IDs with the receiver.
 
