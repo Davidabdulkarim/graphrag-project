@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import event, text
-from sqlalchemy.exc import ProgrammingError, SQLAlchemyError
+from sqlalchemy.exc import ProgrammingError, SQLAlchemyError, TimeoutError as PoolTimeout
 
 from check_lifecycle import RESTART_ATTEMPT, stores
 from test_audit import recorder
@@ -396,6 +396,84 @@ def test_read_only_storage_error_is_failed(scenario, stores, monkeypatch, operat
         """), {"id": key, "kind": "activate" if operation == "activate" else "reconcile"}).one()
         assert result == ("failed", "database")
     assert controller().reconcile_activation(key, expected_revision=0, attempt_id=attempt) is ActivationOutcome.UNCHANGED
+
+
+@pytest.mark.parametrize("operation", ["activate", "withdraw", "quarantine", "invalidate"])
+def test_change_transaction_boundary(scenario, stores, monkeypatch, operation):
+    controller, build, targets, params, _ = scenario
+    journal, reader, _ = stores
+    engine = journal.engine
+    service = controller()
+    if operation == "quarantine":
+        def crash(*args):
+            raise SystemExit()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(PostgresController, "_finish_build", crash)
+            with pytest.raises(SystemExit):
+                build("a")
+        key, owner = service.interrupted()
+    else:
+        key = build("a")
+        if operation == "withdraw":
+            service.activate(key, expected_revision=0, attempt_id=uuid4())
+        elif operation == "invalidate":
+            targets[params["namespace"] + "a"].identity = uuid4()
+
+    def records():
+        with reader.connect() as conn:
+            return set(conn.exec_driver_sql(
+                "SELECT event_id, kind, completed, outcome, reason FROM audit.lifecycle"
+            ))
+
+    before = service.selection(), service.publication(key), service.interrupted()
+    # Admission and (except withdrawal) one read precede the change transaction.
+    change = 2 if operation == "withdraw" else 3
+    observed = {}
+    for point in ("checkout", "begin", "write"):
+        previous = records()
+        calls = writes = 0
+        target, method = (engine, "connect") if point == "checkout" else (engine.dialect, "do_begin")
+        original = getattr(target, method)
+
+        def open_transaction(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == change and point != "write":
+                raise PoolTimeout("private checkout") if point == "checkout" else SQLAlchemyError("private begin")
+            return original(*args, **kwargs)
+
+        def written(conn, cursor, statement, params, context, many):
+            nonlocal writes
+            if statement.strip().startswith("UPDATE publication."):
+                writes += 1
+                raise SQLAlchemyError("private write")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(target, method, open_transaction)
+            event.listen(engine, "after_cursor_execute", written)
+            try:
+                with pytest.raises(PublicationError) as failure:
+                    if operation == "withdraw":
+                        service.withdraw(expected_revision=1)
+                    elif operation == "quarantine":
+                        service.quarantine(key, owner_event=owner)
+                    else:
+                        service.activate(key, expected_revision=0, attempt_id=uuid4())
+            finally:
+                event.remove(engine, "after_cursor_execute", written)
+        assert "private" not in str(failure.value)
+        assert writes == int(point == "write") and engine.pool.checkedout() == 0
+        assert (service.selection(), service.publication(key), service.interrupted()) == before
+        record, = records() - previous
+        assert record.completed and record.kind == {
+            "invalidate": "activate", "quarantine": "reconcile",
+        }.get(operation, operation)
+        observed[point] = (record.outcome, record.reason)
+    assert observed == {
+        "checkout": ("failed", "database"), "begin": ("failed", "database"),
+        "write": ("unknown", "publication"),
+    }
 
 
 def test_replacement_and_replay(scenario):

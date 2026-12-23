@@ -1,7 +1,7 @@
 """PostgreSQL selector for trusted synthetic target adapters (ADR 0013)."""
 
 from collections.abc import Callable, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
 from datetime import datetime
 from uuid import UUID
@@ -116,6 +116,15 @@ class PostgresController(_BuildWorkflow, PostgresSource):
             raise PublicationError()
         super().__init__(targets, engine=audit.engine, **settings)
         self._audit = audit
+
+    @contextmanager
+    def _change_transaction(self, event):
+        # Checkout and BEGIN cannot have changed publication state. Keep the
+        # transaction open past validation so writes and COMMIT stay uncertain.
+        with ExitStack() as transaction:
+            with _validation(event):
+                conn = transaction.enter_context(self._transaction())
+            yield conn
 
     def _stream(self, conn, *, lock=False):
         query = "SELECT * FROM publication.stream WHERE namespace=:ns"
@@ -267,7 +276,7 @@ class PostgresController(_BuildWorkflow, PostgresSource):
                 raise PublicationError()
             with _validation(event):
                 self._binding(row).check(sealed=True)
-            with self._transaction() as conn:
+            with self._change_transaction(event) as conn:
                 with _validation(event), _storage_errors():
                     self._stream(conn, lock=True)
                 _require_one(conn.execute(text("""
@@ -300,7 +309,7 @@ class PostgresController(_BuildWorkflow, PostgresSource):
                 self._binding(row).check(sealed=True)
             except PublicationError:
                 # A failed continuity check permanently consumes the verification.
-                with self._transaction() as conn:
+                with self._change_transaction(event) as conn:
                     conn.execute(text("""
                         UPDATE publication.build SET state='failed',verified_at=NULL
                         WHERE publication_id=:id AND state='verified'
@@ -320,7 +329,7 @@ class PostgresController(_BuildWorkflow, PostgresSource):
     def _select(self, pub, revision, event):
         # No graph I/O under the stream lock. An exception on commit must leave
         # the admission unknown or the entire new revision and final event.
-        with self._transaction() as conn:
+        with self._change_transaction(event) as conn:
             # Translate locked reads before validation exits. Never include
             # the following writes or their commit in this classification.
             with _validation(event), _storage_errors():
