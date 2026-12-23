@@ -2,20 +2,74 @@
 
 ## ADR 0011 assessment
 
-On 2026-12-23 the owner supplied the manual results and independent
-follow-up for `d9f0f613b9667fd066e9f844df376304eb721220`. The clean
-recording baseline `e92c339efb9b5e6b057421e7f54b57f22b7bed23` differs
-only in this file and phase-7.md. WP7.8 started at aa59d3e.
+**Phase 7 and WP7.8 accepted and closed on 2026-12-23 for synthetic
+offline use under [ADR 0011](adr/0011-independent-security-verification.md).**
+Enterprise activation remains blocked. The independent reviewer approved
+the whole candidate. The owner accepted all eleven limitations below.
+The manual results and separate logged runs cover the required checks.
+The original manual run metadata remains incomplete as described below.
 
-**Offline acceptance remains PARTIAL under
-[ADR 0011](adr/0011-independent-security-verification.md).** The manual
-regression and V4 checks passed. Both reported P2 findings are closed.
-The independent decision explicitly approves the correction for continued
-verification. Phase-wide closure still requires a V5 disposition covering
-baseline controls, the full delta, test oracles and omissions, and explicit
-owner acceptance of the residual limitations below. No new defect was
-reported. Enterprise activation remains blocked pending V6 and a separate
-owner release decision.
+| Revision | Scope |
+| --- | --- |
+| `9a3ccb3b27c0488e20bc7d7469caa05d1a2c47ba` | Accepted Phase 6 candidate |
+| `5fee3e8455cd254ae7ab92f70c67d4b588abf0ff` | Phase 7 baseline. WP7.8 started at aa59d3e |
+| `d9f0f613b9667fd066e9f844df376304eb721220` | Accepted implementation. 36 commits and 69 changed files from the Phase 7 baseline |
+| `eb6e55fccc7709bff7eadb9b73417599f43ca6bc` | V5 review HEAD and supplementary run revision. Only phase-7.md and phase-7-verification.md differ from the candidate |
+
+| Gate | Decision and basis |
+| --- | --- |
+| V1–V3 | VERIFIED within the synthetic scope. Implementer review, deterministic tests and real local integration with injected faults |
+| Manual full regression | VERIFIED by owner report, corroborated by the supplementary run |
+| V4 | VERIFIED for the applicable database controls in both isolated modes |
+| V5 | VERIFIED by independent review of the baseline and full delta |
+| Traceability | Supplementary run evidence recorded. Original manual metadata PARTIAL |
+| Residual limitations | All eleven explicitly accepted by the owner for offline use only |
+| V6 | DEPLOYMENT_REQUIRED across DR01–13. Separate owner approval and release decision required |
+
+### Independent V5 decision
+
+A fresh session reviewed WP7.1–7.8, ADRs 0012–0017, prior corrections,
+expected outcomes and omissions. SV01–16 are VERIFIED at V5 within the
+scope of the [control mapping](#coverage-and-open-boundaries). SV09–10
+cover local Community isolation and SV14 covers functional limits.
+The reviewer checked policy-derived expectations for five subjects across
+13 operations, field projections, denied reads, activation races, commit
+recovery, release blocking and audit saturation. No circular oracle,
+new P0–P2 finding or reason to reopen a prior finding was identified.
+All thirteen reviewed findings remain closed, including the migration
+limitation below. No repeat V5 is required for this documentation change.
+
+The reviewer reported 723 cases in 21 modules on Windows with the host
+versions listed below, Python `-B`, plugin autoload disabled and
+`pytest.main` with `-s -q -rs -p no:cacheprovider --tb=short`. Under a
+process write guard 721 passed, zero skipped and zero deselected. Two
+stopped at temporary Buildx directory creation.
+
+* `tests/test_community_target.py::test_replacement_failure_cleans_both_volume_configurations`
+* `tests/test_persistence.py::test_repeated_upgrade_requires_successful_probe`
+
+Both passed separately with a simulated temporary directory. This verified
+control flow and cleanup calls only. The reviewer did not repeat the full
+regression, Docker or mutation runs. The earlier 1,090 supplementary passes,
+12 mutation detections and all targeted selections are outside the total.
+
+### Owner acceptance of residual limitations
+
+The owner explicitly approved the following scope on 2026-12-23.
+
+| # | Limitation | Accepted disposition |
+| --- | --- | --- |
+| 1 | H1/H2 HR functions | DEFERRED |
+| 2 | A1 operational status API | DEFERRED |
+| 3 | B02 timing variation | Open, accepted offline only |
+| 4 | Neo4j Community | Local verification only. Licensed account separation, irreversible sealing and physical continuity require V6 |
+| 5 | Synthetic identities and mandates | Offline fixtures only |
+| 6 | Keycloak over HTTP | Isolated test network only |
+| 7 | Shared audit capacity of 256 admissions | Bounded tests only. Retain saturation and loss accounting |
+| 8 | Verification timestamps erased before migration 0004 | Historical reconstruction remains limited |
+| 9 | Limited observation of external network calls | Accepted only under test isolation |
+| 10 | No real external model transport | Deliberate scope boundary |
+| 11 | Production load, network partitions and failover | DEPLOYMENT_REQUIRED |
 
 ### Owner-reported manual results
 
@@ -31,8 +85,47 @@ database controls only. Enterprise integration and independent review are
 separate pass decisions. The 973 targeted implementer passes are excluded
 from the total. The owner supplied summaries without per-run SHAs, exact
 commands, environments, skip counts, warnings or cleanup logs. Unreported
-details remain unknown. Commands below document reproduction. This
-documentation update did not rerun the suites.
+details remain unknown. The following fresh executions provide separate
+run metadata for the same code. They do not reconstruct the owner's logs.
+
+### Supplementary execution record
+
+On 2026-12-23 all three commands in [Reproduction](#reproduction) ran at
+`eb6e55fccc7709bff7eadb9b73417599f43ca6bc` in the clean working tree
+before this edit. Git status remained clean and both baseline-to-candidate
+and baseline-to-HEAD diff checks passed. The host used the Windows project
+environment listed below. Both isolated runners reported Linux, Python
+3.11.18, pytest 8.4.2 and pluggy 1.7.0. Compose specifies Neo4j
+5.26.34 Community. Exact resolved image digests were not captured.
+
+| Execution | Passed | Skipped | Deselected | pytest time | Exit | Cleanup |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Offline | 3,024 | 6 | 101 | 79.79 s | 0 | No Docker project |
+| V4 constrained | 95 | 0 | 27 | 49.92 s | 0 | Confirmed |
+| V4 unconstrained | 14 | 0 | 89 | 9.68 s | 0 | Confirmed |
+
+No warnings appeared in the captured summaries. Two module-level skips
+required isolated Neo4j opt-in for node and relationship ingestion. Both
+modules ran in constrained mode. Four POSIX SIGTERM cases remain untested
+on Windows. The mode filters select different test populations. These
+repeats corroborate the 3,133 passes and are counted only once.
+
+Sanitized console excerpts from the three supplementary runs follow.
+
+```text
+SKIPPED [1] tests\integration\test_node_ingestion_neo4j.py:38: requires explicit opt-in and isolated test-only Neo4j settings
+SKIPPED [1] tests\integration\test_relationship_ingestion_neo4j.py:50: requires explicit opt-in and isolated test-only Neo4j settings
+SKIPPED [4] tests\test_neo4j_integration_runner.py:319: POSIX SIGTERM cancellation
+3024 passed, 6 skipped, 101 deselected in 79.79s (0:01:19)
+Neo4j integration project: graphrag-neo4j-c2c97c78b26b5805d5ddfcd5673ca918
+====================== 95 passed, 27 deselected in 49.92s ======================
+Verified 95 passing live Neo4j tests.
+Live Neo4j verification and cleanup succeeded (constrained).
+Neo4j integration project: graphrag-neo4j-a9dea04d6f5d052f2d4b3f2b8f005ff9
+====================== 14 passed, 89 deselected in 9.68s =======================
+Verified 14 passing live Neo4j tests.
+Live Neo4j verification and cleanup succeeded (unconstrained).
+```
 
 ### Independent follow-up
 
@@ -69,7 +162,7 @@ Read this delta with the [Phase 6 control inventory](security-verification.md),
 its [acceptance record](security-phase-6-acceptance.md) and the
 [Phase 7 decision log](phase-7.md). Phase 6 acceptance applies only to
 that baseline. Keep H1, H2 and A1 deferred and B02 timing variation open.
-Status for Phase 7 as a whole is PARTIAL. Every deployment row remains
+The offline decision leaves every deployment row
 [DEPLOYMENT_REQUIRED](enterprise-deployment-readiness.md).
 
 | Controls | Implementer checks and failure oracle | Remaining deployment evidence |
@@ -145,7 +238,7 @@ The owner's follow-up accepted 96c48c8 and marked 133c844 PARTIAL.
 The previous candidate `133c844ec1226b1857160708fa457a71892fb975` passed
 973 targeted cases and the joined scenario but missed change transaction
 startup. The earlier 6493a22 passed 969 targeted cases and the joined scenario.
-Verify clean status again at the pinned revision for acceptance.
+The clean supplementary run revision and its delta are recorded above.
 
 ### Review corrections
 
@@ -221,10 +314,14 @@ The Docker checks used the repository's isolated integration environment.
 * V1 self-review identified the buffered OIDC response path described above.
   The shared reader covers token exchange, signing keys and introspection.
 * V2 targeted regression passed 973 cases. Four POSIX signal cases in
-  test_neo4j_integration_runner.py were skipped on Windows.
+  test_neo4j_integration_runner.py were skipped on Windows. The candidate
+  run reported `973 passed, 4 skipped in 20.41s` and exited with code 0.
 * V3 integration passed, including migrations, browser login, graph switch,
   both blocked releases, selector recovery, admission pressure, restart,
-  delivery and cleanup. The commit exception and clock advance were injected.
+  delivery and cleanup. The candidate run for project
+  `graphrag-pg-1f40d9c25ced13b20c3b0fe3df20f226` reported
+  `Persistence integration passed.` and exited with code 0.
+  The commit exception and clock advance were injected.
   Network partitions, production load and failover remain unverified.
 
 See the [current assessment](#adr-0011-assessment) for the owner's

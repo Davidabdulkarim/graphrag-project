@@ -1,6 +1,9 @@
 # Phase 7 – Enterprise infrastructure and integration
 
 [ADR 0012](adr/0012-enterprise-infrastructure.md) governs this work.
+**Phase 7 closed on 2026-12-23 for synthetic offline use.** The
+[final decision](phase-7-verification.md#adr-0011-assessment) supersedes
+the interim dispositions in this work log.
 Acceptance covers a synthetic local browser client and real local infrastructure.
 [Deployment approval](enterprise-deployment-readiness.md) remains blocked.
 Record separate permit and denial oracles before implementing each adapter.
@@ -332,8 +335,14 @@ The [ADR 0011 assessment](phase-7-verification.md#adr-0011-assessment)
 supersedes the interim status reports above. The owners reported 3,024
 offline passes, 95 constrained and 14 unconstrained Neo4j passes,
 plus successful enterprise integration. Both P2 findings are closed.
-Offline acceptance remains PARTIAL pending a phase-wide V5 decision and
-explicit acceptance of residual limitations. V6 remains DEPLOYMENT_REQUIRED.
+The independent V5 reviewer approved WP7.1–7.8 and SV01–16 within the
+synthetic scope on `d9f0f613b9667fd066e9f844df376304eb721220`. The owner
+explicitly accepted [all eleven limitations](phase-7-verification.md#owner-acceptance-of-residual-limitations).
+[Logged supplementary runs](phase-7-verification.md#supplementary-execution-record)
+on documentation-only successor eb6e55f reproduced the three counts and
+confirmed both isolated cleanups. Original per-run owner metadata remains
+incomplete. WP7.8 and Phase 7 are closed for offline use. V6 remains
+DEPLOYMENT_REQUIRED and production activation is blocked.
 
 ### WP7.8 review corrections
 
@@ -343,7 +352,7 @@ This supersedes the earlier requirement to expect UNKNOWN on an initial
 activation lookup. Preserve uncertainty across the mutation boundary.
 Synthetic account eligibility now requires a nonempty owner role assignment.
 Use the revised [candidate and evidence](phase-7-verification.md#candidate-and-implementer-evidence)
-for the remaining acceptance checks.
+for the final acceptance checks.
 
 The independent follow-up accepted the role correction and identified a
 remaining gap before locked reads. Commit 2c5c1a4 includes connection
