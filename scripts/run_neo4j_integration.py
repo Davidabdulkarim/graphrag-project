@@ -1,6 +1,7 @@
 """Run the marked Neo4j integration tests in a disposable local Compose project."""
 
 import argparse
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import re
@@ -175,7 +176,7 @@ def _local_context(env: dict[str, str]) -> str:
     if env.get("DOCKER_HOST"):
         raise RunnerError("Unset DOCKER_HOST and select a local Docker context.")
     context = _docker(["context", "show"], env).stdout.strip()
-    if not re.fullmatch(r"[a-zA-Z0-9._-]+", context):
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", context):
         raise RunnerError("Docker did not return a valid context name.")
     host = _docker(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}", context], env).stdout.strip()
     if not (host.startswith("unix:///") or host.lower().startswith("npipe:////./pipe/")):
@@ -246,20 +247,30 @@ class ComposeRun:
             raise RunnerError("The integration project still has Docker resources.")
 
 
-def _execute(argv: list[str], args: argparse.Namespace) -> int:
-    env = {
+def _integration_environment() -> dict[str, str]:
+    return {
         key: value for key, value in os.environ.items()
-        if not key.upper().startswith(("BUILDX_", "COMPOSE_", "GRAPHRAG_TEST_", "NEO4J_", "PYTEST_"))
+        if not key.upper().startswith(("BUILDX_", "BUILDKIT_", "COMPOSE_", "GRAPHRAG_TEST_", "NEO4J_", "PYTEST_"))
         and key.upper() not in {"DOCKER_BUILDKIT", "GRAPHRAG_RUN_NEO4J_INTEGRATION", "OPENAI_API_KEY"}
     }
-    password = secrets.token_hex(24)
-    env.update(COMPOSE_DISABLE_ENV_FILE="1", GRAPHRAG_TEST_NEO4J_PASSWORD=password)
-    context = _local_context(env)
+
+
+@contextmanager
+def _isolated_builder(env, context):
     # An empty Buildx store prevents a saved builder from shadowing the context name.
     with tempfile.TemporaryDirectory(prefix="graphrag-buildx-", ignore_cleanup_errors=True) as buildx_config:
         env.update(
             DOCKER_BUILDKIT="1", COMPOSE_BAKE="false", BUILDX_BUILDER=context, BUILDX_CONFIG=buildx_config,
         )
+        yield
+
+
+def _execute(argv: list[str], args: argparse.Namespace) -> int:
+    env = _integration_environment()
+    password = secrets.token_hex(24)
+    env.update(COMPOSE_DISABLE_ENV_FILE="1", GRAPHRAG_TEST_NEO4J_PASSWORD=password)
+    context = _local_context(env)
+    with _isolated_builder(env, context):
         run = ComposeRun(context, env)
         print(f"Neo4j integration project: {run.project}", flush=True)
         # Pulling the shared database image creates no project-owned resources.

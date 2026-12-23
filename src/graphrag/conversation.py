@@ -231,6 +231,7 @@ class _Turn(chatbot.Chat):
         self.context = context
         self._audit = binding.graph.audit
         self._conversation_id = state.conversation_id
+        self.binding = binding
         self._publication_id = binding.publication.publication_id
         self._prior_focus = state.focus
         self.purpose = state.purpose
@@ -391,6 +392,7 @@ class EnterpriseConversation:
         self._clock = clock
         self._dependencies = (graph, authority, classify, approval)
         self._lock = Lock()
+        self._busy = False
         self._audit = graph.audit
         conversation_id = uuid4()
         with _public_errors():
@@ -419,8 +421,11 @@ class EnterpriseConversation:
 
     @contextmanager
     def _owned(self, kind):
-        if not self._lock.acquire(blocking=False):
-            raise ConversationError("Conversation is busy.")
+        # Reserve exclusive ownership, then release the mutex before journal I/O.
+        with self._lock:
+            if self._busy:
+                raise ConversationError("Conversation is busy.")
+            self._busy = True
         try:
             with _public_errors(), ExitStack() as release:
                 if self._identity is None:
@@ -454,7 +459,8 @@ class EnterpriseConversation:
                     if kind is not Kind.QUESTION:
                         event.finish(Outcome.SUCCESS)
         finally:
-            self._lock.release()
+            with self._lock:
+                self._busy = False
 
     def reset(self):
         with self._owned(Kind.RESET):
@@ -473,8 +479,7 @@ class EnterpriseConversation:
         except Exception as error:
             self._state = replace(self._state, focus=None)
             with turn._record(Kind.RELEASE_BLOCKED) as event:
-                event.finish(Outcome.DENIED, Reason.RESOURCE_LIMIT if isinstance(error, _ResourceLimit)
-                             else Reason.AUTHORITY)
+                event.finish(Outcome.DENIED, turn.binding.release_denial(error))
             raise
 
     def ask(self, text: str, reply: Callable[[str], str], *, script: OfflineScript) -> str:
@@ -507,7 +512,14 @@ class EnterpriseConversation:
                 output = turn.run(text, reply)
                 focus = _Focus(turn.focus[0], publication.publication_id, publication.namespace) if turn.focus else None
                 event.finish(Outcome.PARTIAL if output.startswith(chatbot._PARTIAL_PREFIX) else Outcome.SUCCESS)
-                release.callback(self._confirm_delivery, turn)
+                def release_answer(error_type, error, traceback):
+                    if error_type is not None:
+                        # The journal failed after the question staged its new focus.
+                        self._state = replace(self._state, focus=None)
+                        return
+                    self._confirm_delivery(turn)
+
+                release.push(release_answer)
                 return output
             except (AccessDenied, AuditUnavailable):
                 focus = None

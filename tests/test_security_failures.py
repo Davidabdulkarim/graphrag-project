@@ -70,7 +70,8 @@ def test_policy_work_outlasts_grant_after_audit(monkeypatch, expires):
     else:
         assert chat.remaining_requests == 18
         assert events[-2].kind == Kind.QUESTION and events[-2].outcome == AuditOutcome.SUCCESS
-        assert events[-1].kind == Kind.RELEASE_BLOCKED and events[-1].reason == AuditReason.AUTHORITY
+        expected = AuditReason.PUBLICATION if expires == "publication" else AuditReason.AUTHORITY
+        assert events[-1].kind == Kind.RELEASE_BLOCKED and events[-1].reason == expected
 
 
 @pytest.mark.parametrize("expires", ["principal", "facts"])

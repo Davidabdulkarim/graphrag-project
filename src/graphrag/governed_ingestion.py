@@ -1,7 +1,7 @@
-"""Process-local publication controller for trusted synthetic integrations."""
+"""Shared build workflow and process-local controller for trusted synthetic integrations."""
 
 from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from enum import Enum
@@ -162,7 +162,191 @@ def _safe_failure(exc: DatasetIngestionError) -> DatasetIngestionError:
     )
 
 
-class OfflineController:
+class _PublicationStorageError(PublicationError):
+    """Keep the public diagnostic while distinguishing unavailable storage internally."""
+
+
+@contextmanager
+def _validation(event):
+    """Use only for validation and read-only lookups, never an uncertain mutation."""
+    try:
+        yield
+    except _PublicationStorageError:
+        event.finish(Outcome.FAILED, Reason.DATABASE)
+        raise
+    except PublicationError:
+        event.finish(Outcome.DENIED, Reason.PUBLICATION)
+        raise
+
+
+class _BuildWorkflow:
+    """Shared preflight, ingestion, seal and exact reconciliation for both stores."""
+
+    @staticmethod
+    def _validate_change(publication_id, revision):
+        if (type(publication_id) is not UUID or not publication_id.int
+                or type(revision) is not int or revision < 0):
+            raise PublicationError()
+
+    def build_candidate(self, dataset: SyntheticDataset, spec: BuildSpec, *,
+                        expected_counts: dict[str, int], batch_size: int = 500) -> Candidate:
+        return self._run(dataset, spec, expected_counts, batch_size)
+
+    def replay_candidate(self, publication_id: UUID, dataset: SyntheticDataset, spec: BuildSpec, *,
+                         expected_counts: dict[str, int], batch_size: int = 500) -> Candidate:
+        if type(publication_id) is not UUID or not publication_id.int:
+            raise PublicationError()
+        return self._run(dataset, spec, expected_counts, batch_size, replay_id=publication_id)
+
+    def rebuild_retired(self, publication_id: UUID, target_id: str, dataset: SyntheticDataset, *,
+                        expected_counts: dict[str, int], batch_size: int = 500) -> Candidate:
+        """Rebuild approved content on a new target with its original source deadline."""
+        if type(publication_id) is not UUID or not publication_id.int:
+            raise PublicationError()
+        with self._audit.record(Kind.REBUILD, previous_id=publication_id) as event:
+            with _validation(event):
+                old = self.publication(publication_id)
+                if old.state is not State.RETIRED:
+                    raise PublicationError()
+            spec = BuildSpec(target_id=target_id, namespace=old.namespace, schema_version=old.schema_version,
+                             seed=self._source[2], lineage=self._source[3], reference_date=old.reference_date,
+                             observed_at=old.observed_at, valid_until=old.valid_until)
+            return self._attempt(event, dataset, spec, expected_counts, batch_size, None, old.input_sha256)
+
+    def _run(self, dataset: SyntheticDataset, spec: BuildSpec, counts: dict[str, int],
+             batch_size: int, *, replay_id: UUID | None = None) -> Candidate:
+        kind = Kind.REPLAY if replay_id else Kind.BUILD
+        with self._audit.record(kind, publication_id=replay_id) as event:
+            return self._attempt(event, dataset, spec, counts, batch_size, replay_id, None)
+
+    def _attempt(self, event, dataset, spec, counts, batch_size, replay_id, original_digest):
+        # Reserve both outcomes before opening a writer. Early failures skip verification.
+        with self._audit.record(Kind.VERIFY) as verification:
+            verification.finish(Outcome.CANCELLED)
+            candidate = self._build(dataset, spec, counts, batch_size, replay_id, original_digest,
+                                    event, verification)
+            event.finish(Outcome.SUCCESS)
+            return candidate
+
+    def _build(self, dataset, spec, counts, batch_size, replay_id, original_digest, event, verification):
+        stage = "preflight"
+        summary = IngestionSummary()
+        reserved = False
+        failure = None
+        writer_error = None
+        retryable = False
+        result = None
+        try:
+            if (type(spec) is not BuildSpec or type(spec.seed) is not int
+                    or type(spec.lineage) is not str
+                    or (spec.namespace, spec.schema_version, spec.seed, spec.lineage) != self._source
+                    or type(counts) is not dict or counts.keys() != EntityCounts.model_fields.keys()
+                    or any(type(n) is not int or n <= 0 for n in counts.values())):
+                raise PublicationError()
+            nodes, edges = _prepare_dataset(dataset, spec.reference_date, counts.copy(), batch_size)
+            snapshot = _snapshot(nodes, edges)
+            pub = Publication(
+                publication_id=replay_id or uuid4(), target_id=spec.target_id, namespace=spec.namespace,
+                schema_version=spec.schema_version, input_sha256=snapshot.digest(), state=State.BUILDING,
+                reference_date=spec.reference_date, observed_at=spec.observed_at, valid_until=spec.valid_until,
+            )
+            if original_digest is not None and pub.input_sha256 != original_digest:
+                raise PublicationError()
+            self._fresh(pub)
+            stage = "reservation"
+            binding = self._bindings[pub.target_id]
+            writes_started = self._reserve(pub, replay_id is not None, event, verification)
+            reserved = True
+            key = pub.publication_id
+            event.finish(Outcome.UNKNOWN, publication_id=key)
+            verification.finish(Outcome.CANCELLED, publication_id=key)
+            stage = "target"
+            binding.check(sealed=False)
+            with binding.target.writer(binding.generation) as writer:
+                try:
+                    stage = "schema"
+                    writer.execute_read(verify_identity_constraints)
+                    stage = "contents"
+                    if not writes_started:
+                        writer.execute_read(_reconcile, _Snapshot((), ()))
+                    else:
+                        writer.execute_read(_reconcile, snapshot, partial=True)
+                    stage = "target"
+                    if _generation(binding.target) != binding.generation:
+                        raise PublicationError()
+                    self._fresh(pub)
+                    stage = "ingestion"
+                    writes_started = True
+                    summary = _execute_prepared(writer, nodes, edges, batch_size)
+                except BaseException as exc:
+                    # Only propagation of this exact error preserves the original stage.
+                    writer_error = exc
+                    if stage == "ingestion" and isinstance(exc, DatasetIngestionError):
+                        failure = _safe_failure(exc)
+                        summary = failure.confirmed
+                    raise
+                stage = "cleanup"
+            if writer_error is not None:  # The writer suppressed the failure.
+                stage = "cleanup"
+                raise PublicationError()
+            stage = "seal"
+            binding.check(sealed=False)
+            binding.target.seal(binding.generation)
+            binding.check(sealed=True)
+            stage = "verification"
+            verification.finish(Outcome.UNKNOWN)
+            pub = replace(pub, state=State.VERIFYING)
+            self._verifying(pub, event)
+            binding.verify(snapshot)
+            now = self._fresh(pub)
+            evidence = Verification(key, binding.generation, pub.input_sha256,
+                                    len(snapshot.nodes), len(snapshot.edges), now)
+            pub = replace(pub, state=State.VERIFIED, verified_at=now)
+            result = Candidate(pub, summary, evidence)
+            verification.finish(Outcome.SUCCESS)
+            return result
+        except Exception as exc:
+            if writer_error is not None and exc is not writer_error:
+                stage = "cleanup"
+            # Classify once, before transactional finalization obscures the cause.
+            reason = Reason.SCHEMA if stage == "schema" else Reason.PUBLICATION
+            if failure is not None or isinstance(exc, _PublicationStorageError):
+                reason = Reason.DATABASE
+            event.finish(Outcome.FAILED, reason)
+            if verification.event.outcome is Outcome.UNKNOWN:
+                verification.finish(Outcome.FAILED)
+            batch_failure = stage == "ingestion" and failure is not None and failure.failure_category == "database"
+            if reserved and (stage == "schema" or batch_failure):
+                try:
+                    binding.check(sealed=False)
+                    self._fresh(pub)
+                    retryable = True
+                except Exception:
+                    pass
+        finally:
+            if reserved:
+                if result is not None:
+                    stage = "verified"
+                build = (_Build(pub, evidence=result.evidence) if result is not None else
+                         _Build(replace(pub, state=State.FAILED, verified_at=None),
+                                retryable=retryable, writes_started=writes_started))
+                attempt = Attempt(stage, summary, build.evidence, failure.commit_outcome if failure else None,
+                                  failure.batch_number if failure else None,
+                                  failure.record_type if failure else None)
+                self._finish_build(build, attempt, event, verification)
+        raise BuildError(stage, key if reserved else None, summary, retryable=retryable, ingestion=failure)
+
+    def _fresh(self, pub: Publication) -> datetime:
+        try:
+            now = _utc(self._clock())
+            if pub.observed_at <= now < pub.valid_until:
+                return now
+        except Exception:
+            pass
+        raise PublicationError()
+
+
+class OfflineController(_BuildWorkflow):
     """One trusted identity population, one selection stream, one build at a time."""
 
     def __init__(self, targets: Mapping[str, Target], *, namespace: str, schema_version: str,
@@ -256,41 +440,7 @@ class OfflineController:
             event.finish(Outcome.SUCCESS, Reason(result.value), revision=selection.revision)
             return result
 
-    @staticmethod
-    def _validate_change(publication_id, revision):
-        if (type(publication_id) is not UUID or not publication_id.int
-                or type(revision) is not int or revision < 0):
-            raise PublicationError()
-
-    def build_candidate(self, dataset: SyntheticDataset, spec: BuildSpec, *,
-                        expected_counts: dict[str, int], batch_size: int = 500) -> Candidate:
-        return self._run(dataset, spec, expected_counts, batch_size)
-
-    def replay_candidate(self, publication_id: UUID, dataset: SyntheticDataset, spec: BuildSpec, *,
-                         expected_counts: dict[str, int], batch_size: int = 500) -> Candidate:
-        if type(publication_id) is not UUID or not publication_id.int:
-            raise PublicationError()
-        return self._run(dataset, spec, expected_counts, batch_size, replay_id=publication_id)
-
-    def rebuild_retired(self, publication_id: UUID, target_id: str, dataset: SyntheticDataset, *,
-                        expected_counts: dict[str, int], batch_size: int = 500) -> Candidate:
-        """Rebuild approved content on a new target with its original source deadline."""
-        if type(publication_id) is not UUID or not publication_id.int:
-            raise PublicationError()
-        with self._audit.record(Kind.REBUILD, previous_id=publication_id) as event:
-            try:
-                old = self.publication(publication_id)
-                if old.state is not State.RETIRED:
-                    raise PublicationError()
-            except PublicationError:
-                event.finish(Outcome.DENIED, Reason.PUBLICATION)
-                raise
-            spec = BuildSpec(target_id=target_id, namespace=old.namespace, schema_version=old.schema_version,
-                             seed=self._source[2], lineage=self._source[3], reference_date=old.reference_date,
-                             observed_at=old.observed_at, valid_until=old.valid_until)
-            return self._attempt(event, dataset, spec, expected_counts, batch_size, None, old.input_sha256)
-
-    def _reserve(self, publication: Publication, replay: bool) -> bool:
+    def _reserve(self, publication: Publication, replay: bool, event, verification) -> bool:
         key = publication.publication_id
         writes_started = False
         with self._lock:
@@ -309,145 +459,16 @@ class OfflineController:
             self._busy = True
             return writes_started
 
-    def _run(self, dataset: SyntheticDataset, spec: BuildSpec, counts: dict[str, int],
-             batch_size: int, *, replay_id: UUID | None = None) -> Candidate:
-        kind = Kind.REPLAY if replay_id else Kind.BUILD
-        with self._audit.record(kind, publication_id=replay_id) as event:
-            return self._attempt(event, dataset, spec, counts, batch_size, replay_id, None)
+    def _verifying(self, pub, event):
+        with self._lock:
+            self._builds[pub.publication_id] = _Build(pub)
 
-    def _attempt(self, event, dataset, spec, counts, batch_size, replay_id, original_digest):
-        # Reserve both outcomes before opening a writer. Early failures skip verification.
-        with self._audit.record(Kind.VERIFY) as verification:
-            verification.finish(Outcome.CANCELLED)
-            try:
-                candidate = self._build(dataset, spec, counts, batch_size, replay_id, original_digest,
-                                        event, verification)
-            except BuildError as error:
-                reason = Reason.SCHEMA if error.stage == "schema" else Reason.PUBLICATION
-                if error.ingestion:
-                    reason = Reason.DATABASE
-                event.finish(Outcome.FAILED, reason)
-                raise
-            event.finish(Outcome.SUCCESS)
-            return candidate
-
-    def _build(self, dataset, spec, counts, batch_size, replay_id, original_digest, event, verification):
-        stage = "preflight"
-        summary = IngestionSummary()
-        reserved = False
-        failure = None
-        writer_error = None
-        retryable = False
-        result = None
-        try:
-            if (type(spec) is not BuildSpec or type(spec.seed) is not int
-                    or type(spec.lineage) is not str
-                    or (spec.namespace, spec.schema_version, spec.seed, spec.lineage) != self._source
-                    or type(counts) is not dict or counts.keys() != EntityCounts.model_fields.keys()
-                    or any(type(n) is not int or n <= 0 for n in counts.values())):
-                raise PublicationError()
-            nodes, edges = _prepare_dataset(dataset, spec.reference_date, counts.copy(), batch_size)
-            snapshot = _snapshot(nodes, edges)
-            pub = Publication(
-                publication_id=replay_id or uuid4(), target_id=spec.target_id, namespace=spec.namespace,
-                schema_version=spec.schema_version, input_sha256=snapshot.digest(), state=State.BUILDING,
-                reference_date=spec.reference_date, observed_at=spec.observed_at, valid_until=spec.valid_until,
-            )
-            if original_digest is not None and pub.input_sha256 != original_digest:
-                raise PublicationError()
-            self._fresh(pub)
-            stage = "reservation"
-            binding = self._bindings[pub.target_id]
-            writes_started = self._reserve(pub, replay_id is not None)
-            reserved = True
-            key = pub.publication_id
-            event.finish(Outcome.UNKNOWN, publication_id=key)
-            verification.finish(Outcome.CANCELLED, publication_id=key)
-            stage = "target"
-            binding.check(sealed=False)
-            with binding.target.writer(binding.generation) as writer:
-                try:
-                    stage = "schema"
-                    writer.execute_read(verify_identity_constraints)
-                    stage = "contents"
-                    if not writes_started:
-                        writer.execute_read(_reconcile, _Snapshot((), ()))
-                    else:
-                        writer.execute_read(_reconcile, snapshot, partial=True)
-                    stage = "target"
-                    if _generation(binding.target) != binding.generation:
-                        raise PublicationError()
-                    self._fresh(pub)
-                    stage = "ingestion"
-                    writes_started = True
-                    summary = _execute_prepared(writer, nodes, edges, batch_size)
-                except BaseException as exc:
-                    # Only propagation of this exact error preserves the original stage.
-                    writer_error = exc
-                    if stage == "ingestion" and isinstance(exc, DatasetIngestionError):
-                        failure = _safe_failure(exc)
-                        summary = failure.confirmed
-                    raise
-                stage = "cleanup"
-            if writer_error is not None:  # The writer suppressed the failure.
-                stage = "cleanup"
-                raise PublicationError()
-            stage = "seal"
-            binding.check(sealed=False)
-            binding.target.seal(binding.generation)
-            binding.check(sealed=True)
-            stage = "verification"
-            verification.finish(Outcome.UNKNOWN)
-            pub = replace(pub, state=State.VERIFYING)
-            with self._lock:
-                self._builds[key] = _Build(pub)
-            binding.verify(snapshot)
-            now = self._fresh(pub)
-            evidence = Verification(key, binding.generation, pub.input_sha256,
-                                    len(snapshot.nodes), len(snapshot.edges), now)
-            pub = replace(pub, state=State.VERIFIED, verified_at=now)
-            result = Candidate(pub, summary, evidence)
-            verification.finish(Outcome.SUCCESS)
-            return result
-        except Exception as exc:
-            if writer_error is not None and exc is not writer_error:
-                stage = "cleanup"
-            batch_failure = stage == "ingestion" and failure is not None and failure.failure_category == "database"
-            if reserved and (stage == "schema" or batch_failure):
-                try:
-                    binding.check(sealed=False)
-                    self._fresh(pub)
-                    retryable = True
-                except Exception:
-                    pass
-        finally:
-            if reserved:
-                with self._lock:
-                    if result is None:
-                        self._builds[key] = _Build(
-                            replace(pub, state=State.FAILED, verified_at=None),
-                            retryable=retryable, writes_started=writes_started,
-                        )
-                    else:
-                        self._builds[key] = _Build(pub, evidence=result.evidence)
-                        stage = "verified"
-                    self._attempts.setdefault(key, []).append(Attempt(
-                        stage, summary, self._builds[key].evidence,
-                        failure.commit_outcome if failure else None,
-                        failure.batch_number if failure else None,
-                        failure.record_type if failure else None,
-                    ))
-                    self._busy = False
-        raise BuildError(stage, key if reserved else None, summary, retryable=retryable, ingestion=failure)
-
-    def _fresh(self, pub: Publication) -> datetime:
-        try:
-            now = _utc(self._clock())
-            if pub.observed_at <= now < pub.valid_until:
-                return now
-        except Exception:
-            pass
-        raise PublicationError()
+    def _finish_build(self, build, attempt, event, verification):
+        key = build.publication.publication_id
+        with self._lock:
+            self._builds[key] = build
+            self._attempts.setdefault(key, []).append(attempt)
+            self._busy = False
 
     def _require_sealed(self, pub: Publication) -> None:
         """Invalidate the evidence permanently if continuity cannot be established."""

@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from queue import Empty, SimpleQueue
 from threading import Lock
-from typing import TYPE_CHECKING, Iterator
+from typing import TYPE_CHECKING, Iterator, Protocol
 from uuid import UUID, uuid4
 
 if TYPE_CHECKING:
@@ -128,6 +128,11 @@ class AuditEvent:
             raise ValueError("Inapplicable audit field.")
 
 
+class _Journal(Protocol):
+    def _reserve(self, event: AuditEvent, protective: bool) -> bool: ...
+    def _commit(self, event: AuditEvent) -> None: ...
+
+
 class InMemoryAuditJournal:
     """Append in completion order. Access to this object requires explicit OPS approval."""
 
@@ -153,7 +158,7 @@ class InMemoryAuditJournal:
         with self._lock:
             return self._lost
 
-    def _reserve(self, protective: bool) -> bool:
+    def _reserve(self, event: AuditEvent, protective: bool) -> bool:
         with self._lock:
             if self._claimed >= self._capacity:
                 self._lost += 1
@@ -189,12 +194,20 @@ class _Reservation:
 class AuditRecorder:
     """Write capability pinned to one trusted configuration for its lifetime."""
 
-    _journal: InMemoryAuditJournal
+    _journal: _Journal
     reference: ConfigurationReference
 
     def __post_init__(self):
-        if type(self._journal) is not InMemoryAuditJournal or type(self.reference) is not ConfigurationReference:
+        if type(self.reference) is not ConfigurationReference:
             raise ValueError("Invalid audit configuration.")
+        if type(self._journal) is not InMemoryAuditJournal:
+            # Keep the optional persistence stack out of ordinary CLI and offline imports.
+            try:
+                from .persistence.activity import PostgresAuditJournal
+            except ImportError:
+                raise ValueError("Invalid audit configuration.") from None
+            if type(self._journal) is not PostgresAuditJournal:
+                raise ValueError("Invalid audit configuration.")
 
     @contextmanager
     def record(self, kind: AuditEventType, **fields) -> Iterator[_Reservation]:
@@ -204,7 +217,7 @@ class AuditRecorder:
         ticket = _Reservation(AuditEvent(kind, self.reference, AuditOutcome.UNKNOWN, **fields))
         protective = kind in (AuditEventType.WITHDRAW, AuditEventType.CLOSE, AuditEventType.RESET,
                               AuditEventType.RECONCILE, AuditEventType.RELEASE_BLOCKED)
-        reserved = self._journal._reserve(protective)
+        reserved = self._journal._reserve(ticket.event, protective)
         try:
             yield ticket
         except AuditUnavailable:

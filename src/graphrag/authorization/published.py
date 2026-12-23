@@ -88,6 +88,12 @@ class PublicationBinding:
     _invalid: Event = field(default_factory=Event, init=False, compare=False)
     check_time: Callable[[], None] = field(default=_untimed, compare=False, kw_only=True)
 
+    def release_denial(self, error: Exception) -> Reason:
+        """Report the failed check without re-reading a potentially changed selector."""
+        if isinstance(error, _ResourceLimit):
+            return Reason.RESOURCE_LIMIT
+        return Reason.PUBLICATION if self._invalid.is_set() else Reason.AUTHORITY
+
     def check(self) -> None:
         self.check_time()
         if (self._invalid.is_set() or type(self.publication) is not Publication
