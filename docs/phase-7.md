@@ -321,16 +321,19 @@ Keep acceptance PARTIAL. WP7.8, both V4 modes, independent V5 and
 deployment evidence including V6 remain open. No enterprise transport
 or production account was enabled.
 
-## WP7.8 verification handoff
+## WP7.8 verification and acceptance
 
 The [verification record](phase-7-verification.md) pins the implementation,
 maps SV01–16 to DR01–13 and records the targeted V1–V3 evidence. It covers
 the OIDC response limit correction, previous review findings and additional
 transaction, audit and answer release failure drills.
 
-Phase 7 remains PARTIAL. The owners retain manual full regression, both
-isolated V4 runs and independent V5 review. Deployment remains blocked
-pending V6 evidence and explicit approval.
+The [ADR 0011 assessment](phase-7-verification.md#adr-0011-assessment)
+supersedes the interim status reports above. The owners reported 3,024
+offline passes, 95 constrained and 14 unconstrained Neo4j passes,
+plus successful enterprise integration. Both P2 findings are closed.
+Offline acceptance remains PARTIAL pending a phase-wide V5 decision and
+explicit acceptance of residual limitations. V6 remains DEPLOYMENT_REQUIRED.
 
 ### WP7.8 review corrections
 
@@ -346,12 +349,13 @@ The independent follow-up accepted the role correction and identified a
 remaining gap before locked reads. Commit 2c5c1a4 includes connection
 acquisition and transaction startup in the pre-write checks for activation,
 withdrawal, quarantine and candidate invalidation. The mutation and commit
-rules remain unchanged. The revised candidate awaits owner verification.
+rules remain unchanged.
 
 The next independent review accepted 2c5c1a4 and found a coverage gap in
 f90c726. Commit d9f0f61 restores reconciliation of the four original failed
 activation IDs and checks their journal correlation. Shared denial setup
 keeps the scenarios within the existing journal budget. See the
 [mutation and regression evidence](phase-7-verification.md#review-corrections).
-The production finding is closed. Independent acceptance of the revised
-tests and manual final verification remain open.
+The independent reviewer accepted the revised tests. All four individual
+recovery mutations and eight journal ID mutations were detected. No new
+findings were reported.

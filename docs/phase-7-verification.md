@@ -1,9 +1,56 @@
-# Phase 7 verification and handoff
+# Phase 7 verification and acceptance record
 
-Starting revision aa59d3e. [ADR 0011](adr/0011-independent-security-verification.md)
-governs acceptance. Only implementer checks V1–V3 are in scope for WP7.8
-here. Leave the manual offline regression, both V4 modes, independent V5
-review and V6 deployment decisions to the owners. Keep activation blocked.
+## ADR 0011 assessment
+
+On 2026-12-23 the owner supplied the manual results and independent
+follow-up for `d9f0f613b9667fd066e9f844df376304eb721220`. The clean
+recording baseline `e92c339efb9b5e6b057421e7f54b57f22b7bed23` differs
+only in this file and phase-7.md. WP7.8 started at aa59d3e.
+
+**Offline acceptance remains PARTIAL under
+[ADR 0011](adr/0011-independent-security-verification.md).** The manual
+regression and V4 checks passed. Both reported P2 findings are closed.
+The independent decision explicitly approves the correction for continued
+verification. Phase-wide closure still requires a V5 disposition covering
+baseline controls, the full delta, test oracles and omissions, and explicit
+owner acceptance of the residual limitations below. No new defect was
+reported. Enterprise activation remains blocked pending V6 and a separate
+owner release decision.
+
+### Owner-reported manual results
+
+| Execution | Disposition | Passed |
+| --- | --- | ---: |
+| Full offline regression | VERIFIED | 3,024 |
+| V4 isolated Neo4j constrained | VERIFIED | 95 |
+| V4 isolated Neo4j unconstrained | VERIFIED | 14 |
+| Enterprise integration with synthetic inputs | VERIFIED | Count unreported |
+
+The three counted runs total **3,133 passes**. V4 covers applicable
+database controls only. Enterprise integration and independent review are
+separate pass decisions. The 973 targeted implementer passes are excluded
+from the total. The owner supplied summaries without per-run SHAs, exact
+commands, environments, skip counts, warnings or cleanup logs. Unreported
+details remain unknown. Commands below document reproduction. This
+documentation update did not rerun the suites.
+
+### Independent follow-up
+
+The reviewer approved the correction on d9f0f61 with no new findings.
+The storage classification finding in 133c844 was closed by 2c5c1a4.
+The coverage regression in f90c726 was closed by d9f0f61. Separate
+CONFLICT mutations at both initial and locked stream and build reads
+escaped f90c726 and were all detected on d9f0f61. Both unmodified controls
+passed. All eight incorrect journal ID mutations at transaction failures
+and deterministic denials were detected.
+
+The reviewer confirmed the original attempt IDs, separate events,
+publication and revision checks, unchanged state, reconciliation retry,
+both denial paths and the net saving of one reservation within 256 slots.
+The review used actual controller, journal and test code with simulated
+in-memory database access. The tree was clean before and after review
+and the diff check passed. The reviewer did not independently repeat
+Docker or the 973 targeted checks.
 
 ## Additional oracles
 
@@ -65,13 +112,13 @@ Status for Phase 7 as a whole is PARTIAL. Every deployment row remains
   cannot preempt a blocked system call. It does not bound browser memory,
   transport buffers or total process memory.
 
-## Owner handoff
+## Reproduction
 
 Use the pinned implementation below in a clean tree. Install the optional
 dev, persistence and identity dependencies. Record the full SHA, platform,
 dependencies, commands, results, skips and reviewer disposition. Keep C3
-details and secrets out of the report. The following owner checks remain
-pending. They are separate from the automated integration scenario.
+details and secrets out of the report. Run the integration scenario
+separately as shown in the implementer record.
 
 ```powershell
 git status --short --branch
@@ -92,7 +139,7 @@ No release decision follows from a passing local run.
 
 Implementation candidate `d9f0f613b9667fd066e9f844df376304eb721220`.
 The targeted suite and joined integration started on the clean candidate.
-The owner's latest follow-up accepted the production fix in 2c5c1a4 and
+An earlier follow-up accepted the production fix in 2c5c1a4 and
 marked test coverage in f90c726 PARTIAL. The correction changes tests only.
 The owner's follow-up accepted 96c48c8 and marked 133c844 PARTIAL.
 The previous candidate `133c844ec1226b1857160708fa457a71892fb975` passed
@@ -180,5 +227,5 @@ The Docker checks used the repository's isolated integration environment.
   delivery and cleanup. The commit exception and clock advance were injected.
   Network partitions, production load and failover remain unverified.
 
-Disposition remains PARTIAL pending the owner checks above. The new
-candidate awaits independent review and manual final verification.
+See the [current assessment](#adr-0011-assessment) for the owner's
+manual results and the scope of independent approval.
