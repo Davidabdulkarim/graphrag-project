@@ -365,7 +365,8 @@ def test_selector_commit_boundary(scenario, stores, monkeypatch, committed):
 def lifecycle_records(reader):
     with reader.connect() as conn:
         return set(conn.exec_driver_sql(
-            "SELECT event_id, publication_id, kind, completed, outcome, reason FROM audit.lifecycle"
+            "SELECT event_id, publication_id, kind, completed, outcome, reason, "
+            "expected_revision, revision FROM audit.lifecycle"
         ))
 
 
@@ -376,6 +377,7 @@ def test_read_only_storage_error_is_failed(scenario, stores, monkeypatch):
     key = build("a")
     service = controller()
     before = service.selection(), service.publication(key)
+    recovered = {}
     for operation, lookup, locked in (
         ("activate", "_stream", False), ("activate", "_build_row", False),
         ("activate", "_stream", True), ("activate", "_build_row", True),
@@ -400,12 +402,34 @@ def test_read_only_storage_error_is_failed(scenario, stores, monkeypatch):
             else:
                 service.reconcile_activation(key, expected_revision=0, attempt_id=attempt)
         assert "private" not in str(failure.value)
-        record, = lifecycle_records(stores[1]) - previous
+        after = lifecycle_records(stores[1])
+        record, = after - previous
         assert record.publication_id == key
         assert record.completed and record.kind == ("activate" if operation == "activate" else "reconcile")
         assert (record.outcome, record.reason) == ("failed", "database"), (operation, lookup, locked)
         assert (service.selection(), service.publication(key)) == before
-    assert controller().reconcile_activation(key, expected_revision=0, attempt_id=attempt) is ActivationOutcome.UNCHANGED
+        if operation == "quarantine":
+            continue
+        if operation == "activate":
+            assert record.event_id == attempt
+        assert record.expected_revision == 0 and record.revision is None
+        # Reconcile this request before moving to another ID. Also retry the
+        # failed reconciliation itself once its injected outage has ended.
+        recovered[operation, lookup, locked] = controller().reconcile_activation(
+            key, expected_revision=0, attempt_id=attempt)
+        recovery, = lifecycle_records(stores[1]) - after
+        assert recovery.event_id != attempt and recovery.publication_id == key
+        assert recovery.kind == "reconcile" and recovery.completed
+        assert (recovery.outcome, recovery.reason) == ("success", "unchanged")
+        assert recovery.expected_revision == recovery.revision == 0
+        assert (service.selection(), service.publication(key)) == before
+    assert recovered == {
+        ("activate", "_stream", False): ActivationOutcome.UNCHANGED,
+        ("activate", "_build_row", False): ActivationOutcome.UNCHANGED,
+        ("activate", "_stream", True): ActivationOutcome.UNCHANGED,
+        ("activate", "_build_row", True): ActivationOutcome.UNCHANGED,
+        ("reconcile", "_stream", False): ActivationOutcome.UNCHANGED,
+    }
 
 
 def test_selector_transaction_boundary(scenario, stores, monkeypatch):
@@ -444,6 +468,7 @@ def check_change_boundary(service, stores, monkeypatch, key, operation, owner=No
     change = 2 if operation == "withdraw" else 3
     observed = {}
     for point in ("checkout", "begin", "write"):
+        attempt = uuid4()
         previous = lifecycle_records(reader)
         calls = writes = 0
         target, method = (engine, "connect") if point == "checkout" else (engine.dialect, "do_begin")
@@ -472,13 +497,15 @@ def check_change_boundary(service, stores, monkeypatch, key, operation, owner=No
                     elif operation == "quarantine":
                         service.quarantine(key, owner_event=owner)
                     else:
-                        service.activate(key, expected_revision=0, attempt_id=uuid4())
+                        service.activate(key, expected_revision=0, attempt_id=attempt)
             finally:
                 event.remove(engine, "after_cursor_execute", written)
         assert "private" not in str(failure.value)
         assert writes == int(point == "write") and engine.pool.checkedout() == 0
         assert (service.selection(), service.publication(key), service.interrupted()) == before
         record, = lifecycle_records(reader) - previous
+        if operation in ("activate", "invalidate"):
+            assert record.event_id == attempt and record.expected_revision == 0
         assert record.publication_id == (None if operation == "withdraw" else key)
         assert record.completed and record.kind == {
             "invalidate": "activate", "quarantine": "reconcile",
@@ -514,24 +541,25 @@ def test_replacement_and_replay(scenario):
     assert source.current() is None
 
 
-@pytest.mark.parametrize("expired", [True, False])
-def test_validation_denial_preserves_selection(scenario, stores, expired):
+def test_validation_denial_preserves_selection(scenario, stores):
     controller, build, _, params, _ = scenario
     first, second = build("a"), build("b")
     controller().activate(first, expected_revision=0, attempt_id=uuid4())
-    before = controller().selection()
-    if expired:
-        params["clock"] = lambda: SPEC.valid_until
-    else:
-        second = uuid4()
-    with pytest.raises(PublicationError):
-        controller().activate(second, expected_revision=1, attempt_id=uuid4())
-    assert controller().selection() == before
-    with stores[1].connect() as conn:
-        assert conn.execute(text("""
-            SELECT outcome, reason, completed, revision FROM audit.lifecycle
-            WHERE kind='activate' AND publication_id=:id
-        """), {"id": second}).one() == ("denied", "publication", True, None)
+    before = controller().selection(), controller().publication(second)
+    # Share setup, never admissions. Check the missing ID before advancing time.
+    for candidate in (uuid4(), second):
+        if candidate == second:
+            params["clock"] = lambda: SPEC.valid_until
+        attempt = uuid4()
+        previous = lifecycle_records(stores[1])
+        with pytest.raises(PublicationError):
+            controller().activate(candidate, expected_revision=1, attempt_id=attempt)
+        assert (controller().selection(), controller().publication(second)) == before
+        record, = lifecycle_records(stores[1]) - previous
+        assert record.event_id == attempt and record.publication_id == candidate
+        assert record.kind == "activate" and record.completed
+        assert record.expected_revision == 1 and record.revision is None
+        assert (record.outcome, record.reason) == ("denied", "publication")
 
 
 def assert_open_admissions(stores, owner, stage="reserved"):
