@@ -90,14 +90,37 @@ No release decision follows from a passing local run.
 
 ## Candidate and implementer evidence
 
-Implementation candidate `133c844ec1226b1857160708fa457a71892fb975`.
-The targeted suite and joined integration started on the clean candidate.
-This replaces `6493a22519743dd4706e478cf64c31f735ac4074`, which passed
-969 targeted cases and the joined scenario before review exposed two gaps.
+Implementation candidate `f90c72684c1be1d5bc47e3df1b128566bc65d645`.
+Only the documentation changes for this record were pending when the
+targeted suite and joined integration started.
+The owner's follow-up accepted 96c48c8 and marked 133c844 PARTIAL.
+The previous candidate `133c844ec1226b1857160708fa457a71892fb975` passed
+973 targeted cases and the joined scenario but missed change transaction
+startup. The earlier 6493a22 passed 969 targeted cases and the joined scenario.
 Verify clean status again at the pinned revision for acceptance.
 
 ### Review corrections
 
+* P2 follow-up, SV11–13, commit 2c5c1a4. Validation in 133c844 only began
+  after opening the change transaction. The new helper enters the transaction
+  under validation and exits it outside validation. The separate locked
+  read checks stay in place. The PostgreSQL test
+  helper `check_change_boundary` covers activation, withdrawal,
+  quarantine and invalidation on failed continuity. Before correction all
+  four cases failed. Injected checkout timeout and SQLAlchemy begin failure
+  produced UNKNOWN/PUBLICATION without a publication update. After correction
+  all eight faults produce FAILED/DATABASE. In all four flows an exception
+  after the first actual UPDATE still produces UNKNOWN/PUBLICATION. The
+  test checks rollback, connection return and the completed event through
+  the audit reader. Faults are transient so the journal can finalize.
+  Persistent journal loss may leave an incomplete admission. The separate
+  lost commit acknowledgement test remains required.
+  At 2c5c1a4 the PostgreSQL-only run passed but the joined run failed to
+  open the later audit conversation. The new cases used 21 additional
+  admissions in the shared 256-slot journal. Reusing verified candidates
+  after checking unchanged state saves 22 admissions across setup and
+  repeated reconciliation in f90c726. Each injected fault retains a separate event.
+  No journal records are cleared and no capacity limit is increased.
 * P2, SV11–13, commit 133c844. Four PostgreSQL cases reproduced completed
   UNKNOWN/PUBLICATION entries for SQL errors reading the stream or build
   during activation and quarantine. The previous activation test expected
@@ -137,5 +160,5 @@ The Docker checks used the repository's isolated integration environment.
   delivery and cleanup. The commit exception and clock advance were injected.
   Network partitions, production load and failover remain unverified.
 
-Disposition remains PARTIAL pending the owner checks above. No independent
-review or manual final verification was performed by the implementer.
+Disposition remains PARTIAL pending the owner checks above. The new
+candidate awaits independent review and manual final verification.

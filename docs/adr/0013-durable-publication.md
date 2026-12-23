@@ -57,7 +57,12 @@ Record deterministic validation refusals, including expiry, as denied.
 A failed read of the retired source, activation candidate, quarantine
 owner or reconciliation state records FAILED/DATABASE. Translate SQL
 errors before validation exits, including locked reads before the first
-write. Keep writes and their commit outside that classification.
+write. After audit admission this includes acquiring the connection and
+starting the change transaction for selection, withdrawal, quarantine and
+invalidation after failed continuity. Keep writes and their commit outside
+that classification. If the journal remains unavailable, do not claim a
+completed failure. An admitted event may remain incomplete. Preserve the
+separate transaction ownership of build and verification outcomes.
 The storage exception retains the public PublicationError
 diagnostic. It carries a distinct internal type until classification.
 Classify a failed build once before finalization. Never infer rollback from

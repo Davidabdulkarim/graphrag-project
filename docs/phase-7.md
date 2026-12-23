@@ -341,3 +341,9 @@ activation lookup. Preserve uncertainty across the mutation boundary.
 Synthetic account eligibility now requires a nonempty owner role assignment.
 Use the revised [candidate and evidence](phase-7-verification.md#candidate-and-implementer-evidence)
 for the remaining acceptance checks.
+
+The independent follow-up accepted the role correction and identified a
+remaining gap before locked reads. Commit 2c5c1a4 includes connection
+acquisition and transaction startup in the pre-write checks for activation,
+withdrawal, quarantine and candidate invalidation. The mutation and commit
+rules remain unchanged. The revised candidate awaits owner verification.
