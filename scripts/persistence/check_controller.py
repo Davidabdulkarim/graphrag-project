@@ -362,76 +362,89 @@ def test_selector_commit_boundary(scenario, stores, monkeypatch, committed):
             key, expected_revision=0, attempt_id=attempt) is ActivationOutcome.CONFLICT
 
 
-@pytest.mark.parametrize("operation,lookup,locked", [
-    ("activate", "_stream", False), ("activate", "_build_row", False),
-    ("activate", "_stream", True), ("activate", "_build_row", True),
-    ("quarantine", "_stream", False), ("quarantine", "_build_row", False),
-    ("reconcile", "_stream", False),
-])
-def test_read_only_storage_error_is_failed(scenario, stores, monkeypatch, operation, lookup, locked):
+def lifecycle_records(reader):
+    with reader.connect() as conn:
+        return set(conn.exec_driver_sql(
+            "SELECT event_id, publication_id, kind, completed, outcome, reason FROM audit.lifecycle"
+        ))
+
+
+def test_read_only_storage_error_is_failed(scenario, stores, monkeypatch):
+    # Reuse the unchanged verified candidate within the shared 256-slot
+    # journal. Every fault still has its own admission and completion.
     controller, build, *_ = scenario
     key = build("a")
     service = controller()
-    original = getattr(service, lookup)
+    before = service.selection(), service.publication(key)
+    for operation, lookup, locked in (
+        ("activate", "_stream", False), ("activate", "_build_row", False),
+        ("activate", "_stream", True), ("activate", "_build_row", True),
+        ("quarantine", "_stream", False), ("quarantine", "_build_row", False),
+        ("reconcile", "_stream", False),
+    ):
+        previous = lifecycle_records(stores[1])
+        original = getattr(service, lookup)
 
-    def unavailable(*args, **kwargs):
-        if kwargs.get("lock", False) != locked:
-            return original(*args, **kwargs)
-        raise SQLAlchemyError("private diagnostic")
+        def unavailable(*args, **kwargs):
+            if kwargs.get("lock", False) != locked:
+                return original(*args, **kwargs)
+            raise SQLAlchemyError("private diagnostic")
 
-    monkeypatch.setattr(service, lookup, unavailable)
-    attempt = uuid4()
-    with pytest.raises(PublicationError) as failure:
-        if operation == "activate":
-            service.activate(key, expected_revision=0, attempt_id=attempt)
-        elif operation == "quarantine":
-            service.quarantine(key, owner_event=attempt)
-        else:
-            service.reconcile_activation(key, expected_revision=0, attempt_id=attempt)
-    assert "private" not in str(failure.value)
-    with stores[1].connect() as conn:
-        result = conn.execute(text("""
-            SELECT outcome, reason FROM audit.lifecycle
-            WHERE kind=:kind AND publication_id=:id AND completed
-        """), {"id": key, "kind": "activate" if operation == "activate" else "reconcile"}).one()
-        assert result == ("failed", "database")
+        attempt = uuid4()
+        with monkeypatch.context() as patch, pytest.raises(PublicationError) as failure:
+            patch.setattr(service, lookup, unavailable)
+            if operation == "activate":
+                service.activate(key, expected_revision=0, attempt_id=attempt)
+            elif operation == "quarantine":
+                service.quarantine(key, owner_event=attempt)
+            else:
+                service.reconcile_activation(key, expected_revision=0, attempt_id=attempt)
+        assert "private" not in str(failure.value)
+        record, = lifecycle_records(stores[1]) - previous
+        assert record.publication_id == key
+        assert record.completed and record.kind == ("activate" if operation == "activate" else "reconcile")
+        assert (record.outcome, record.reason) == ("failed", "database"), (operation, lookup, locked)
+        assert (service.selection(), service.publication(key)) == before
     assert controller().reconcile_activation(key, expected_revision=0, attempt_id=attempt) is ActivationOutcome.UNCHANGED
 
 
-@pytest.mark.parametrize("operation", ["activate", "withdraw", "quarantine", "invalidate"])
-def test_change_transaction_boundary(scenario, stores, monkeypatch, operation):
+def test_selector_transaction_boundary(scenario, stores, monkeypatch):
     controller, build, targets, params, _ = scenario
+    service = controller()
+    key = build("a")
+    check_change_boundary(service, stores, monkeypatch, key, "activate")
+    with monkeypatch.context() as patch:
+        patch.setattr(targets[params["namespace"] + "a"], "identity", uuid4())
+        check_change_boundary(service, stores, monkeypatch, key, "invalidate")
+    service.activate(key, expected_revision=0, attempt_id=uuid4())
+    check_change_boundary(service, stores, monkeypatch, key, "withdraw")
+
+
+def test_quarantine_transaction_boundary(scenario, stores, monkeypatch):
+    controller, build, *_ = scenario
+
+    def crash(*args):
+        raise SystemExit()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(PostgresController, "_finish_build", crash)
+        with pytest.raises(SystemExit):
+            build("a")
+    service = controller()
+    key, owner = service.interrupted()
+    check_change_boundary(service, stores, monkeypatch, key, "quarantine", owner)
+
+
+def check_change_boundary(service, stores, monkeypatch, key, operation, owner=None):
     journal, reader, _ = stores
     engine = journal.engine
-    service = controller()
-    if operation == "quarantine":
-        def crash(*args):
-            raise SystemExit()
-
-        with monkeypatch.context() as patch:
-            patch.setattr(PostgresController, "_finish_build", crash)
-            with pytest.raises(SystemExit):
-                build("a")
-        key, owner = service.interrupted()
-    else:
-        key = build("a")
-        if operation == "withdraw":
-            service.activate(key, expected_revision=0, attempt_id=uuid4())
-        elif operation == "invalidate":
-            targets[params["namespace"] + "a"].identity = uuid4()
-
-    def records():
-        with reader.connect() as conn:
-            return set(conn.exec_driver_sql(
-                "SELECT event_id, kind, completed, outcome, reason FROM audit.lifecycle"
-            ))
 
     before = service.selection(), service.publication(key), service.interrupted()
     # Admission and (except withdrawal) one read precede the change transaction.
     change = 2 if operation == "withdraw" else 3
     observed = {}
     for point in ("checkout", "begin", "write"):
-        previous = records()
+        previous = lifecycle_records(reader)
         calls = writes = 0
         target, method = (engine, "connect") if point == "checkout" else (engine.dialect, "do_begin")
         original = getattr(target, method)
@@ -465,7 +478,8 @@ def test_change_transaction_boundary(scenario, stores, monkeypatch, operation):
         assert "private" not in str(failure.value)
         assert writes == int(point == "write") and engine.pool.checkedout() == 0
         assert (service.selection(), service.publication(key), service.interrupted()) == before
-        record, = records() - previous
+        record, = lifecycle_records(reader) - previous
+        assert record.publication_id == (None if operation == "withdraw" else key)
         assert record.completed and record.kind == {
             "invalidate": "activate", "quarantine": "reconcile",
         }.get(operation, operation)
@@ -473,7 +487,7 @@ def test_change_transaction_boundary(scenario, stores, monkeypatch, operation):
     assert observed == {
         "checkout": ("failed", "database"), "begin": ("failed", "database"),
         "write": ("unknown", "publication"),
-    }
+    }, operation
 
 
 def test_replacement_and_replay(scenario):
