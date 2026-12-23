@@ -347,3 +347,11 @@ remaining gap before locked reads. Commit 2c5c1a4 includes connection
 acquisition and transaction startup in the pre-write checks for activation,
 withdrawal, quarantine and candidate invalidation. The mutation and commit
 rules remain unchanged. The revised candidate awaits owner verification.
+
+The next independent review accepted 2c5c1a4 and found a coverage gap in
+f90c726. Commit d9f0f61 restores reconciliation of the four original failed
+activation IDs and checks their journal correlation. Shared denial setup
+keeps the scenarios within the existing journal budget. See the
+[mutation and regression evidence](phase-7-verification.md#review-corrections).
+The production finding is closed. Independent acceptance of the revised
+tests and manual final verification remain open.

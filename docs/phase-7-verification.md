@@ -90,9 +90,10 @@ No release decision follows from a passing local run.
 
 ## Candidate and implementer evidence
 
-Implementation candidate `f90c72684c1be1d5bc47e3df1b128566bc65d645`.
-Only the documentation changes for this record were pending when the
-targeted suite and joined integration started.
+Implementation candidate `d9f0f613b9667fd066e9f844df376304eb721220`.
+The targeted suite and joined integration started on the clean candidate.
+The owner's latest follow-up accepted the production fix in 2c5c1a4 and
+marked test coverage in f90c726 PARTIAL. The correction changes tests only.
 The owner's follow-up accepted 96c48c8 and marked 133c844 PARTIAL.
 The previous candidate `133c844ec1226b1857160708fa457a71892fb975` passed
 973 targeted cases and the joined scenario but missed change transaction
@@ -101,6 +102,25 @@ Verify clean status again at the pinned revision for acceptance.
 
 ### Review corrections
 
+* P2 test coverage, SV11–13, commit d9f0f61. In f90c726 the single
+  reconciliation after the lookup loop used the final reconciliation
+  input. All four failed activation IDs had been overwritten. A temporary
+  test wrapper tracked IDs supplied to activate and returned CONFLICT for
+  those IDs after calling the real reconciliation method. The PostgreSQL
+  suite passed with this fault before correction. With the same fault,
+  the corrected test reported all four mismatches for initial and locked
+  stream and build reads. The wrapper was removed before the passing runs.
+  Each activation now matches its own journal event ID, publication and
+  expected revision. A fresh controller reconciles the original ID inside
+  the iteration. Verify UNCHANGED, a distinct completed reconciliation
+  event at revision zero and unchanged selection and candidate. Retain the
+  separate retry after reconciliation lookup failure. Transaction boundary
+  and validation denial tests also check activation event IDs.
+  The four restored calls consume four admissions. Sharing two builds and
+  one initial activation across the missing and expired candidate cases
+  saves five. Both denials retain independent attempts and outcomes. This
+  leaves one more slot before saturation than f90c726. Keep the 256-slot
+  limit, saturation race, loss counts and delivery checks unchanged.
 * P2 follow-up, SV11–13, commit 2c5c1a4. Validation in 133c844 only began
   after opening the change transaction. The new helper enters the transaction
   under validation and exits it outside validation. The separate locked
